@@ -1,4 +1,5 @@
-import { Badge, muted, Notice } from "./ui";
+import { useState } from "react";
+import { Badge, Button, muted, Notice } from "./ui";
 
 const phases = [
   ["prepare_bucket", "Prepare Object Storage", "Create or reuse the private bucket and check for a staged release."],
@@ -27,6 +28,24 @@ export interface StagingStatus {
 
 const gib = (bytes: number) => (bytes / 2 ** 30).toFixed(2) + " GiB";
 
+function StagingFailure({ failure }: { failure: string }) {
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState(false);
+  return <div className="space-y-2">
+    <Notice tone="error"><p className="whitespace-pre-line">{failure}</p></Notice>
+    {navigator.clipboard && <Button onClick={async () => {
+      try {
+        await navigator.clipboard.writeText(failure);
+        setCopied(true);
+        setError(false);
+      } catch {
+        setError(true);
+      }
+    }}>{copied ? "Copied" : "Copy error details"}</Button>}
+    {error && <p className={muted} role="status">Could not copy the error details.</p>}
+  </div>;
+}
+
 export function ArtifactStaging({ staging, busy, detail }: { staging: StagingStatus | null; busy: boolean; detail: string | null }) {
   const index = phases.findIndex(([step]) => step === staging?.step);
   const transfer = staging?.transfer;
@@ -38,7 +57,7 @@ export function ArtifactStaging({ staging, busy, detail }: { staging: StagingSta
         : index < 0 ? "Waiting for the gateway to prepare the bucket." : phases[index][1]}</p>
       {staging && <p className="text-xs text-slate-600 tabular-nums">Updated {new Date(staging.updated_at * 1000).toLocaleTimeString()}</p>}
     </div>
-    {failure && <Notice tone="error">{failure}</Notice>}
+    {failure && <StagingFailure key={failure} failure={failure} />}
     <ol className="divide-y divide-slate-200 overflow-hidden rounded-lg border border-slate-200">
       {phases.map(([step, title, description], position) => {
         const current = position === index;

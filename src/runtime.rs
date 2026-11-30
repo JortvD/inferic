@@ -97,10 +97,9 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         if let Err(error) = result {
             let message = format!("{error:#}");
             let mut status = app.status.lock().unwrap();
-            if let Some(staging) = &mut status.staging
-                && staging.failure.is_none()
-            {
+            if let Some(staging) = &mut status.staging {
                 staging.failure = Some(message.clone());
+                staging.updated_at = crate::store::now();
             }
             status.state = "install_failed".into();
             status.detail = Some(message);
@@ -300,7 +299,12 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
     provider
         .ensure_bucket(&cloud.bucket.name)
         .await
-        .context("prepare the Object Storage bucket")?;
+        .with_context(|| {
+            format!(
+                "prepare Object Storage bucket {} in project {} ({})",
+                cloud.bucket.name, cloud.bucket_project, cloud.bucket.region
+            )
+        })?;
     if let Some(manifest) = remote_manifest(cloud)
         .await
         .context("read the Object Storage release manifest")?
@@ -332,6 +336,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
             .create_cpu(&request)
             .await
             .context("start the staging VM")?;
+        wait_for_staging_worker(&provider, record.id, &mut events).await?;
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
             match tokio::time::timeout_at(deadline, events.recv())
@@ -350,7 +355,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
                     return Ok(manifest);
                 }
                 Some(SlotEvent::Failed(message)) => return Err(anyhow!(message)),
-                Some(SlotEvent::Connected(_)) => {}
+                Some(SlotEvent::Connected(_) | SlotEvent::StagingWorkerConnected) => {}
                 Some(SlotEvent::Disconnected) | None => {
                     return Err(anyhow!("artifact staging worker disconnected"));
                 }
@@ -369,13 +374,54 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
             status.staging_step(StageStep::ReleaseVm, None);
         }
     }
-    cleanup(app, cloud, &record).await?;
-    save_manifest(app, result?)?;
+    let release = cleanup(app, cloud, &record)
+        .await
+        .context("release the staging VM and boot disk");
+    let manifest = match (result, release) {
+        (Ok(manifest), Ok(())) => manifest,
+        (Err(staging), Err(cleanup)) => {
+            return Err(anyhow!("{staging:#}\nCleanup also failed. {cleanup:#}"));
+        }
+        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
+    };
+    save_manifest(app, manifest)?;
     app.status
         .lock()
         .unwrap()
         .staging_step(StageStep::Ready, None);
     Ok(())
+}
+
+async fn wait_for_staging_worker(
+    provider: &crate::nebius::Nebius,
+    id: Uuid,
+    events: &mut mpsc::UnboundedReceiver<SlotEvent>,
+) -> Result<()> {
+    let mut poll = tokio::time::interval(Duration::from_secs(5));
+    let wait = async {
+        loop {
+            tokio::select! {
+                event = events.recv() => match event {
+                    Some(SlotEvent::StagingWorkerConnected) => return Ok(()),
+                    Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
+                    _ => return Err(anyhow!("staging worker connection closed before bootstrap finished")),
+                },
+                _ = poll.tick() => {
+                    if let Ok(Some(instance)) = provider.get_instance(id).await
+                        && matches!(instance.status, Status::ProvisioningFailed | Status::RuntimeError | Status::Stopped)
+                    {
+                        return Err(anyhow!(
+                            "Nebius staging VM {} stopped during provisioning. {}",
+                            instance.id,
+                            instance.diagnostic.as_deref().unwrap_or("Check the instance in Nebius Compute for its final status.")
+                        ));
+                    }
+                }
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(240), wait).await
+        .context("the staging VM did not connect to the public gateway within 4 minutes. Run Check gateway and verify the staging subnet has outbound HTTPS and the tunnel allows WebSocket upgrades")?
 }
 
 async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {
@@ -399,15 +445,14 @@ async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {
         .send()
         .await
         .map_err(reqwest::Error::without_url)?;
-    if response.status() == StatusCode::NOT_FOUND {
-        return Ok(None);
+    if !response.status().is_success() {
+        let error = artifacts::StorageError::from_response(response).await;
+        if error.status == StatusCode::NOT_FOUND && error.code == Some("NoSuchKey") {
+            return Ok(None);
+        }
+        return Err(error.into());
     }
-    let manifest: Value = response
-        .error_for_status()
-        .map_err(reqwest::Error::without_url)?
-        .json()
-        .await
-        .map_err(reqwest::Error::without_url)?;
+    let manifest: Value = response.json().await.map_err(reqwest::Error::without_url)?;
     Ok(Some(manifest))
 }
 
@@ -456,7 +501,7 @@ async fn run_gpu(
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::Disconnected) | None => return Err(anyhow!("worker connection lost")),
-                Some(SlotEvent::Staged) => return Err(anyhow!("unexpected artifact staging report")),
+                Some(SlotEvent::Staged | SlotEvent::StagingWorkerConnected) => return Err(anyhow!("unexpected artifact staging report")),
             },
             _ = poll.tick() => {
                 if let Ok(Some(instance)) = provider.get_instance(request.id).await {

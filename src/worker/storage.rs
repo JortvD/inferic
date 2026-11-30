@@ -1,4 +1,4 @@
-use crate::artifacts::{Artifact, Manifest, PART_BYTES};
+use crate::artifacts::{Artifact, Manifest, PART_BYTES, StorageError};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, Method, Response, StatusCode, header};
@@ -84,7 +84,7 @@ impl Storage {
         if response.status() == StatusCode::NOT_FOUND {
             return Ok(false);
         }
-        let length = checked(response)
+        let length = storage_checked(response)
             .await?
             .headers()
             .get(header::CONTENT_LENGTH)
@@ -108,7 +108,7 @@ impl Storage {
         if artifact.bytes <= PART_BYTES {
             let bytes = fs::read(path).await?;
             retry(|| async {
-                checked(
+                storage_checked(
                     self.object(Method::PUT, &key, &[], Some(bytes.clone()))
                         .await?,
                 )
@@ -139,7 +139,7 @@ impl Storage {
             #[serde(rename = "UploadId")]
             id: String,
         }
-        let response = checked(
+        let response = storage_checked(
             self.object(Method::POST, key, &[("uploads", "")], Some(Vec::new()))
                 .await?,
         )
@@ -164,7 +164,7 @@ impl Storage {
                             ("uploadId", id.as_str()),
                         ];
                         let etag = retry(|| async {
-                            let response = checked(
+                            let response = storage_checked(
                                 self.object(Method::PUT, key, &fields, Some(bytes.clone()))
                                     .await?,
                             )
@@ -194,7 +194,7 @@ impl Storage {
                 )?;
             }
             complete.push_str("</CompleteMultipartUpload>");
-            let response = checked(
+            let response = storage_checked(
                 self.object(
                     Method::POST,
                     key,
@@ -204,11 +204,20 @@ impl Storage {
                 .await?,
             )
             .await?;
+            let request_id = response
+                .headers()
+                .get("x-amz-request-id")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
             let xml = response.text().await.map_err(reqwest::Error::without_url)?;
-            ensure!(
-                xml.contains("CompleteMultipartUploadResult"),
-                "Object Storage rejected upload completion"
-            );
+            if !xml.contains("<CompleteMultipartUploadResult") {
+                return Err(StorageError::from_xml(
+                    StatusCode::OK,
+                    xml.as_bytes(),
+                    request_id.as_deref(),
+                ))
+                .context("Object Storage rejected multipart upload completion");
+            }
             Ok(())
         }
         .await;
@@ -223,7 +232,7 @@ impl Storage {
     pub async fn publish(&self, manifest: &Manifest) -> Result<()> {
         let bytes = serde_json::to_vec(manifest)?;
         retry(|| async {
-            checked(
+            storage_checked(
                 self.object(Method::PUT, "manifest.json", &[], Some(bytes.clone()))
                     .await?,
             )
@@ -305,7 +314,7 @@ impl Storage {
     }
 
     async fn range(&self, url: &str, begin: u64, end: u64, size: u64) -> Result<Vec<u8>> {
-        let mut response = checked(
+        let mut response = storage_checked(
             self.client
                 .get(url)
                 .header(header::RANGE, format!("bytes={begin}-{end}"))
@@ -386,6 +395,14 @@ pub async fn checked(response: Response) -> Result<Response> {
         .map_err(reqwest::Error::without_url)?)
 }
 
+async fn storage_checked(response: Response) -> Result<Response> {
+    if response.status().is_success() {
+        Ok(response)
+    } else {
+        Err(StorageError::from_response(response).await.into())
+    }
+}
+
 pub async fn retry<T, Work, Pending>(mut operation: Work) -> Result<T>
 where
     Work: FnMut() -> Pending,
@@ -398,6 +415,11 @@ where
                 if error
                     .downcast_ref::<reqwest::Error>()
                     .and_then(reqwest::Error::status)
+                    .or_else(|| {
+                        error
+                            .downcast_ref::<StorageError>()
+                            .map(|error| error.status)
+                    })
                     .is_some_and(|status| {
                         status.is_client_error()
                             && !matches!(

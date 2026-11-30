@@ -78,6 +78,7 @@ struct SlotRecord {
 }
 
 enum SlotEvent {
+    StagingWorkerConnected,
     Connected(Arc<Worker>),
     Disconnected,
     Staged,
@@ -441,7 +442,7 @@ async fn install(
     }
     result
         .map(|_| StatusCode::ACCEPTED)
-        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, format!("{error:#}")))
 }
 
 #[derive(Deserialize)]
@@ -624,7 +625,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         send,
         pending: Mutex::new(HashMap::new()),
     });
-    if !staging {
+    if staging {
+        let _ = events.send(SlotEvent::StagingWorkerConnected);
+    } else {
         record_spot(app.store.worker_log(
             id,
             "info",

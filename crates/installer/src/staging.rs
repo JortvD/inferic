@@ -1,4 +1,4 @@
-use crate::{ArtifactStore, Cloud};
+use crate::{ArtifactStore, Installation};
 use anyhow::{Context, Result, anyhow};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Status};
 use std::{
@@ -67,7 +67,7 @@ pub struct Staging<'a> {
     provider: &'static str,
 }
 
-impl Cloud {
+impl Installation {
     pub fn staging(&self) -> Result<Staging<'_>> {
         Ok(Staging {
             project: self.provider.project(&self.bucket_project)?,

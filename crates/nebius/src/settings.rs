@@ -22,6 +22,15 @@ impl Settings {
     }
 }
 
+impl Settings {
+    pub(crate) fn allows(&self, offer: &Offer) -> bool {
+        self.allows_region(&offer.region)
+            && (self.allowed_platforms.is_empty()
+                || self.allowed_platforms.contains(&offer.platform))
+            && offer.gpu_hour_microusd <= u64::from(self.max_gpu_hour_cents) * 10_000
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -41,14 +50,5 @@ mod tests {
         assert!(!settings.allows_region("us-central1"));
         settings.allowed_regions.push("uk-south1".into());
         assert!(settings.allows_region("uk-south1"));
-    }
-}
-
-impl Settings {
-    pub(crate) fn allows(&self, offer: &Offer) -> bool {
-        self.allows_region(&offer.region)
-            && (self.allowed_platforms.is_empty()
-                || self.allowed_platforms.contains(&offer.platform))
-            && offer.gpu_hour_microusd <= u64::from(self.max_gpu_hour_cents) * 10_000
     }
 }

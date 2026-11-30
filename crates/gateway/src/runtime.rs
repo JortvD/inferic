@@ -1,8 +1,11 @@
 use crate::{
-    Shared, Slot, SlotEvent, SlotRecord, SlotReports, artifacts, cloud,
-    protocol::{StageStep, WorkerMode},
+    app::{Shared, record_spot},
+    worker::{self, Slot, SlotEvent, SlotRecord, SlotReports},
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use inferic_artifacts as artifacts;
+use inferic_installer as installer;
+use inferic_protocol::{StageStep, WorkerMode};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
 use serde_json::json;
 use std::{
@@ -15,7 +18,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
+pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(
         app.demand.load(Ordering::Acquire) == 0,
         "wait for active requests before installing"
@@ -26,15 +29,15 @@ pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
     );
     if let Some(previous) = app
         .store
-        .unseal::<cloud::Install>(&app.encryption_key, "provider")?
+        .unseal::<installer::NebiusSetup>(&app.encryption_key, "provider")?
     {
         ensure!(
             previous.bucket_project == input.bucket_project,
             "this installation already owns a bucket in a different project"
         );
     }
-    crate::require_worker_binary().await?;
-    let cloud = Arc::new(cloud::Cloud::connect(app.owner, input.clone()).await?);
+    worker::require_worker_binary().await?;
+    let cloud = Arc::new(installer::connect(app.owner, input.clone()).await?);
     let projects = cloud.inventory().await?.projects;
     app.store.seal(&app.encryption_key, "provider", &input)?;
     app.status.lock().unwrap().projects = projects;
@@ -44,7 +47,7 @@ pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
     Ok(())
 }
 
-pub async fn supervise(app: Shared, initial: Option<cloud::Install>) {
+pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
     let mut pending_startup = initial;
     loop {
         if let Err(error) = tick(&app, &mut pending_startup).await {
@@ -58,10 +61,10 @@ pub async fn supervise(app: Shared, initial: Option<cloud::Install>) {
     }
 }
 
-async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Result<()> {
+async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>) -> Result<()> {
     if let Some(config) = pending_startup.take() {
         state(app, "connecting", None);
-        let cloud = Arc::new(cloud::Cloud::connect(app.owner, config).await?);
+        let cloud = Arc::new(installer::connect(app.owner, config).await?);
         if let Ok(inventory) = cloud.inventory().await {
             app.status.lock().unwrap().projects = inventory.projects;
         }
@@ -120,7 +123,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         state(app, "idle", None);
         return Ok(());
     }
-    crate::require_worker_binary().await?;
+    worker::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
     let inventory = cloud.inventory().await?;
     app.status.lock().unwrap().projects = inventory.projects;
@@ -170,7 +173,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
             Ok(reason) => (*reason).to_owned(),
             Err(error) => format!("{error:#}"),
         };
-        crate::record_spot(
+        record_spot(
             app.store
                 .worker_releasing(record.id, &outcome, result.is_err()),
         );
@@ -187,7 +190,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
 }
 
 enum Allocation<'a> {
-    Staging(cloud::StagingReporter),
+    Staging(installer::StagingReporter),
     Inference {
         offer: &'a Offer,
         reports: mpsc::UnboundedSender<SlotEvent>,
@@ -207,7 +210,7 @@ fn open_slot(
         project: launch.project_id.clone(),
         staging,
     };
-    let cloud_init = cloud::bootstrap::user_data(
+    let cloud_init = installer::bootstrap::user_data(
         &app.origin,
         id,
         &token,
@@ -240,17 +243,17 @@ fn open_slot(
             id,
             launch,
             cloud_init,
-            boot_disk_gib: cloud::BOOT_DISK_GIB,
-            minimum_vram_gb: cloud::MINIMUM_VRAM_GB,
+            boot_disk_gib: installer::BOOT_DISK_GIB,
+            minimum_vram_gb: installer::MINIMUM_VRAM_GB,
         },
     ))
 }
 
-async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Result<()> {
+async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRecord) -> Result<()> {
     app.ready.send_replace(None);
     app.slot.lock().unwrap().take();
     if !record.staging {
-        crate::record_spot(app.store.worker_releasing(
+        record_spot(app.store.worker_releasing(
             record.id,
             "Gateway restarted while the worker was active",
             false,
@@ -275,7 +278,7 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
             }
             Err(error) => {
                 if !record.staging {
-                    crate::record_spot(app.store.worker_log(
+                    record_spot(app.store.worker_log(
                         record.id,
                         "warning",
                         &error.to_string(),
@@ -283,12 +286,12 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
                         None,
                     ));
                 }
-                return Err(error.into());
+                return Err(error);
             }
         }
         if Instant::now() >= deadline {
             if !record.staging {
-                crate::record_spot(app.store.worker_log(
+                record_spot(app.store.worker_log(
                     record.id,
                     "warning",
                     "provider cleanup is still pending",
@@ -302,14 +305,14 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
     }
 }
 
-async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
+async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
     {
         let mut status = app.status.lock().unwrap();
         status.staging = None;
         status.staging_step(StageStep::PrepareBucket, None);
     }
     state(app, "staging", None);
-    crate::require_worker_binary().await?;
+    worker::require_worker_binary().await?;
     let staging = cloud.staging()?;
     staging.prepare_bucket().await?;
     if let Some(manifest) = cloud
@@ -330,7 +333,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
         .unwrap()
         .staging_step(StageStep::StartVm, None);
     let launch = staging.plan_worker().await?;
-    let (reports, events) = cloud::staging_channel();
+    let (reports, events) = installer::staging_channel();
     let (record, request) = open_slot(app, launch, Allocation::Staging(reports))?;
     let result = async {
         staging.run_worker(&app.origin, &request, events).await?;
@@ -393,7 +396,7 @@ async fn run_gpu(
     let instance = tokio::time::timeout_at(allocation_deadline, project.start_worker(&request))
         .await
         .context("{provider_name} did not allocate within 60 seconds")??;
-    crate::record_spot(app.store.worker_allocated_id(request.id, &instance.id));
+    record_spot(app.store.worker_allocated_id(request.id, &instance.id));
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
@@ -413,7 +416,7 @@ async fn run_gpu(
                     ready = true;
                     idle_since = Instant::now();
                     app.ready.send_replace(Some(worker));
-                    crate::record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
+                    record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
                     state(app, "ready", None);
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
@@ -426,7 +429,7 @@ async fn run_gpu(
                             allocated = true;
                             let elapsed_ms = began.elapsed().as_millis() as u64;
                             app.status.lock().unwrap().phases.push(json!({"phase":"allocated","elapsed_ms":elapsed_ms}));
-                            crate::record_spot(app.store.worker_booting(request.id, elapsed_ms));
+                            record_spot(app.store.worker_booting(request.id, elapsed_ms));
                             state(app, "booting", None);
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {

@@ -1,4 +1,4 @@
-use crate::Shared;
+use crate::app::Shared;
 use axum::{Json, extract::State, http::header, response::IntoResponse};
 use serde::Serialize;
 use std::{

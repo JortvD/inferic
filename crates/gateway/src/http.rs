@@ -1,0 +1,42 @@
+use crate::{app::Shared, responses, worker};
+use axum::{
+    Json, Router,
+    extract::DefaultBodyLimit,
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
+
+pub(crate) type ApiError = (StatusCode, Json<Value>);
+
+pub(crate) fn public_router(app: Shared) -> Router {
+    Router::new()
+        .route("/v1/models", get(responses::models))
+        .route("/v1/responses", post(responses::responses))
+        .route("/worker/{id}/connect", get(worker::connect))
+        .route("/worker/{id}/files/{name}", get(worker::worker_file))
+        .route("/worker/{id}/sign", post(worker::sign_artifact))
+        .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
+        .with_state(app)
+}
+
+pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> ApiError {
+    (
+        status,
+        Json(json!({"error": {"message": message.to_string(), "type": "inferic_error"}})),
+    )
+}
+
+pub(crate) fn auth(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+}
+
+pub(crate) fn internal(error: anyhow::Error) -> ApiError {
+    tracing::error!(%error, "local Inferic operation failed");
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway storage error")
+}

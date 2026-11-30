@@ -1,4 +1,6 @@
-mod model;
+mod docker;
+mod engine;
+mod staging;
 mod storage;
 
 use anyhow::{Context, Result, ensure};
@@ -93,7 +95,7 @@ async fn service(
     tokio::fs::create_dir_all(root).await?;
     let storage = storage::Storage::new(&config)?;
     if config.mode == WorkerMode::Stage {
-        let manifest = model::stage(&config, &storage, reports, root).await?;
+        let manifest = staging::stage(&config, &storage, reports, root).await?;
         reports
             .send(Report::Staged {
                 manifest: serde_json::to_value(manifest)?,
@@ -105,7 +107,7 @@ async fn service(
     let Some(Command::Artifacts { manifest, urls }) = commands.recv().await else {
         anyhow::bail!("gateway did not send the artifact manifest");
     };
-    model::start(
+    engine::start(
         &config,
         &storage,
         reports,
@@ -202,7 +204,7 @@ async fn generate(
 ) -> Result<()> {
     let mut response = storage::checked(
         client
-            .post(model::responses_url())
+            .post(engine::responses_url())
             .json(&request)
             .send()
             .await?,
@@ -303,6 +305,16 @@ fn client(redirect: bool) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(40))
         .build()?)
+}
+
+async fn phase(reports: &mpsc::Sender<Report>, phase: &str, elapsed: Duration, bytes: Option<u64>) {
+    let _ = reports
+        .send(Report::Phase {
+            phase: phase.into(),
+            elapsed_ms: elapsed.as_millis() as u64,
+            bytes,
+        })
+        .await;
 }
 
 #[cfg(test)]

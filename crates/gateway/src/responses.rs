@@ -1,6 +1,8 @@
 use crate::{
-    ApiError, Shared, Worker, WorkerEvent, api_error, auth, internal, journal::Journal,
-    protocol::Command,
+    app::Shared,
+    http::{ApiError, api_error, auth, internal},
+    journal::Journal,
+    worker::{Worker, WorkerEvent},
 };
 use axum::{
     Json,
@@ -11,6 +13,8 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
+use inferic_installer::CONTEXT_LIMIT;
+use inferic_protocol::Command;
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -34,7 +38,7 @@ pub async fn models(
     authorize(&headers, &app)?;
     Ok(Json(
         json!({"object":"list","data":[{"id":"inferic","object":"model","created":0,
-        "owned_by":"inferic","max_model_len":crate::cloud::CONTEXT_LIMIT}]}),
+        "owned_by":"inferic","max_model_len":CONTEXT_LIMIT}]}),
     ))
 }
 

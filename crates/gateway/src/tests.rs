@@ -1,10 +1,34 @@
-use super::*;
+use crate::{
+    admin::{admin_router, remote_dashboard_router},
+    app::{App, Dashboard, Shared},
+    http::public_router,
+    metrics, store,
+    worker::{Slot, SlotEvent, SlotRecord, SlotReports, Worker, WorkerEvent, deliver},
+};
+use axum::http::StatusCode;
 use axum::{
     body::{Body, to_bytes},
     http::Request,
 };
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{SinkExt, StreamExt};
+use inferic_artifacts as artifacts;
+use inferic_installer::CONTEXT_LIMIT;
+use inferic_protocol::{self as protocol, Command, Report};
 use protocol::{Chunk, Frame};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const TOKEN: &str = "inferic-fixture-key-0000000000";
 
@@ -396,7 +420,7 @@ impl LoopbackWorker {
         assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
         worker
             .send(Report::Ready {
-                context: cloud::CONTEXT_LIMIT,
+                context: CONTEXT_LIMIT,
             })
             .await;
         let SlotEvent::Connected(ready) = worker.events.recv().await.unwrap() else {

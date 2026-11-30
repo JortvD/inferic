@@ -301,12 +301,22 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             phase,
                             elapsed_ms,
                             bytes,
+                            detail,
                         } => {
                             if !staging {
+                                let mut label = phase.replace('_', " ");
+                                if let Some(detail) =
+                                    detail.as_deref().filter(|text| !text.is_empty())
+                                {
+                                    label.push_str(" · ");
+                                    label.extend(
+                                        detail.chars().filter(|c| !c.is_control()).take(512),
+                                    );
+                                }
                                 record_spot(app.store.worker_log(
                                     id,
                                     "phase",
-                                    &phase.replace('_', " "),
+                                    &label,
                                     Some(elapsed_ms),
                                     bytes,
                                 ));

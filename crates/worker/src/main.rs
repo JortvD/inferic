@@ -1,6 +1,7 @@
 mod docker;
 mod engine;
 mod staging;
+mod startup_storage;
 mod storage;
 
 use anyhow::{Context, Result, ensure};
@@ -21,6 +22,7 @@ use uuid::Uuid;
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let config: Config = serde_json::from_slice(&tokio::fs::read(WORKER_CONFIG_PATH).await?)?;
+    tracing::info!(worker_id = %config.id, model = %config.model, "connecting worker to gateway");
     let address = format!(
         "{}/worker/{}/connect",
         config.origin.replacen("https://", "wss://", 1),
@@ -37,12 +39,16 @@ async fn main() -> Result<()> {
         Duration::from_secs(30),
         connect_async_with_config(request, Some(socket_config), false),
     )
-    .await??;
+    .await
+    .context("worker WebSocket connection timed out")?
+    .context("connect worker WebSocket")?;
+    tracing::info!("worker connected to gateway");
     let (mut writer, mut reader) = socket.split();
     let (reports, mut outgoing) = mpsc::channel::<Report>(128);
     let (commands, incoming) = mpsc::channel::<Command>(16);
     let runner = async {
         if let Err(error) = service(config, &reports, incoming).await {
+            tracing::error!(error = %format_args!("{error:#}"), "worker failed");
             let _ = reports
                 .send(Report::Failed {
                     id: None,
@@ -99,10 +105,12 @@ async fn service(
         while commands.recv().await.is_some() {}
         return Ok(());
     }
+    tracing::info!("waiting for artifact manifest");
     let Some(Command::Artifacts { manifest, urls }) = commands.recv().await else {
         anyhow::bail!("gateway did not send the artifact manifest");
     };
-    engine::start(&config, &storage, reports, root, manifest, &urls).await?;
+    let _docker = engine::start(&config, &storage, reports, root, manifest, &urls).await?;
+    tracing::info!(context = config.context, "worker is ready for inference");
     reports
         .send(Report::Ready {
             context: config.context,
@@ -295,11 +303,29 @@ fn client(redirect: bool) -> Result<reqwest::Client> {
 }
 
 async fn phase(reports: &mpsc::Sender<Report>, phase: &str, elapsed: Duration, bytes: Option<u64>) {
+    report_phase(reports, phase, elapsed, bytes, None).await;
+}
+
+async fn report_phase(
+    reports: &mpsc::Sender<Report>,
+    phase: &str,
+    elapsed: Duration,
+    bytes: Option<u64>,
+    detail: Option<String>,
+) {
+    tracing::info!(
+        phase,
+        elapsed_ms = elapsed.as_millis() as u64,
+        bytes,
+        ?detail,
+        "worker phase"
+    );
     let _ = reports
         .send(Report::Phase {
             phase: phase.into(),
             elapsed_ms: elapsed.as_millis() as u64,
             bytes,
+            detail,
         })
         .await;
 }

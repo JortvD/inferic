@@ -31,10 +31,13 @@ pub async fn stage(
     ensure_docker(WorkerMode::Stage)
         .await
         .context("prepare staging tools")?;
+    tracing::info!(image = %config.image, "pulling and patching the pinned vLLM image");
     prepare_image(config, root)
         .await
         .context("prepare the vLLM runtime image")?;
+    tracing::info!("saving the staged vLLM image");
     docker(["save", "-o", path(&image)?, IMAGE_TAG]).await?;
+    tracing::info!("checking runtime archive compression");
     pack_runtime(image.clone()).await?;
     phase(
         reports,
@@ -45,6 +48,7 @@ pub async fn stage(
     .await;
     let began = Instant::now();
     stage_progress(reports, StageStep::DownloadModel, None).await;
+    tracing::info!(model = %config.model, revision = %config.revision, "downloading the pinned model snapshot");
     let mut files = stage_model(config, root, reports)
         .await
         .context("download and verify the model snapshot")?;

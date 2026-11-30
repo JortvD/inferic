@@ -260,7 +260,7 @@ impl Storage {
         let partial = root.join(format!("{}.inferic.partial", artifact.path));
         let mut file = fs::File::create(&partial).await?;
         file.set_max_buf_size(8 * 1024 * 1024);
-        let result = self.transfer(artifact, signed_url, &mut file).await;
+        let result = self.transfer(artifact, signed_url, &mut file, |_| {}).await;
         drop(file);
         if let Err(error) = result {
             let _ = fs::remove_file(&partial).await;
@@ -275,6 +275,7 @@ impl Storage {
         artifact: &Artifact,
         signed_url: Option<&String>,
         output: &mut (impl AsyncWrite + Unpin),
+        mut progress: impl FnMut(u64),
     ) -> Result<()> {
         let url = match signed_url {
             Some(url) => Cow::Borrowed(url.as_str()),
@@ -299,11 +300,14 @@ impl Storage {
             })
             .buffered(RANGES_PER_ARTIFACT);
         let mut hash = artifact.range_sha256.is_empty().then(Sha256::new);
+        let mut written = 0;
         while let Some(part) = parts.try_next().await? {
             if let Some(hash) = &mut hash {
                 hash.update(&part);
             }
             output.write_all(&part).await?;
+            written += part.len() as u64;
+            progress(written);
         }
         if let Some(hash) = hash {
             ensure!(
@@ -512,7 +516,7 @@ mod tests {
         };
         let mut target = Vec::new();
         storage
-            .transfer(&runtime, Some(&url), &mut target)
+            .transfer(&runtime, Some(&url), &mut target, |_| {})
             .await
             .unwrap();
         assert_eq!(target.as_slice(), data.as_ref());

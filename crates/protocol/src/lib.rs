@@ -91,6 +91,8 @@ pub enum Report {
         phase: String,
         elapsed_ms: u64,
         bytes: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail: Option<String>,
     },
     Frame {
         id: Uuid,

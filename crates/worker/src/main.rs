@@ -342,11 +342,17 @@ impl Inference {
             let status = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
-            let retryable = !status.is_some_and(|status| status.is_client_error());
-            let message = status.map_or_else(
-                || error.to_string(),
-                |status| format!("vLLM returned HTTP {status}"),
-            );
+            let checkpoint_failed = error.is::<checkpoint::Failure>();
+            let retryable =
+                !checkpoint_failed && !status.is_some_and(|status| status.is_client_error());
+            let message = if checkpoint_failed {
+                format!("{error:#}")
+            } else {
+                status.map_or_else(
+                    || error.to_string(),
+                    |status| format!("vLLM returned HTTP {status}"),
+                )
+            };
             let _ = self
                 .reports
                 .send(Report::Failed {
@@ -377,8 +383,12 @@ impl Inference {
             }
             Ok::<_, anyhow::Error>(())
         };
-        let ((request, (mut prefix, ordinal)), ()) =
-            tokio::try_join!(self.load_request(id, request, input, batches), restore)?;
+        let load = async {
+            self.load_request(id, request, input, batches)
+                .await
+                .context(checkpoint::Failure)
+        };
+        let ((request, (mut prefix, ordinal)), ()) = tokio::try_join!(load, restore)?;
         prefix.extend(
             tail.iter()
                 .filter_map(|pending| pending.frame.chunk.clone()),
@@ -388,7 +398,10 @@ impl Inference {
             checkpoint::Writer::new(self.storage.clone(), self.reports.clone(), id, flow);
         let stream = async {
             let mut input = request.clone();
-            writer.replay(ordinal, tail).await?;
+            writer
+                .replay(ordinal, tail)
+                .await
+                .context(checkpoint::Failure)?;
             let finished = prefix
                 .last()
                 .is_some_and(|chunk| chunk.finish_reason.is_some());
@@ -406,7 +419,11 @@ impl Inference {
         };
         let backup = async {
             if needs_backup {
-                let object = self.storage.put(id, &request).await?;
+                let object = self
+                    .storage
+                    .put(id, &request)
+                    .await
+                    .context(checkpoint::Failure)?;
                 self.reports.send(Report::InputSaved { id, object }).await?;
             }
             Ok::<_, anyhow::Error>(())
@@ -654,7 +671,8 @@ async fn generate(
                                 events: std::mem::take(&mut events),
                             },
                         )
-                        .await?;
+                        .await
+                        .context(checkpoint::Failure)?;
                     ordinal += 1;
                 }
                 Some("response.completed" | "response.incomplete" | "response.failed") => {
@@ -663,7 +681,7 @@ async fn generate(
                         "vLLM returned a response without token checkpoints"
                     );
                     events.push(event);
-                    writer.finish().await?;
+                    writer.finish().await.context(checkpoint::Failure)?;
                     return Ok((
                         ordinal,
                         Frame {

@@ -4,7 +4,7 @@ use inferic_protocol::{
     CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
     Report, WORKER_MESSAGE_LIMIT,
 };
-use reqwest::{Client, Method};
+use reqwest::{Client, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,12 +14,22 @@ use std::{
 };
 use tokio::{
     sync::{OwnedSemaphorePermit, Semaphore, mpsc},
-    time::{Instant, sleep, sleep_until, timeout},
+    time::{Instant, sleep_until, timeout_at},
 };
 use uuid::Uuid;
 
 const BATCH_BYTES: usize = 256 * 1024;
 const BATCH_DELAY: Duration = Duration::from_millis(250);
+const OPERATION_BUDGET: Duration = Duration::from_secs(60);
+
+#[derive(Debug)]
+pub struct Failure;
+
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("request checkpoint failed")
+    }
+}
 
 #[derive(Clone)]
 pub struct Storage {
@@ -52,9 +62,12 @@ impl Storage {
                 write,
             })
             .send()
-            .await?
-            .error_for_status()?;
-        let reply: serde_json::Value = response.json().await?;
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        let reply: serde_json::Value =
+            response.json().await.map_err(reqwest::Error::without_url)?;
         Ok(reply["url"]
             .as_str()
             .context("missing checkpoint URL")?
@@ -74,7 +87,7 @@ impl Storage {
             bytes: bytes.len(),
             sha256,
         };
-        self.retry(|| async {
+        retry(OPERATION_BUDGET, || async {
             let url = self.url(id, &object, true).await?;
             let response = self
                 .client
@@ -100,7 +113,7 @@ impl Storage {
     }
 
     pub async fn get_bytes(&self, id: Uuid, object: &CheckpointObject) -> Result<Vec<u8>> {
-        self.retry(|| async {
+        retry(OPERATION_BUDGET, || async {
             let url = self.url(id, object, false).await?;
             let mut response = self
                 .client
@@ -130,21 +143,43 @@ impl Storage {
         })
         .await
     }
+}
 
-    async fn retry<T, F>(&self, mut operation: impl FnMut() -> F) -> Result<T>
-    where
-        F: Future<Output = Result<T>>,
-    {
-        let mut delay = Duration::from_millis(250);
-        loop {
-            match timeout(Duration::from_secs(30), operation()).await {
-                Ok(Ok(value)) => return Ok(value),
-                Ok(Err(error)) => tracing::debug!(%error, "checkpoint operation will retry"),
-                Err(_) => tracing::debug!("checkpoint operation timed out"),
-            }
-            sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(4));
+async fn retry<T, F>(budget: Duration, mut operation: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    let deadline = Instant::now() + budget;
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let attempt_deadline = deadline.min(Instant::now() + Duration::from_secs(30));
+        let error = match timeout_at(attempt_deadline, operation()).await {
+            Ok(Ok(value)) => return Ok(value),
+            Ok(Err(error)) => error,
+            Err(error) => anyhow::Error::new(error).context("Object Storage attempt timed out"),
+        };
+        if error
+            .downcast_ref::<reqwest::Error>()
+            .and_then(reqwest::Error::status)
+            .is_some_and(|status| {
+                status.is_client_error()
+                    && !matches!(
+                        status,
+                        StatusCode::REQUEST_TIMEOUT
+                            | StatusCode::CONFLICT
+                            | StatusCode::TOO_MANY_REQUESTS
+                    )
+            })
+        {
+            return Err(error);
         }
+        let next_attempt = Instant::now() + delay;
+        if next_attempt >= deadline {
+            return Err(error.context("checkpoint retry budget exhausted"));
+        }
+        tracing::debug!(%error, "checkpoint operation will retry");
+        sleep_until(next_attempt).await;
+        delay = (delay * 2).min(Duration::from_secs(4));
     }
 }
 
@@ -209,7 +244,7 @@ impl Writer {
     }
 
     pub async fn frame(
-        &self,
+        &mut self,
         reports: &mpsc::Sender<Report>,
         id: Uuid,
         ordinal: u64,
@@ -230,14 +265,22 @@ impl Writer {
                 pending,
             })
             .await?;
-        self.entries.send(entry).await?;
+        self.enqueue(entry).await?;
         Ok(())
     }
 
-    pub async fn replay(&self, first: u64, tail: Vec<PendingFrame>) -> Result<()> {
+    pub async fn replay(&mut self, first: u64, tail: Vec<PendingFrame>) -> Result<()> {
         for (offset, pending) in tail.into_iter().enumerate() {
             let entry = self.reserve(first + offset as u64, pending).await?;
-            self.entries.send(entry).await?;
+            self.enqueue(entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn enqueue(&mut self, entry: Entry) -> Result<()> {
+        if self.entries.send(entry).await.is_err() {
+            self.finish().await?;
+            anyhow::bail!("checkpoint upload stopped before accepting a frame");
         }
         Ok(())
     }
@@ -410,7 +453,33 @@ mod tests {
         assert_eq!((batch.first, batch.end), (0, 2));
         let frames: Vec<Frame> = storage.get(id, &batch.object).await.unwrap();
         assert_eq!(frames[1].events[0]["delta"], "two");
+        let missing = CheckpointObject {
+            key: "missing".into(),
+            bytes: 1,
+            sha256: "unused".into(),
+        };
+        let error = tokio::time::timeout(Duration::from_secs(2), storage.get_bytes(id, &missing))
+            .await
+            .expect("missing checkpoints should fail promptly")
+            .unwrap_err();
+        assert_eq!(
+            error
+                .downcast_ref::<reqwest::Error>()
+                .and_then(reqwest::Error::status),
+            Some(StatusCode::NOT_FOUND)
+        );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn checkpoint_retry_budget_bounds_running_operations() {
+        let result = retry(
+            Duration::from_millis(20),
+            std::future::pending::<Result<()>>,
+        )
+        .await;
+        let error = result.unwrap_err().to_string();
+        assert_eq!(error, "checkpoint retry budget exhausted");
     }
 
     #[tokio::test]

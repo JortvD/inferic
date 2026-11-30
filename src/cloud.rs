@@ -253,7 +253,7 @@ chmod 700 /opt/inferic/inferic
 cat > /opt/inferic/config.json <<'INFERIC_CONFIG'
 {}
 INFERIC_CONFIG
-if ! command -v docker >/dev/null; then
+if [ "{mode}" = stage ] && ! command -v docker >/dev/null; then
   apt-get update -qq
   apt-get install -y docker.io
 fi

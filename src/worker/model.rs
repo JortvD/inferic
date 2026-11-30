@@ -3,7 +3,7 @@ use super::{
     storage::{self, Storage, checked, retry},
 };
 use crate::{
-    artifacts::{Artifact, Manifest},
+    artifacts::{Artifact, Manifest, RUNTIME_PATH},
     protocol::{Report, StageStep, Transfer},
 };
 use anyhow::{Context, Result, ensure};
@@ -12,7 +12,10 @@ use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
+    cmp::Reverse,
+    collections::BTreeMap,
     path::{Path, PathBuf},
+    process::Stdio,
     sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
@@ -21,6 +24,7 @@ use tokio::{fs, io::AsyncWriteExt, process::Command, sync::mpsc};
 const IMAGE_TAG: &str = "inferic-vllm:0.34.0";
 const PORT: u16 = 18765;
 const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
+const GIB: u64 = 1024 * 1024 * 1024;
 const PATCH: &str = include_str!("../../worker/vllm-checkpoints.patch");
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
@@ -35,12 +39,13 @@ pub async fn stage(
     root: &Path,
 ) -> Result<Manifest> {
     let began = Instant::now();
-    let image = root.join("runtime.tar");
+    let image = root.join(RUNTIME_PATH);
     stage_progress(reports, StageStep::PrepareRuntime, None).await;
     prepare_image(config, root)
         .await
         .context("prepare the vLLM runtime image")?;
     docker(["save", "-o", path(&image)?, IMAGE_TAG]).await?;
+    pack_runtime(image.clone()).await?;
     phase(
         reports,
         "save_image",
@@ -288,15 +293,169 @@ async fn download(client: &Client, url: reqwest::Url, destination: &Path, size: 
 }
 
 async fn artifact(root: &Path, file: PathBuf) -> Result<Artifact> {
+    let bytes = fs::metadata(&file).await?.len();
+    let path = path(file.strip_prefix(root)?)?.to_owned();
+    let (sha256, range_sha256) = if path == RUNTIME_PATH {
+        storage::range_digests(file).await?
+    } else {
+        (storage::digest(file).await?, Vec::new())
+    };
     Ok(Artifact {
-        bytes: fs::metadata(&file).await?.len(),
-        path: file
-            .strip_prefix(root)?
-            .to_str()
-            .context("artifact path is not UTF-8")?
-            .into(),
-        sha256: storage::digest(file).await?,
+        bytes,
+        path,
+        sha256,
+        range_sha256,
     })
+}
+
+async fn pack_runtime(archive: PathBuf) -> Result<()> {
+    tokio::task::spawn_blocking(move || {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+
+        let mut source = std::fs::File::open(&archive)?;
+        let size = source.metadata()?.len();
+        if size == 0 {
+            return Ok(());
+        }
+        const SAMPLE_BYTES: u64 = 1024 * 1024;
+        let sample_size = size.min(SAMPLE_BYTES);
+        let samples = (size / sample_size).min(8);
+        let mut raw = vec![0; sample_size as usize];
+        let mut packed = 0;
+        for index in 0..samples {
+            let offset = (size - sample_size) / samples.saturating_sub(1).max(1) * index;
+            source.seek(SeekFrom::Start(offset))?;
+            source.read_exact(&mut raw)?;
+            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+            encoder.write_all(&raw)?;
+            packed += encoder.finish()?.len() as u64;
+        }
+        if packed * 100 >= sample_size * samples * 90 {
+            return Ok(());
+        }
+        source.rewind()?;
+        let temporary = archive.with_extension("gzip.partial");
+        let writer =
+            BufWriter::with_capacity(SAMPLE_BYTES as usize, std::fs::File::create(&temporary)?);
+        let mut encoder = GzEncoder::new(writer, Compression::fast());
+        std::io::copy(
+            &mut BufReader::with_capacity(SAMPLE_BYTES as usize, source),
+            &mut encoder,
+        )?;
+        encoder.finish()?.flush()?;
+        if std::fs::metadata(&temporary)?.len() < size - size / 20 {
+            std::fs::rename(temporary, archive)?;
+        } else {
+            std::fs::remove_file(temporary)?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+fn tmpfs_size(bytes: u64, meminfo: &str) -> Option<u64> {
+    let available = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemAvailable:"))?
+        .split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)?;
+    let size = bytes.checked_add(64 * 1024 * 1024)?;
+    (available >= size.checked_add(32 * GIB)?).then_some(size)
+}
+
+async fn mount_model_tmpfs(root: &Path, bytes: u64) -> bool {
+    let Ok(meminfo) = fs::read_to_string("/proc/meminfo").await else {
+        return false;
+    };
+    let Some(size) = tmpfs_size(bytes, &meminfo) else {
+        return false;
+    };
+    let directory = root.join("model");
+    let result = async {
+        fs::create_dir_all(&directory).await?;
+        let status = Command::new("mount")
+            .kill_on_drop(true)
+            .args([
+                "-t",
+                "tmpfs",
+                "-o",
+                &format!("size={size},mode=0755,nosuid,nodev,noexec"),
+                "tmpfs",
+            ])
+            .arg(&directory)
+            .status()
+            .await?;
+        ensure!(status.success(), "mount exited with {status}");
+        Ok::<_, anyhow::Error>(())
+    }
+    .await;
+    if let Err(error) = &result {
+        tracing::warn!(%error, "using boot disk for model weights");
+    }
+    result.is_ok()
+}
+
+async fn ensure_docker() -> Result<()> {
+    let docker_exists = Command::new("docker").arg("--version").output().await;
+    match docker_exists {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            for arguments in [&["update", "-qq"][..], &["install", "-y", "docker.io"][..]] {
+                let status = Command::new("apt-get")
+                    .kill_on_drop(true)
+                    .env("DEBIAN_FRONTEND", "noninteractive")
+                    .args(["-o", "DPkg::Lock::Timeout=60"])
+                    .args(arguments)
+                    .status()
+                    .await?;
+                ensure!(status.success(), "Docker installation failed ({status})");
+            }
+        }
+        Err(error) => return Err(error.into()),
+        Ok(output) => ensure!(output.status.success(), "Docker client is unavailable"),
+    }
+    if docker_output(["version", "--format", "{{.Server.Version}}"])
+        .await
+        .is_err()
+    {
+        let status = Command::new("systemctl")
+            .kill_on_drop(true)
+            .args(["start", "docker"])
+            .status()
+            .await?;
+        ensure!(status.success(), "could not start Docker ({status})");
+    }
+    Ok(())
+}
+
+async fn import_runtime(
+    storage: &Storage,
+    artifact: &Artifact,
+    url: Option<&String>,
+    root: &Path,
+) -> Result<()> {
+    if artifact.range_sha256.is_empty() {
+        tokio::try_join!(ensure_docker(), storage.download(artifact, url, root))?;
+        let archive = root.join(RUNTIME_PATH);
+        docker(["load", "-i", path(&archive)?]).await?;
+        fs::remove_file(archive).await?;
+    } else {
+        ensure_docker().await?;
+        let mut loader = Command::new("docker")
+            .args(["load", "--quiet"])
+            .stdin(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()?;
+        let mut stdin = loader.stdin.take().context("Docker import has no stdin")?;
+        storage.transfer(artifact, url, &mut stdin).await?;
+        drop(stdin);
+        let status = loader.wait().await?;
+        ensure!(status.success(), "Docker import failed ({status})");
+    }
+    Ok(())
 }
 
 pub async fn start(
@@ -305,21 +464,57 @@ pub async fn start(
     reports: &mpsc::Sender<Report>,
     root: &Path,
     manifest: Manifest,
+    urls: &BTreeMap<String, String>,
 ) -> Result<()> {
     manifest.validate()?;
     let started = Instant::now();
-    let verification = storage.download(&manifest, root).await?;
-    phase(
-        reports,
-        "download_artifacts",
-        started.elapsed().saturating_sub(verification),
-        Some(manifest.files.iter().map(|file| file.bytes).sum()),
-    )
-    .await;
-    phase(reports, "verify_artifacts", verification, None).await;
-    let started = Instant::now();
-    docker(["load", "-i", path(&root.join("runtime.tar"))?]).await?;
-    phase(reports, "import_image", started.elapsed(), None).await;
+    let runtime = manifest
+        .files
+        .iter()
+        .find(|file| file.path == RUNTIME_PATH)
+        .context("artifact manifest has no runtime archive")?;
+    let model = async {
+        let mut files: Vec<_> = manifest
+            .files
+            .iter()
+            .filter(|file| file.path != RUNTIME_PATH)
+            .collect();
+        files.sort_unstable_by_key(|file| Reverse(file.bytes));
+        let bytes = files.iter().map(|file| file.bytes).sum();
+        let in_ram = mount_model_tmpfs(root, bytes).await;
+        stream::iter(files)
+            .map(|file| async move {
+                storage
+                    .download(file, urls.get(&file.path), root)
+                    .await
+                    .with_context(|| format!("download and verify {}", file.path))
+            })
+            .buffer_unordered(4)
+            .try_for_each(|()| async { Ok(()) })
+            .await?;
+        let name = if in_ram {
+            "model_to_ram"
+        } else {
+            "model_to_disk"
+        };
+        phase(reports, name, started.elapsed(), Some(bytes)).await;
+        Ok::<_, anyhow::Error>(())
+    };
+    let image = async {
+        import_runtime(storage, runtime, urls.get(RUNTIME_PATH), root)
+            .await
+            .context("restore the staged vLLM runtime")?;
+        phase(
+            reports,
+            "runtime_transfer_and_import",
+            started.elapsed(),
+            Some(runtime.bytes),
+        )
+        .await;
+        Ok::<_, anyhow::Error>(())
+    };
+    tokio::try_join!(model, image)?;
+    phase(reports, "artifacts_ready", started.elapsed(), None).await;
     let started = Instant::now();
     let volume = format!("{}:/model:ro", path(&root.join("model"))?);
     docker([
@@ -489,4 +684,37 @@ async fn phase(reports: &mpsc::Sender<Report>, phase: &str, elapsed: Duration, b
             bytes,
         })
         .await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tmpfs_leaves_headroom_for_docker_and_the_engine() {
+        assert!(tmpfs_size(29 * GIB, "MemAvailable: 70000000 kB").is_some());
+        assert!(tmpfs_size(29 * GIB, "MemAvailable: 60000000 kB").is_none());
+        assert!(tmpfs_size(29 * GIB, "MemFree: 70000000 kB").is_none());
+    }
+
+    #[tokio::test]
+    async fn staged_runtime_compression_preserves_bytes_and_range_digests() {
+        use std::io::Read;
+
+        let archive =
+            std::env::temp_dir().join(format!("inferic-runtime-{}.tar", uuid::Uuid::new_v4()));
+        let raw = vec![7; 2 * 1024 * 1024];
+        fs::write(&archive, &raw).await.unwrap();
+        pack_runtime(archive.clone()).await.unwrap();
+        let encoded = fs::read(&archive).await.unwrap();
+        assert!(encoded.len() < raw.len() / 10);
+        let mut decoded = Vec::new();
+        flate2::read::GzDecoder::new(encoded.as_slice())
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, raw);
+        let (digest, ranges) = storage::range_digests(archive.clone()).await.unwrap();
+        assert_eq!(ranges, [digest]);
+        fs::remove_file(archive).await.unwrap();
+    }
 }

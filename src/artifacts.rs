@@ -10,6 +10,8 @@ pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
 pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";
 pub const IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
 pub const RELEASE: &str = "qwen38-27b-fp8-v1";
+pub const RUNTIME_PATH: &str = "runtime.tar";
+pub const PART_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Bucket {
@@ -30,6 +32,14 @@ pub struct Artifact {
     pub path: String,
     pub sha256: String,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub range_sha256: Vec<String>,
+}
+
+impl Artifact {
+    pub fn key(&self) -> String {
+        format!("{}/{}", self.sha256, self.path)
+    }
 }
 
 impl Manifest {
@@ -47,15 +57,44 @@ impl Manifest {
                     && valid_digest(&file.sha256),
                 "invalid artifact entry"
             );
+            ensure!(
+                file.range_sha256.is_empty()
+                    || (file.path == RUNTIME_PATH
+                        && file.range_sha256.len() as u64 == file.bytes.div_ceil(PART_BYTES)
+                        && file.range_sha256.iter().all(|digest| valid_digest(digest))),
+                "invalid runtime range digests"
+            );
         }
         ensure!(
-            files.contains("runtime.tar")
+            files.contains(RUNTIME_PATH)
                 && files.contains("model/config.json")
                 && files.iter().any(|name| name.ends_with(".safetensors")),
             "incomplete artifact release"
         );
         Ok(())
     }
+}
+
+pub fn download_urls(
+    bucket: &Bucket,
+    access: &str,
+    secret: &str,
+    manifest: &Manifest,
+) -> Result<BTreeMap<String, String>> {
+    manifest.validate()?;
+    manifest
+        .files
+        .iter()
+        .map(|file| {
+            let request = SignRequest {
+                method: "GET".into(),
+                key: format!("{}/{}", manifest.release, file.key()),
+                query: BTreeMap::new(),
+            };
+            let url = sign(bucket, access, secret, &request, false)?;
+            Ok((file.path.clone(), url))
+        })
+        .collect()
 }
 
 pub fn cached_manifest(store: &crate::store::Store) -> Result<Option<Value>> {
@@ -176,4 +215,49 @@ fn encode(value: &str) -> String {
         }
     }
     escaped
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_urls_are_pinned_to_validated_release_objects() {
+        let digest = "a".repeat(64);
+        let artifact = |path: &str| Artifact {
+            path: path.into(),
+            sha256: digest.clone(),
+            bytes: PART_BYTES + 1,
+            range_sha256: Vec::new(),
+        };
+        let mut manifest = Manifest {
+            release: RELEASE.into(),
+            revision: REVISION.into(),
+            image: IMAGE.into(),
+            files: vec![
+                artifact(RUNTIME_PATH),
+                artifact("model/config.json"),
+                artifact("model/model.safetensors"),
+            ],
+        };
+        manifest.validate().unwrap();
+        manifest.files[0].range_sha256 = vec![digest.clone()];
+        assert!(manifest.validate().is_err());
+        manifest.files[0].range_sha256.push(digest.clone());
+        let bucket = Bucket {
+            name: "inferic-test".into(),
+            region: "eu-north1".into(),
+        };
+        let urls = download_urls(&bucket, "access", "secret", &manifest).unwrap();
+        assert_eq!(urls.len(), manifest.files.len());
+        let runtime = reqwest::Url::parse(&urls[RUNTIME_PATH]).unwrap();
+        assert_eq!(runtime.host_str(), Some("storage.eu-north1.nebius.cloud"));
+        assert_eq!(
+            runtime.path(),
+            format!("/inferic-test/{RELEASE}/{digest}/{RUNTIME_PATH}")
+        );
+
+        manifest.files[1].range_sha256 = vec![digest.clone(), digest];
+        assert!(download_urls(&bucket, "access", "secret", &manifest).is_err());
+    }
 }

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -30,6 +30,8 @@ pub enum Command {
     },
     Artifacts {
         manifest: Value,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        urls: BTreeMap<String, String>,
     },
 }
 

@@ -115,7 +115,7 @@ async fn service(
         while commands.recv().await.is_some() {}
         return Ok(());
     }
-    let Some(Command::Artifacts { manifest }) = commands.recv().await else {
+    let Some(Command::Artifacts { manifest, urls }) = commands.recv().await else {
         anyhow::bail!("gateway did not send the artifact manifest");
     };
     model::start(
@@ -124,6 +124,7 @@ async fn service(
         reports,
         root,
         serde_json::from_value::<Manifest>(manifest)?,
+        &urls,
     )
     .await?;
     reports

@@ -633,7 +633,25 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             None,
         ));
         let manifest = app.manifest.lock().unwrap().clone().unwrap_or_default();
-        let _ = worker.send.send(Command::Artifacts { manifest });
+        let cloud = app.installed.lock().await.clone();
+        let urls = match cloud {
+            Some(cloud) => serde_json::from_value(manifest.clone())
+                .map_err(anyhow::Error::from)
+                .and_then(|parsed| {
+                    artifacts::download_urls(
+                        &cloud.bucket,
+                        &cloud.s3_access_key,
+                        &cloud.s3_secret_key,
+                        &parsed,
+                    )
+                })
+                .unwrap_or_else(|error| {
+                    tracing::warn!(%error, "worker will request artifact URLs individually");
+                    Default::default()
+                }),
+            None => Default::default(),
+        };
+        let _ = worker.send.send(Command::Artifacts { manifest, urls });
     }
     let (mut sink, mut source) = socket.split();
     let writer = async {

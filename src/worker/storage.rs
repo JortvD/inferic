@@ -1,4 +1,4 @@
-use crate::artifacts::{Artifact, Manifest};
+use crate::artifacts::{Artifact, Manifest, PART_BYTES};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use reqwest::{Client, Method, Response, StatusCode, header};
@@ -6,18 +6,17 @@ use serde::Deserialize;
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
+    borrow::Cow,
     future::Future,
     path::{Path, PathBuf},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, SeekFrom},
 };
 
-const MIB: u64 = 1024 * 1024;
-const PART_SIZE: u64 = 32 * MIB;
-const RANGE_SIZE: u64 = 64 * MIB;
+const RANGES_PER_ARTIFACT: usize = 8;
 
 #[derive(Clone)]
 pub struct Storage {
@@ -106,7 +105,7 @@ impl Storage {
             copied(artifact.bytes);
             return Ok(());
         }
-        if artifact.bytes <= PART_SIZE {
+        if artifact.bytes <= PART_BYTES {
             let bytes = fs::read(path).await?;
             retry(|| async {
                 checked(
@@ -149,12 +148,12 @@ impl Storage {
         let initiated: Initiated = quick_xml::de::from_str(&xml)?;
         let id = initiated.id;
         let result = async {
-            let parts = stream::iter(1..=size.div_ceil(PART_SIZE))
+            let parts = stream::iter(1..=size.div_ceil(PART_BYTES))
                 .map(|number| {
                     let id = &id;
                     async move {
-                        let start = (number - 1) * PART_SIZE;
-                        let length = (size - start).min(PART_SIZE);
+                        let start = (number - 1) * PART_BYTES;
+                        let length = (size - start).min(PART_BYTES);
                         let mut file = fs::File::open(path).await?;
                         file.seek(SeekFrom::Start(start)).await?;
                         let mut bytes = vec![0; length as usize];
@@ -234,51 +233,78 @@ impl Storage {
         .await
     }
 
-    pub async fn download(&self, manifest: &Manifest, root: &Path) -> Result<Duration> {
-        let mut files = Vec::new();
-        let mut ranges = Vec::new();
-        for artifact in &manifest.files {
-            let target = root.join(&artifact.path);
-            fs::create_dir_all(
-                target
-                    .parent()
-                    .context("artifact has no parent directory")?,
-            )
-            .await?;
-            let temporary = root.join(format!("{}.inferic.partial", artifact.path));
-            let file = fs::File::create(&temporary).await?;
-            file.set_len(artifact.bytes).await?;
-            let key = artifact.key();
-            let url = retry(|| self.sign(Method::GET, &key, &[])).await?;
-            for offset in (0..artifact.bytes).step_by(RANGE_SIZE as usize) {
-                ranges.push((&artifact.bytes, offset, url.clone(), temporary.clone()));
-            }
-            files.push((artifact, target, temporary));
+    pub async fn download(
+        &self,
+        artifact: &Artifact,
+        signed_url: Option<&String>,
+        root: &Path,
+    ) -> Result<()> {
+        let target = root.join(&artifact.path);
+        fs::create_dir_all(
+            target
+                .parent()
+                .context("artifact has no parent directory")?,
+        )
+        .await?;
+        let partial = root.join(format!("{}.inferic.partial", artifact.path));
+        let mut file = fs::File::create(&partial).await?;
+        file.set_max_buf_size(8 * 1024 * 1024);
+        let result = self.transfer(artifact, signed_url, &mut file).await;
+        drop(file);
+        if let Err(error) = result {
+            let _ = fs::remove_file(&partial).await;
+            return Err(error);
         }
-        stream::iter(ranges)
-            .map(|(size, begin, url, target)| async move {
-                let end = (begin + RANGE_SIZE).min(*size) - 1;
-                retry(|| self.range(&url, &target, begin, end, *size)).await
-            })
-            .buffer_unordered(24)
-            .try_collect::<Vec<_>>()
-            .await?;
-        let began = Instant::now();
-        stream::iter(files)
-            .map(|(artifact, target, temporary)| async move {
-                verify(&temporary, &artifact.sha256)
-                    .await
-                    .with_context(|| format!("verify {}", artifact.path))?;
-                fs::rename(temporary, target).await?;
-                Ok::<_, anyhow::Error>(())
-            })
-            .buffer_unordered(4)
-            .try_collect::<Vec<_>>()
-            .await?;
-        Ok(began.elapsed())
+        fs::rename(partial, target).await?;
+        Ok(())
     }
 
-    async fn range(&self, url: &str, path: &Path, begin: u64, end: u64, size: u64) -> Result<()> {
+    pub async fn transfer(
+        &self,
+        artifact: &Artifact,
+        signed_url: Option<&String>,
+        output: &mut (impl AsyncWrite + Unpin),
+    ) -> Result<()> {
+        let url = match signed_url {
+            Some(url) => Cow::Borrowed(url.as_str()),
+            None => {
+                let key = artifact.key();
+                Cow::Owned(retry(|| self.sign(Method::GET, &key, &[])).await?)
+            }
+        };
+        let url = url.as_ref();
+        let mut parts = stream::iter((0..artifact.bytes).step_by(PART_BYTES as usize).enumerate())
+            .map(|(index, begin)| async move {
+                let end = begin.saturating_add(PART_BYTES).min(artifact.bytes) - 1;
+                let digest = artifact.range_sha256.get(index).map(String::as_str);
+                retry(|| async {
+                    let part = self.range(url, begin, end, artifact.bytes).await?;
+                    if let Some(expected) = digest {
+                        verify_bytes(&part, expected)?;
+                    }
+                    Ok(part)
+                })
+                .await
+            })
+            .buffered(RANGES_PER_ARTIFACT);
+        let mut hash = artifact.range_sha256.is_empty().then(Sha256::new);
+        while let Some(part) = parts.try_next().await? {
+            if let Some(hash) = &mut hash {
+                hash.update(&part);
+            }
+            output.write_all(&part).await?;
+        }
+        if let Some(hash) = hash {
+            ensure!(
+                hex::encode(hash.finalize()) == artifact.sha256,
+                "artifact SHA-256 mismatch"
+            );
+        }
+        output.flush().await?;
+        Ok(())
+    }
+
+    async fn range(&self, url: &str, begin: u64, end: u64, size: u64) -> Result<Vec<u8>> {
         let mut response = checked(
             self.client
                 .get(url)
@@ -297,43 +323,61 @@ impl Storage {
                     .is_some_and(|value| value == &expected),
             "Object Storage returned incorrect range"
         );
-        let mut file = fs::OpenOptions::new().write(true).open(path).await?;
-        file.seek(SeekFrom::Start(begin)).await?;
-        let mut left = end - begin + 1;
+        let length = (end - begin + 1) as usize;
+        let mut part = Vec::with_capacity(length);
         while let Some(chunk) = response
             .chunk()
             .await
             .map_err(reqwest::Error::without_url)?
         {
-            ensure!(chunk.len() as u64 <= left, "oversized Object Storage range");
-            file.write_all(&chunk).await?;
-            left -= chunk.len() as u64;
+            ensure!(
+                chunk.len() <= length - part.len(),
+                "oversized Object Storage range"
+            );
+            part.extend_from_slice(&chunk);
         }
-        ensure!(left == 0, "incomplete Object Storage range");
-        file.flush().await?;
-        Ok(())
+        ensure!(part.len() == length, "incomplete Object Storage range");
+        Ok(part)
     }
 }
 
-impl Artifact {
-    fn key(&self) -> String {
-        format!("{}/{}", self.sha256, self.path)
-    }
+fn verify_bytes(bytes: &[u8], expected: &str) -> Result<()> {
+    ensure!(
+        hex::encode(Sha256::digest(bytes)) == expected,
+        "artifact range SHA-256 mismatch"
+    );
+    Ok(())
+}
+
+pub async fn range_digests(path: PathBuf) -> Result<(String, Vec<String>)> {
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut remaining = file.metadata()?.len();
+        let mut buffer = vec![0; PART_BYTES as usize];
+        let mut full = Sha256::new();
+        let mut ranges = Vec::new();
+        while remaining > 0 {
+            let length = remaining.min(PART_BYTES) as usize;
+            let part = &mut buffer[..length];
+            file.read_exact(part)?;
+            full.update(&*part);
+            ranges.push(hex::encode(Sha256::digest(part)));
+            remaining -= length as u64;
+        }
+        Ok((hex::encode(full.finalize()), ranges))
+    })
+    .await?
 }
 
 pub async fn digest(path: PathBuf) -> Result<String> {
     tokio::task::spawn_blocking(move || {
-        let mut file = std::io::BufReader::new(std::fs::File::open(path)?);
+        let mut file = std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(path)?);
         let mut hash = Sha256::new();
         std::io::copy(&mut file, &mut hash)?;
         Ok(hex::encode(hash.finalize()))
     })
     .await?
-}
-
-pub async fn verify(path: &Path, expected: &str) -> Result<()> {
-    ensure!(digest(path.into()).await? == expected, "SHA-256 mismatch");
-    Ok(())
 }
 
 pub async fn checked(response: Response) -> Result<Response> {
@@ -369,4 +413,102 @@ where
         }
     }
     operation().await.map_err(|error| anyhow!("{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{Router, body::Bytes, http::HeaderMap, routing::get};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn verified_ranges_stream_in_order_and_legacy_files_publish_atomically() {
+        let root = std::env::temp_dir().join(format!("inferic-transfer-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&root).await.unwrap();
+        let mut data = vec![7; PART_BYTES as usize];
+        data.extend_from_slice(b"last part");
+        let sha256 = hex::encode(Sha256::digest(&data));
+        let range_sha256 = data
+            .chunks(PART_BYTES as usize)
+            .map(|part| hex::encode(Sha256::digest(part)))
+            .collect();
+        let data = Bytes::from(data);
+        let sample = data.clone();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let retries = attempts.clone();
+        let router = Router::new().route(
+            "/object",
+            get(move |headers: HeaderMap| {
+                let sample = sample.clone();
+                let retries = retries.clone();
+                async move {
+                    let range = headers[header::RANGE]
+                        .to_str()
+                        .unwrap()
+                        .strip_prefix("bytes=")
+                        .unwrap();
+                    let (start, end) = range.split_once('-').unwrap();
+                    let start: usize = start.parse().unwrap();
+                    let end: usize = end.parse().unwrap();
+                    let part = sample.slice(start..=end);
+                    let part = if start > 0 && retries.fetch_add(1, Ordering::Relaxed) == 0 {
+                        Bytes::from(vec![0; part.len()])
+                    } else {
+                        part
+                    };
+                    (
+                        StatusCode::PARTIAL_CONTENT,
+                        [(
+                            header::CONTENT_RANGE,
+                            format!("bytes {start}-{end}/{}", sample.len()),
+                        )],
+                        part,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/object", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let storage = Storage {
+            client: Client::builder().no_proxy().build().unwrap(),
+            signer: String::new(),
+            token: String::new(),
+            release: String::new(),
+        };
+        let runtime = Artifact {
+            path: "runtime.tar".into(),
+            bytes: data.len() as u64,
+            sha256: sha256.clone(),
+            range_sha256,
+        };
+        let mut target = Vec::new();
+        storage
+            .transfer(&runtime, Some(&url), &mut target)
+            .await
+            .unwrap();
+        assert_eq!(target.as_slice(), data.as_ref());
+        assert_eq!(attempts.load(Ordering::Relaxed), 2);
+
+        let mut legacy = Artifact {
+            path: "model/test.safetensors".into(),
+            bytes: data.len() as u64,
+            sha256: "0".repeat(64),
+            range_sha256: Vec::new(),
+        };
+        assert!(storage.download(&legacy, Some(&url), &root).await.is_err());
+        assert!(!root.join(&legacy.path).exists());
+        legacy.sha256 = sha256;
+        storage.download(&legacy, Some(&url), &root).await.unwrap();
+        assert_eq!(
+            fs::read(root.join(&legacy.path)).await.unwrap().as_slice(),
+            data.as_ref()
+        );
+        server.abort();
+        fs::remove_dir_all(root).await.unwrap();
+    }
 }

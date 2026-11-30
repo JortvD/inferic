@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { ArtifactStaging, NebiusSetup, post, type StagingStatus } from "./nebius";
+import { NebiusSetup, post, type StagingStatus } from "./nebius";
 import { SpotWorkerHistory, SpotWorkerDetails } from "./worker-history";
 import { elapsed, formatPrice } from "./format";
 import "./style.css";
@@ -118,10 +118,13 @@ function Dashboard() {
           <div><h1>Inference</h1><p className="muted">Qwen3.8-27B-FP8 on Nebius spot</p></div>
           <span className={`status ${state === "ready" ? "online" : ""}`}>{labels[state] ?? "Connecting"}</span>
         </div>
-        <ArtifactStaging staging={worker.staging} busy={status.installing} />
-        {!status.artifact_ready && <NebiusSetup busy={status.installing} configured={status.configured} bucketProject={status.bucket_project} refresh={refresh} />}
+        {(!status.artifact_ready || worker.staging) && <NebiusSetup
+          busy={status.installing} configured={status.configured} bucketProject={status.bucket_project}
+          artifactReady={status.artifact_ready} staging={worker.staging} detail={worker.detail}
+          gateway={status.gateway} refresh={refresh}
+        />}
         <div className="overview">
-          <section className="panel">
+          <section className="panel" id="codex-gateway">
             <h2>Codex gateway</h2>
             <div className="copy-row">
               <code>{status.gateway}</code>

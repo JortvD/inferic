@@ -55,6 +55,7 @@ pub struct ProjectDiscovery {
 
 #[derive(Serialize)]
 pub struct DiscoveredProjects {
+    pub service_account_id: String,
     pub anchor_project: String,
     pub projects: Vec<NebiusProject>,
 }
@@ -93,6 +94,7 @@ pub async fn discover(owner: Uuid, input: ProjectDiscovery) -> Result<Discovered
         "could not list projects; check the service account's tenant project-listing permissions",
     )?;
     Ok(DiscoveredProjects {
+        service_account_id: provider.service_account_id().into(),
         anchor_project,
         projects,
     })

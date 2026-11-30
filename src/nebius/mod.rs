@@ -65,6 +65,10 @@ pub struct Nebius {
 }
 
 impl Nebius {
+    pub fn service_account_id(&self) -> &str {
+        &self.auth.credentials.service_account_id
+    }
+
     pub fn new(id: Uuid, settings: Settings, credentials: Credentials) -> Result<Self, Error> {
         let http = reqwest::Client::builder()
             .timeout(Duration::from_secs(12))

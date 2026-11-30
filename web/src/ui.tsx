@@ -1,0 +1,132 @@
+import { cloneElement, useId, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactElement,
+  type ReactNode, type SelectHTMLAttributes } from "react";
+
+export const container = "mx-auto w-full max-w-[72rem] px-4 sm:px-7 lg:px-10";
+export const link = "font-medium text-accent underline-offset-4 hover:underline";
+export const muted = "text-sm leading-relaxed text-slate-600";
+const surface = "min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs";
+const control = "min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-500 disabled:bg-slate-50 disabled:text-slate-600";
+
+export function Page({ children }: { children: ReactNode }) {
+  return <main className={container + " space-y-5 py-7 sm:space-y-6 sm:py-10"}>{children}</main>;
+}
+
+export function PageHeading({ title, description, action }: {
+  title: string;
+  description?: ReactNode;
+  action?: ReactNode;
+}) {
+  return <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
+    <div className="min-w-0">
+      <h1 className="text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">{title}</h1>
+      {description && <p className={"mt-1 " + muted}>{description}</p>}
+    </div>
+    {action}
+  </div>;
+}
+
+export function Card({ title, children, action, id, titleId }: {
+  title?: string;
+  children: ReactNode;
+  action?: ReactNode;
+  id?: string;
+  titleId?: string;
+}) {
+  return <section id={id} className={surface + " p-4 sm:p-6"} aria-labelledby={titleId}>
+    {title && <div className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+      <h2 id={titleId} className="text-base font-semibold tracking-tight text-slate-950">{title}</h2>
+      {action}
+    </div>}
+    {children}
+  </section>;
+}
+
+const buttonStyles = {
+  primary: "border-transparent bg-accent text-white shadow-xs hover:bg-accent-strong",
+  secondary: "border-slate-300 bg-white text-slate-800 shadow-xs hover:bg-slate-50",
+  plain: "border-transparent text-accent hover:bg-blue-50",
+};
+
+export function Button({ variant = "secondary", type = "button", className = "", ...props }:
+  ButtonHTMLAttributes<HTMLButtonElement> & { variant?: keyof typeof buttonStyles }) {
+  return <button type={type}
+    className={"inline-flex min-h-9 cursor-pointer items-center justify-center rounded-lg border px-3 py-1.5 text-center text-sm font-semibold transition-colors disabled:cursor-default disabled:opacity-55 " + buttonStyles[variant] + " " + className}
+    {...props} />;
+}
+
+export function Actions({ children }: { children: ReactNode }) {
+  return <div className="flex flex-wrap items-center gap-2.5">{children}</div>;
+}
+
+export function Input({ className = "", ...props }: InputHTMLAttributes<HTMLInputElement>) {
+  return <input className={control + " " + className} {...props} />;
+}
+
+export function Select(props: SelectHTMLAttributes<HTMLSelectElement>) {
+  return <select {...props} className={control} />;
+}
+
+export function Field({ label, hint, children }: {
+  label: string;
+  hint?: ReactNode;
+  children: ReactElement<{ id?: string; "aria-describedby"?: string }>;
+}) {
+  const id = useId();
+  const hintId = id + "-hint";
+  return <div className="grid min-w-0 content-start gap-1.5">
+    <label htmlFor={id} className="text-sm font-medium text-slate-800">{label}</label>
+    {cloneElement(children, { id, "aria-describedby": hint ? hintId : undefined })}
+    {hint && <p id={hintId} className="text-xs leading-relaxed text-slate-600 [overflow-wrap:anywhere]">{hint}</p>}
+  </div>;
+}
+
+const badgeStyles = {
+  neutral: "border-slate-200 bg-slate-50 text-slate-700",
+  active: "border-blue-200 bg-blue-50 text-blue-800",
+  success: "border-emerald-200 bg-emerald-50 text-emerald-800",
+  warning: "border-amber-200 bg-amber-50 text-amber-900",
+  error: "border-rose-200 bg-rose-50 text-rose-800",
+};
+
+export function Badge({ tone = "neutral", children }: { tone?: keyof typeof badgeStyles; children: ReactNode }) {
+  return <span className={"inline-flex w-fit items-center rounded-full border px-2.5 py-0.5 text-xs font-semibold whitespace-nowrap " + badgeStyles[tone]}>{children}</span>;
+}
+
+export function Notice({ tone = "info", title, children }: {
+  tone?: "info" | "success" | "warning" | "error";
+  title?: string;
+  children: ReactNode;
+}) {
+  const styles = {
+    info: "border-slate-200 bg-slate-50 text-slate-700",
+    success: "border-emerald-200 bg-emerald-50 text-emerald-900",
+    warning: "border-amber-200 bg-amber-50 text-amber-950",
+    error: "border-rose-200 bg-rose-50 text-rose-900",
+  };
+  return <div role={tone === "error" ? "alert" : tone === "info" ? undefined : "status"}
+    className={"space-y-2 rounded-lg border px-3.5 py-3 text-sm leading-relaxed [overflow-wrap:anywhere] " + styles[tone]}>
+    {title && <p className="font-semibold">{title}</p>}
+    {children}
+  </div>;
+}
+
+export function Facts({ rows }: { rows: readonly (readonly [string, ReactNode])[] }) {
+  return <dl className="divide-y divide-slate-100 text-sm">
+    {rows.map(([label, value], index) => <div key={label + "-" + index}
+      className="grid grid-cols-[minmax(0,2fr)_minmax(0,3fr)] items-baseline gap-3 py-2.5 first:pt-0 last:pb-0">
+      <dt className="text-slate-600">{label}</dt>
+      <dd className="text-right font-medium text-slate-800 tabular-nums [overflow-wrap:anywhere]">{value}</dd>
+    </div>)}
+  </dl>;
+}
+
+export function DataTable({ label, columns, children }: { label: string; columns: readonly string[]; children: ReactNode }) {
+  return <div className="overflow-x-auto rounded-lg border border-slate-200" tabIndex={0} role="region" aria-label={label}>
+    <table className="w-full border-collapse text-left text-sm tabular-nums">
+      <thead className="bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-600">
+        <tr>{columns.map(column => <th key={column} scope="col" className="px-3.5 py-2.5 font-semibold">{column}</th>)}</tr>
+      </thead>
+      <tbody className="divide-y divide-slate-100 border-t border-slate-200 [&_td]:px-3.5 [&_td]:py-3 [&_tr:hover]:bg-slate-50/80">{children}</tbody>
+    </table>
+  </div>;
+}

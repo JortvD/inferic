@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
+import { errorMessage } from "./api";
 import { elapsed, formatPrice } from "./format";
+import { Badge, Card, DataTable, Facts, link, muted, Notice, Page, PageHeading } from "./ui";
 
 interface Worker {
   id: string;
@@ -75,7 +77,7 @@ function useWorkerHistory<T>(endpoint: string) {
           setError("");
         }
       } catch (error) {
-        if (!controller.signal.aborted) setError(error instanceof Error ? error.message : String(error));
+        if (!controller.signal.aborted) setError(errorMessage(error));
       } finally {
         pending = false;
       }
@@ -90,98 +92,108 @@ function useWorkerHistory<T>(endpoint: string) {
   return { data, error };
 }
 
-function WorkerStatus({ worker }: { worker: Worker }) {
-  const tone = worker.state === "ready" ? "online" : worker.state === "failed" ? "failed" : "";
-  return <span className={`status ${tone}`}>{labels[worker.state] ?? worker.state}</span>;
+function WorkerStatus({ state }: { state: string }) {
+  const tone = state === "ready" ? "success" : state === "failed" ? "error"
+    : state === "released" ? "neutral" : "active";
+  return <Badge tone={tone}>{labels[state] ?? state}</Badge>;
 }
 
-export function SpotWorkerHistory({ preview = false }: { preview?: boolean }) {
+export function WorkerHistory({ preview = false }: { preview?: boolean }) {
   const before = preview ? null : new URLSearchParams(window.location.search).get("before");
-  const { data, error } = useWorkerHistory<WorkerPage>(before ? `/api/workers?before=${encodeURIComponent(before)}` : "/api/workers");
-  const rows = preview ? data?.workers.slice(0, 5) : data?.workers;
-  return <section className={preview ? "panel" : undefined} aria-labelledby="worker-history-title">
-    <div className="history-heading">
-      {preview ? <h2 id="worker-history-title">Recent workers</h2> : <h1 id="worker-history-title">Workers</h1>}
-      {preview && <a href="/workers">View all workers</a>}
-    </div>
-    {error && <p className="error" role="alert">{error}</p>}
-    {!data && !error && <p className="muted">Loading workers…</p>}
-    {rows?.length === 0 && <p className="muted">Worker history appears when Inferic attempts a spot launch.</p>}
-    {!!rows?.length && <div className={preview ? "table-wrap" : "panel table-wrap"}>
-      <table>
-        <thead><tr><th>Worker</th><th>Region</th><th>Status</th><th>Launch quote</th><th>Started</th></tr></thead>
-        <tbody>{rows.map(worker => <tr key={worker.id}>
-          <td><a className="worker-link" href={`/workers/${worker.id}`}>{worker.offer.gpu || worker.offer.platform}
-            <code>{worker.id.slice(0, 8)}</code>
-          </a></td>
-          <td>{worker.offer.region}</td>
-          <td><WorkerStatus worker={worker} /></td>
-          <td>{formatPrice(worker.offer.gpu_hour_microusd)} / hr</td>
-          <td>{timestamp(worker.started_at)}</td>
-        </tr>)}</tbody>
-      </table>
-    </div>}
-    {!preview && (before || data?.next_before) && <nav className="history-navigation" aria-label="Worker history pages">
-      {before && <a href="/workers">Latest workers</a>}
-      {data?.next_before && <a href={`/workers?before=${data.next_before}`}>Older workers</a>}
+  const endpoint = before ? "/api/workers?before=" + encodeURIComponent(before) : "/api/workers";
+  const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
+  const workers = preview ? data?.workers.slice(0, 5) : data?.workers;
+  const history = <div className="space-y-3">
+    {error && <Notice tone="error">{error}</Notice>}
+    {!data && !error && <p className={muted}>Loading workers…</p>}
+    {workers?.length === 0 && <p className={muted}>Worker history appears when Inferic attempts a spot launch.</p>}
+    {!!workers?.length && <DataTable label="Worker history" columns={["Worker", "Region", "Status", "Launch quote", "Started"]}>
+      {workers.map(worker => <tr key={worker.id}>
+        <td className="whitespace-nowrap">
+          <a className={link} href={"/workers/" + worker.id}>{worker.offer.gpu || worker.offer.platform}
+            <code className="mt-0.5 block font-normal text-slate-600">{worker.id.slice(0, 8)}</code>
+          </a>
+        </td>
+        <td>{worker.offer.region}</td>
+        <td><WorkerStatus state={worker.state} /></td>
+        <td className="whitespace-nowrap">{formatPrice(worker.offer.gpu_hour_microusd)} / hr</td>
+        <td className="whitespace-nowrap text-slate-600">{timestamp(worker.started_at)}</td>
+      </tr>)}
+    </DataTable>}
+  </div>;
+
+  if (preview) return <Card title="Recent workers" titleId="worker-history-title"
+    action={<a href="/workers" className={link + " text-sm"}>View all workers</a>}>
+    {history}
+  </Card>;
+
+  return <Page>
+    <PageHeading title="Workers" />
+    <Card>{history}</Card>
+    {(before || data?.next_before) && <nav className="flex flex-wrap items-center gap-5 text-sm" aria-label="Worker history pages">
+      {before && <a className={link} href="/workers">Latest workers</a>}
+      {data?.next_before && <a className={link} href={"/workers?before=" + data.next_before}>Older workers</a>}
     </nav>}
-  </section>;
+  </Page>;
 }
 
-export function SpotWorkerDetails({ id }: { id: string }) {
-  const { data, error } = useWorkerHistory<WorkerDetail>(`/api/workers/${encodeURIComponent(id)}`);
+function WorkerLog({ entries }: { entries: Entry[] }) {
+  return <Card title="Worker log">
+    {entries.length === 0 ? <p className={muted}>Worker events will appear here.</p> :
+      <ol className="divide-y divide-slate-100">
+        {entries.map((entry, index) => <li key={index}
+          className="grid grid-cols-[1fr_auto] items-baseline gap-x-4 gap-y-1 py-3 text-sm first:pt-0 last:pb-0 sm:grid-cols-[max-content_5rem_minmax(0,1fr)]">
+          <time className="text-xs text-slate-600 tabular-nums" dateTime={new Date(entry.at * 1000).toISOString()}>{timestamp(entry.at)}</time>
+          <Badge tone={entry.level === "error" ? "error" : entry.level === "warning" ? "warning" : "neutral"}>
+            <span className="capitalize">{entry.level}</span>
+          </Badge>
+          <div className="col-span-full grid gap-1 text-slate-800 [overflow-wrap:anywhere] sm:col-span-1">
+            <span>{entry.message}</span>
+            {(entry.elapsed_ms !== null || entry.bytes !== null) && <span className="text-xs text-slate-600 tabular-nums">
+              {[
+                entry.elapsed_ms === null ? null : elapsed(entry.elapsed_ms),
+                entry.bytes === null ? null : (entry.bytes / 2 ** 30).toFixed(2) + " GiB",
+              ].filter(Boolean).join(" · ")}
+            </span>}
+          </div>
+        </li>)}
+      </ol>}
+  </Card>;
+}
+
+export function WorkerDetails({ id }: { id: string }) {
+  const { data, error } = useWorkerHistory<WorkerDetail>("/api/workers/" + encodeURIComponent(id));
   const worker = data?.worker;
-  return <main>
-    <a className="back-link" href="/workers">← All workers</a>
-    {error && <p className="error" role="alert">{error}</p>}
-    {!worker && !error && <p className="muted">Loading worker…</p>}
+  return <Page>
+    <a href="/workers" className={link + " inline-block text-sm"}>← All workers</a>
+    {error && <Notice tone="error">{error}</Notice>}
+    {!worker && !error && <p className={muted}>Loading worker…</p>}
     {worker && data && <>
-      <div className="section-title">
-        <div><h1>{worker.offer.gpu || worker.offer.platform}</h1>
-          <p className="muted">{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></p></div>
-        <WorkerStatus worker={worker} />
+      <PageHeading title={worker.offer.gpu || worker.offer.platform}
+        description={<>{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></>}
+        action={<WorkerStatus state={worker.state} />} />
+      <div className="grid items-start gap-4 lg:grid-cols-2">
+        <Card title="Placement">
+          <Facts rows={[
+            ["Worker ID", <code>{worker.id}</code>],
+            ["Nebius instance", <code>{worker.instance_id ?? "—"}</code>],
+            ["Project", <code>{worker.offer.project_id}</code>],
+            ["Preset", worker.offer.preset],
+            ["Launch quote", formatPrice(worker.offer.gpu_hour_microusd) + " / GPU-hour"],
+            ["Model", worker.model],
+            ["Model revision", <code>{worker.revision}</code>],
+          ]} />
+        </Card>
+        <Card title="Lifecycle">
+          <Facts rows={[
+            ["Launch requested", timestamp(worker.started_at)],
+            ["Time to ready", worker.ready_ms === null ? "—" : elapsed(worker.ready_ms)],
+            ["Resources released", timestamp(worker.ended_at)],
+            ...(worker.outcome ? [["Outcome", worker.outcome] as const] : []),
+          ]} />
+        </Card>
       </div>
-      <div className="overview">
-        <section className="panel">
-          <h2>Placement</h2>
-          <dl>
-            <div><dt>Worker ID</dt><dd><code>{worker.id}</code></dd></div>
-            <div><dt>Nebius instance</dt><dd><code>{worker.instance_id ?? "—"}</code></dd></div>
-            <div><dt>Project</dt><dd><code>{worker.offer.project_id}</code></dd></div>
-            <div><dt>Preset</dt><dd>{worker.offer.preset}</dd></div>
-            <div><dt>Launch quote</dt><dd>{formatPrice(worker.offer.gpu_hour_microusd)} / GPU-hour</dd></div>
-            <div><dt>Model</dt><dd>{worker.model}</dd></div>
-            <div><dt>Model revision</dt><dd><code>{worker.revision}</code></dd></div>
-          </dl>
-        </section>
-        <section className="panel">
-          <h2>Lifecycle</h2>
-          <dl>
-            <div><dt>Launch requested</dt><dd>{timestamp(worker.started_at)}</dd></div>
-            <div><dt>Time to ready</dt><dd>{worker.ready_ms === null ? "—" : elapsed(worker.ready_ms)}</dd></div>
-            <div><dt>Resources released</dt><dd>{timestamp(worker.ended_at)}</dd></div>
-            {worker.outcome && <div><dt>Outcome</dt><dd>{worker.outcome}</dd></div>}
-          </dl>
-        </section>
-      </div>
-      <section className="panel">
-        <h2>Worker log</h2>
-        {data.entries.length === 0 ? <p className="muted">Worker events will appear here.</p> : <ol className="worker-log">
-          {data.entries.map((entry, index) => <li key={index}>
-            <time dateTime={new Date(entry.at * 1000).toISOString()}>{timestamp(entry.at)}</time>
-            <span className={`log-level ${entry.level}`}>{entry.level}</span>
-            <div className="log-message">
-              <span>{entry.message}</span>
-              {(entry.elapsed_ms !== null || entry.bytes !== null) && <span className="field-hint">
-                {[
-                  entry.elapsed_ms === null ? null : elapsed(entry.elapsed_ms),
-                  entry.bytes === null ? null : `${(entry.bytes / 2 ** 30).toFixed(2)} GiB`,
-                ].filter(Boolean).join(" · ")}
-              </span>}
-            </div>
-          </li>)}
-        </ol>}
-      </section>
+      <WorkerLog entries={data.entries} />
     </>}
-  </main>;
+  </Page>;
 }

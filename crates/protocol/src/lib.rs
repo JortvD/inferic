@@ -202,6 +202,9 @@ pub enum Report {
         id: Uuid,
         batch: CheckpointBatch,
     },
+    Draining {
+        id: Uuid,
+    },
     Preempting,
     Handoff {
         gpu: Option<GpuCheckpoint>,

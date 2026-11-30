@@ -99,11 +99,7 @@ fn app(dir: &TestDir) -> Shared {
 
 fn worker(app: &Shared) -> (Arc<Worker>, mpsc::UnboundedReceiver<Command>) {
     let (send, commands) = mpsc::unbounded_channel();
-    let worker = Arc::new(Worker {
-        id: Uuid::new_v4(),
-        send,
-        pending: Mutex::new(HashMap::new()),
-    });
+    let worker = Arc::new(Worker::new(Uuid::new_v4(), send));
     app.ready.send_replace(Some(worker.clone()));
     (worker, commands)
 }
@@ -522,6 +518,45 @@ async fn models_does_not_launch_and_admin_is_loopback_only() {
 }
 
 #[tokio::test]
+async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (first, mut commands) = worker(&app);
+    let (reports, mut events) = mpsc::unbounded_channel();
+    *app.slot.lock().unwrap() = Some(Slot {
+        record: SlotRecord {
+            id: first.id,
+            project: "fixture".into(),
+            staging: false,
+        },
+        token: "fixture".into(),
+        reports: SlotReports::Inference(reports),
+        connected: true,
+    });
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected existing worker assignment");
+    };
+    first.stop_accepting();
+    let (sender, mut frames) = mpsc::unbounded_channel();
+    assert!(!first.register(Uuid::new_v4(), sender));
+    assert!(frames.recv().await.is_none());
+    deliver(&first, id, WorkerEvent::Draining).await;
+    let (_second, mut replacement) = worker(&app);
+    assert!(
+        matches!(receive(&mut replacement).await, Command::Infer { id: resumed, .. } if resumed == id)
+    );
+    assert!(matches!(
+        events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_eq!(first.disconnect(), 0);
+    let (sender, _) = mpsc::unbounded_channel();
+    assert!(!first.register(Uuid::new_v4(), sender));
+    drop(response);
+}
+
+#[tokio::test]
 async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -542,7 +577,7 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     while visible.len() < 3 {
         visible.extend(sse_data(&body.next().await.unwrap().unwrap()));
     }
-    first.pending.lock().unwrap().clear();
+    first.disconnect();
     let (second, mut second_commands) = worker(&app);
     let Command::Infer {
         id: resumed, tail, ..
@@ -626,7 +661,7 @@ async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() 
     while visible.len() < 2 {
         visible.extend(sse_data(&stream.next().await.unwrap().unwrap()));
     }
-    first.pending.lock().unwrap().clear();
+    first.disconnect();
     let (_replacement, mut commands) = worker(&app);
     let Command::Infer {
         request,

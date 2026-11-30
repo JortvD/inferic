@@ -227,8 +227,14 @@ impl Attempt {
         journal: &Journal<'_>,
     ) -> Option<Self> {
         let (sender, frames) = mpsc::unbounded_channel();
-        worker.pending.lock().unwrap().insert(id, sender);
-        app.checkpoint_keys.lock().unwrap().get_mut(&id)?.worker = Some(worker.id);
+        {
+            let mut checkpoints = app.checkpoint_keys.lock().unwrap();
+            let state = checkpoints.get_mut(&id)?;
+            if !worker.register(id, sender) {
+                return None;
+            }
+            state.worker = Some(worker.id);
+        }
         app.metrics.dispatched();
         let attempt = Self {
             app: app.clone(),
@@ -255,7 +261,7 @@ impl Attempt {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
-        self.worker.pending.lock().unwrap().remove(&self.id);
+        self.worker.unregister(self.id);
         self.app.metrics.undispatched();
         if let Some(state) = self.app.checkpoint_keys.lock().unwrap().get_mut(&self.id)
             && state.worker == Some(self.worker.id)
@@ -348,8 +354,13 @@ async fn stream(
                     message,
                     retryable: false,
                 } => return Err(message),
+                WorkerEvent::Draining => {
+                    recovery_started.get_or_insert_with(Instant::now);
+                    break;
+                }
                 WorkerEvent::Failed {
-                    retryable: true, ..
+                    retryable: true,
+                    message,
                 } => {
                     app.ready.send_if_modified(|ready| {
                         if ready
@@ -369,8 +380,7 @@ async fn stream(
                         .as_ref()
                         .filter(|slot| Some(slot.record.id) == previous_worker)
                     {
-                        slot.reports
-                            .failed("vLLM generation transport failed".into());
+                        slot.reports.failed(message);
                     }
                     app.wake.notify_one();
                     recovery_started.get_or_insert_with(Instant::now);

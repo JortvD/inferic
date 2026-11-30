@@ -296,13 +296,7 @@ async fn service(
                 tasks.0.insert(id, (task, flow));
             }
             Command::Infer { id, .. } => {
-                reports
-                    .send(Report::Failed {
-                        id: Some(id),
-                        message: "worker is draining".into(),
-                        retryable: true,
-                    })
-                    .await?;
+                reports.send(Report::Draining { id }).await?;
             }
             Command::Cancel { id } => {
                 if let Some((task, _)) = tasks.0.remove(&id) {

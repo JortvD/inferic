@@ -88,7 +88,50 @@ pub(crate) enum SlotEvent {
 pub(crate) struct Worker {
     pub(crate) id: Uuid,
     pub(crate) send: mpsc::UnboundedSender<Command>,
-    pub(crate) pending: Mutex<HashMap<Uuid, mpsc::UnboundedSender<WorkerEvent>>>,
+    requests: Mutex<WorkerRequests>,
+}
+
+struct WorkerRequests {
+    accepting: bool,
+    pending: HashMap<Uuid, mpsc::UnboundedSender<WorkerEvent>>,
+}
+
+impl Worker {
+    pub(crate) fn new(id: Uuid, send: mpsc::UnboundedSender<Command>) -> Self {
+        Self {
+            id,
+            send,
+            requests: Mutex::new(WorkerRequests {
+                accepting: true,
+                pending: HashMap::new(),
+            }),
+        }
+    }
+
+    pub(crate) fn register(&self, id: Uuid, sender: mpsc::UnboundedSender<WorkerEvent>) -> bool {
+        let mut requests = self.requests.lock().unwrap();
+        if !requests.accepting {
+            return false;
+        }
+        requests.pending.insert(id, sender);
+        true
+    }
+
+    pub(crate) fn unregister(&self, id: Uuid) {
+        self.requests.lock().unwrap().pending.remove(&id);
+    }
+
+    pub(crate) fn stop_accepting(&self) {
+        self.requests.lock().unwrap().accepting = false;
+    }
+
+    pub(crate) fn disconnect(&self) -> usize {
+        let mut requests = self.requests.lock().unwrap();
+        requests.accepting = false;
+        let count = requests.pending.len();
+        requests.pending.clear();
+        count
+    }
 }
 
 pub(crate) enum WorkerEvent {
@@ -96,6 +139,7 @@ pub(crate) enum WorkerEvent {
     InputSaved(CheckpointObject),
     BatchSaved(CheckpointBatch),
     CacheSaved(Arc<GpuCheckpoint>),
+    Draining,
     Failed { message: String, retryable: bool },
 }
 
@@ -404,11 +448,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         (slot.reports.clone(), slot.record.staging)
     };
     let (send, mut commands) = mpsc::unbounded_channel();
-    let worker = Arc::new(Worker {
-        id,
-        send,
-        pending: Mutex::new(HashMap::new()),
-    });
+    let worker = Arc::new(Worker::new(id, send));
     if let SlotReports::Staging(reports) = &events {
         reports.send(installer::StagingEvent::Connected);
     } else {
@@ -540,6 +580,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         } => {
                             deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
                         }
+                        Report::Draining { id } if !staging => {
+                            deliver(&worker, id, WorkerEvent::Draining).await;
+                        }
                         Report::Frame {
                             id,
                             ordinal,
@@ -554,6 +597,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
                         }
                         Report::Preempting if !staging => {
+                            worker.stop_accepting();
                             app.checkpoint_keys
                                 .lock()
                                 .unwrap()
@@ -570,29 +614,34 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             let gpu = gpu.filter(|snapshot| snapshot.worker == id);
                             let saved = gpu.is_some();
                             if let Some(gpu) = gpu {
-                                let active: Vec<_> =
-                                    worker.pending.lock().unwrap().keys().copied().collect();
+                                let active: Vec<_> = worker
+                                    .requests
+                                    .lock()
+                                    .unwrap()
+                                    .pending
+                                    .keys()
+                                    .copied()
+                                    .collect();
+                                let attached = {
+                                    let mut registry = app.checkpoint_keys.lock().unwrap();
+                                    active
+                                        .into_iter()
+                                        .filter(|request| {
+                                            if let Some(state) = registry.get_mut(request)
+                                                && state.worker == Some(id)
+                                            {
+                                                state.snapshots.insert(id);
+                                                true
+                                            } else {
+                                                false
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                };
                                 let gpu = Arc::new(gpu);
-                                for request in active {
-                                    let attached = {
-                                        let mut registry = app.checkpoint_keys.lock().unwrap();
-                                        if let Some(state) = registry.get_mut(&request)
-                                            && state.worker == Some(id)
-                                        {
-                                            state.snapshots.insert(id);
-                                            true
-                                        } else {
-                                            false
-                                        }
-                                    };
-                                    if attached {
-                                        deliver(
-                                            &worker,
-                                            request,
-                                            WorkerEvent::CacheSaved(gpu.clone()),
-                                        )
+                                for request in attached {
+                                    deliver(&worker, request, WorkerEvent::CacheSaved(gpu.clone()))
                                         .await;
-                                    }
                                 }
                             }
                             if let SlotReports::Inference(reports) = &events {
@@ -619,12 +668,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         _ = events.closed() => None,
     };
     app.metrics.worker_disconnected(id);
-    let pending = {
-        let mut pending = worker.pending.lock().unwrap();
-        let count = pending.len();
-        pending.clear();
-        count
-    };
+    let pending = worker.disconnect();
     {
         let mut registry = app.checkpoint_keys.lock().unwrap();
         if !registry.values().any(|state| state.snapshots.contains(&id))
@@ -656,7 +700,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
 }
 
 pub(crate) async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {
-    let sender = worker.pending.lock().unwrap().get(&id).cloned();
+    let sender = worker.requests.lock().unwrap().pending.get(&id).cloned();
     if let Some(sender) = sender {
         let _ = sender.send(event);
     }

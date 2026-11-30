@@ -82,7 +82,7 @@ pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
     let mut pending_startup = initial;
     loop {
         if let Err(error) = tick(&app, &mut pending_startup).await {
-            state(&app, "error", Some(error.to_string()));
+            state(&app, "error", Some(format!("{error:#}")));
             sleep(Duration::from_secs(5)).await;
         }
         tokio::select! {

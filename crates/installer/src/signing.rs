@@ -181,15 +181,18 @@ impl ArtifactStore {
         let Some(configuration) = add_checkpoint_expiry(configuration, installation)? else {
             return Ok(());
         };
+        let checksum = STANDARD.encode(Sha256::digest(configuration.as_bytes()));
+        let checksum_headers = [
+            ("x-amz-checksum-sha256", checksum.as_str()),
+            ("x-amz-sdk-checksum-algorithm", "SHA256"),
+        ];
+        let url = self.presign_with_headers(&request("PUT"), 60, &checksum_headers)?;
         let response = self
             .http
-            .put(self.presign(&request("PUT"), 60)?)
+            .put(url)
             .header(reqwest::header::CONTENT_TYPE, "application/xml")
-            .header("x-amz-sdk-checksum-algorithm", "SHA256")
-            .header(
-                "x-amz-checksum-sha256",
-                STANDARD.encode(Sha256::digest(configuration.as_bytes())),
-            )
+            .header(checksum_headers[0].0, checksum_headers[0].1)
+            .header(checksum_headers[1].0, checksum_headers[1].1)
             .body(configuration)
             .send()
             .await
@@ -203,6 +206,15 @@ impl ArtifactStore {
     }
 
     fn presign(&self, request: &SignRequest, seconds: u32) -> Result<String> {
+        self.presign_with_headers(request, seconds, &[])
+    }
+
+    fn presign_with_headers(
+        &self,
+        request: &SignRequest,
+        seconds: u32,
+        additional_headers: &[(&str, &str)],
+    ) -> Result<String> {
         let now = OffsetDateTime::now_utc();
         let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
         let timestamp = format!(
@@ -213,6 +225,13 @@ impl ArtifactStore {
         );
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let host = &self.host;
+        let mut headers = BTreeMap::from([("host", host.as_str())]);
+        headers.extend(additional_headers.iter().copied());
+        let signed_headers = headers.keys().copied().collect::<Vec<_>>().join(";");
+        let canonical_headers = headers
+            .iter()
+            .map(|(name, value)| format!("{name}:{value}\n"))
+            .collect::<String>();
         let path = if request.key.is_empty() {
             format!("/{}", self.bucket)
         } else {
@@ -227,7 +246,7 @@ impl ArtifactStore {
             ),
             ("X-Amz-Date".into(), timestamp.clone()),
             ("X-Amz-Expires".into(), seconds.to_string()),
-            ("X-Amz-SignedHeaders".into(), "host".into()),
+            ("X-Amz-SignedHeaders".into(), signed_headers.clone()),
         ]);
         let query = query
             .iter()
@@ -235,7 +254,7 @@ impl ArtifactStore {
             .collect::<Vec<_>>()
             .join("&");
         let canonical = format!(
-            "{}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+            "{}\n{path}\n{query}\n{canonical_headers}\n{signed_headers}\nUNSIGNED-PAYLOAD",
             request.method
         );
         let payload = format!(
@@ -296,6 +315,40 @@ fn encode(value: &str) -> String {
 mod tests {
     use super::*;
     use inferic_artifacts::{Artifact, IMAGE, PART_BYTES, REVISION, RUNTIME_PATH};
+
+    #[test]
+    fn lifecycle_upload_signs_the_checksum_headers() {
+        let store = ArtifactStore::new(
+            "test-bucket".into(),
+            "eu-west2".into(),
+            "storage.eu-west2.nebius.cloud".into(),
+            "access-key".into(),
+            "secret-key".into(),
+        )
+        .unwrap();
+        let request = SignRequest {
+            method: "PUT".into(),
+            key: String::new(),
+            query: BTreeMap::from([("lifecycle".into(), String::new())]),
+        };
+        let url = store
+            .presign_with_headers(
+                &request,
+                60,
+                &[
+                    ("x-amz-sdk-checksum-algorithm", "SHA256"),
+                    ("x-amz-checksum-sha256", "checksum"),
+                ],
+            )
+            .unwrap();
+        let url = reqwest::Url::parse(&url).unwrap();
+        assert!(
+            url.query_pairs()
+                .any(|(key, value)| key == "X-Amz-SignedHeaders"
+                    && value == "host;x-amz-checksum-sha256;x-amz-sdk-checksum-algorithm")
+        );
+        assert_eq!(url.path(), "/test-bucket");
+    }
 
     #[test]
     fn checkpoint_expiry_preserves_existing_rules_and_is_idempotent() {

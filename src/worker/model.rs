@@ -45,6 +45,7 @@ pub async fn stage(
     let began = Instant::now();
     let image = root.join(RUNTIME_PATH);
     stage_progress(reports, StageStep::PrepareRuntime, None).await;
+    ensure_docker(true).await.context("prepare staging tools")?;
     prepare_image(config, root)
         .await
         .context("prepare the vLLM runtime image")?;
@@ -403,23 +404,48 @@ async fn mount_model_tmpfs(root: &Path, bytes: u64) -> bool {
     result.is_ok()
 }
 
-async fn ensure_docker() -> Result<()> {
-    let docker_exists = Command::new("docker").arg("--version").output().await;
-    match docker_exists {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            for arguments in [&["update", "-qq"][..], &["install", "-y", "docker.io"][..]] {
-                let status = Command::new("apt-get")
-                    .kill_on_drop(true)
-                    .env("DEBIAN_FRONTEND", "noninteractive")
-                    .args(["-o", "DPkg::Lock::Timeout=60"])
-                    .args(arguments)
-                    .status()
-                    .await?;
-                ensure!(status.success(), "Docker installation failed ({status})");
-            }
+async fn package_missing(command: &str) -> Result<bool> {
+    match Command::new(command).arg("--version").output().await {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error).with_context(|| format!("run {command} --version")),
+        Ok(output) => {
+            ensure!(
+                output.status.success(),
+                "{command} --version exited with {}",
+                output.status
+            );
+            Ok(false)
         }
-        Err(error) => return Err(error.into()),
-        Ok(output) => ensure!(output.status.success(), "Docker client is unavailable"),
+    }
+}
+
+async fn ensure_docker(staging: bool) -> Result<()> {
+    let mut packages = Vec::new();
+    if package_missing("docker").await? {
+        packages.push("docker.io");
+    }
+    if staging && package_missing("patch").await? {
+        packages.push("patch");
+    }
+    if !packages.is_empty() {
+        let mut install = vec!["install", "-y"];
+        install.extend_from_slice(&packages);
+        for args in [&["update", "-qq"][..], install.as_slice()] {
+            let status = Command::new("apt-get")
+                .kill_on_drop(true)
+                .env("DEBIAN_FRONTEND", "noninteractive")
+                .args(["-o", "DPkg::Lock::Timeout=60"])
+                .args(args)
+                .status()
+                .await
+                .context("run apt-get")?;
+            ensure!(
+                status.success(),
+                "apt-get {} failed with {status} while preparing {}",
+                args[0],
+                packages.join(", ")
+            );
+        }
     }
     if docker_output(["version", "--format", "{{.Server.Version}}"])
         .await
@@ -442,12 +468,12 @@ async fn import_runtime(
     root: &Path,
 ) -> Result<()> {
     if artifact.range_sha256.is_empty() {
-        tokio::try_join!(ensure_docker(), storage.download(artifact, url, root))?;
+        tokio::try_join!(ensure_docker(false), storage.download(artifact, url, root))?;
         let archive = root.join(RUNTIME_PATH);
         docker(["load", "-i", path(&archive)?]).await?;
         fs::remove_file(archive).await?;
     } else {
-        ensure_docker().await?;
+        ensure_docker(false).await?;
         let mut loader = Command::new("docker")
             .args(["load", "--quiet"])
             .stdin(Stdio::piped())

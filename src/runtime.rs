@@ -216,6 +216,7 @@ fn open_slot(
         token,
         reports,
         connected: false,
+        binary_requested: false,
     });
     app.status.lock().unwrap().phases.clear();
     Ok((
@@ -336,7 +337,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
             .create_cpu(&request)
             .await
             .context("start the staging VM")?;
-        wait_for_staging_worker(&provider, record.id, &mut events).await?;
+        wait_for_staging_worker(app, &provider, record.id, &mut events).await?;
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
             match tokio::time::timeout_at(deadline, events.recv())
@@ -393,6 +394,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
 }
 
 async fn wait_for_staging_worker(
+    app: &Shared,
     provider: &crate::nebius::Nebius,
     id: Uuid,
     events: &mut mpsc::UnboundedReceiver<SlotEvent>,
@@ -420,8 +422,30 @@ async fn wait_for_staging_worker(
             }
         }
     };
-    tokio::time::timeout(Duration::from_secs(240), wait).await
-        .context("the staging VM did not connect to the public gateway within 4 minutes. Run Check gateway and verify the staging subnet has outbound HTTPS and the tunnel allows WebSocket upgrades")?
+    match tokio::time::timeout(Duration::from_secs(240), wait).await {
+        Ok(result) => result,
+        Err(_) => {
+            let instance = provider.get_instance(id).await.ok().flatten();
+            let label = instance
+                .as_ref()
+                .map_or("".into(), |vm| format!(" {}", vm.id));
+            let binary_requested = app
+                .slot
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|slot| slot.record.id == id && slot.binary_requested);
+            let detail = if binary_requested {
+                "The VM requested the worker binary. Check the VM serial log for executable errors and verify the tunnel allows WebSocket upgrades."
+            } else {
+                "The gateway received no authorized worker download. Check the VM serial log for cloud-init errors and verify the subnet has outbound HTTPS."
+            };
+            Err(anyhow!(
+                "Nebius staging VM{label} did not connect to {} within 4 minutes. {detail}",
+                app.origin
+            ))
+        }
+    }
 }
 
 async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {

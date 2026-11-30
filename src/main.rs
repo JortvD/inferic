@@ -68,6 +68,7 @@ struct Slot {
     token: String,
     reports: mpsc::UnboundedSender<SlotEvent>,
     connected: bool,
+    binary_requested: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -646,19 +647,25 @@ async fn worker_file(
         "application/octet-stream".parse().unwrap(),
     );
     response_headers.insert(axum::http::header::VARY, "Accept-Encoding".parse().unwrap());
-    if accepts_gzip && let Ok(bytes) = tokio::fs::read(format!("{path}.gz")).await {
+    let bytes = if accepts_gzip && let Ok(bytes) = tokio::fs::read(format!("{path}.gz")).await {
         response_headers.insert(
             axum::http::header::CONTENT_ENCODING,
             "gzip".parse().unwrap(),
         );
-        return Ok((response_headers, bytes).into_response());
+        bytes
+    } else {
+        tokio::fs::read(path).await.map_err(|_| {
+            api_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Linux AMD64 worker binary is unavailable",
+            )
+        })?
+    };
+    if let Some(slot) = app.slot.lock().unwrap().as_mut()
+        && slot.record.id == id
+    {
+        slot.binary_requested = true;
     }
-    let bytes = tokio::fs::read(path).await.map_err(|_| {
-        api_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Linux AMD64 worker binary is unavailable",
-        )
-    })?;
     Ok((response_headers, bytes).into_response())
 }
 

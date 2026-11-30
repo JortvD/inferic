@@ -502,6 +502,7 @@ impl LoopbackWorker {
             token: TOKEN.into(),
             reports,
             connected: false,
+            binary_requested: false,
         });
         let mut request = format!("ws://{address}/worker/{id}/connect")
             .into_client_request()

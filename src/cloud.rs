@@ -253,14 +253,6 @@ chmod 700 /opt/inferic/inferic
 cat > /opt/inferic/config.json <<'INFERIC_CONFIG'
 {}
 INFERIC_CONFIG
-if [ "{mode}" = stage ] && ! command -v docker >/dev/null; then
-  apt-get update -qq
-  apt-get install -y docker.io
-fi
-if [ "{mode}" = stage ] && ! command -v patch >/dev/null; then
-  apt-get update -qq
-  apt-get install -y patch
-fi
 status=0
 /opt/inferic/inferic worker || status=$?
 shutdown -h now

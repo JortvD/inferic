@@ -72,6 +72,8 @@ pub struct RpcStatus {
 
 #[derive(Clone, Message)]
 pub struct ServiceError {
+    #[prost(string, tag = "2")]
+    pub code: String,
     #[prost(int32, tag = "30")]
     pub retry_type: i32,
     #[prost(

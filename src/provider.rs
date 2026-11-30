@@ -22,10 +22,24 @@ pub enum Error {
     Missing,
     #[error("Nebius is temporarily unavailable. Try again.")]
     Unavailable,
-    #[error(
-        "Nebius rejected the request. Check project quota, platform availability, subnet and image."
-    )]
+    #[error("Nebius rejected the request.")]
     Rejected,
+    #[error(
+        "Nebius {stage} did not finish before the polling deadline. Operation {id}. Retry to reconcile the existing operation."
+    )]
+    OperationPending { stage: &'static str, id: String },
+    #[error(
+        "Object Storage bucket {bucket} in project {project} belongs to a different installation."
+    )]
+    BucketOwnership { bucket: String, project: String },
+    #[error(
+        "Object Storage bucket {bucket} in project {project} uses {actual}. Select Enhanced Throughput for the existing bucket, then retry."
+    )]
+    BucketStorageClass {
+        bucket: String,
+        project: String,
+        actual: &'static str,
+    },
     #[error("The selected spot price is ${:.6} per GPU-hour, above the ${:.2} cap.", *.hourly_microusd as f64 / 1_000_000.0, *.cap_cents as f64 / 100.0)]
     Price {
         hourly_microusd: u64,

@@ -2,6 +2,7 @@ use super::*;
 
 impl Nebius {
     pub async fn ensure_bucket(&self, bucket: &str) -> Result<(), Error> {
+        const ENHANCED_THROUGHPUT: i32 = 2;
         let storage = channel("https://cpl.storage.api.nebius.cloud")?;
         let path = "/nebius.storage.v1.BucketService/GetByName";
         if let Some(existing) = self
@@ -9,15 +10,28 @@ impl Nebius {
             .await?
         {
             let metadata = existing.metadata.ok_or(Error::Unavailable)?;
-            return if metadata.labels.get(PROVIDER_TAG) == Some(&self.owner)
-                && existing
-                    .spec
-                    .is_some_and(|spec| spec.default_storage_class == 2)
+            if metadata.parent_id != self.project_id()
+                || metadata.labels.get(PROVIDER_TAG) != Some(&self.owner)
             {
-                Ok(())
-            } else {
-                Err(Error::Rejected)
-            };
+                return Err(Error::BucketOwnership {
+                    bucket: bucket.into(),
+                    project: self.project_id().into(),
+                });
+            }
+            let class = existing.spec.map(|spec| spec.default_storage_class);
+            if class != Some(ENHANCED_THROUGHPUT) {
+                return Err(Error::BucketStorageClass {
+                    bucket: bucket.into(),
+                    project: self.project_id().into(),
+                    actual: match class {
+                        Some(1) => "Standard",
+                        Some(3) => "Intelligent",
+                        Some(4) => "Filesystem",
+                        _ => "an unspecified storage class",
+                    },
+                });
+            }
+            return Ok(());
         }
         let operation: Operation = self
             .rpc(
@@ -31,14 +45,18 @@ impl Nebius {
                         ..Default::default()
                     }),
                     spec: Some(BucketSpec {
-                        default_storage_class: 2,
+                        default_storage_class: ENHANCED_THROUGHPUT,
                     }),
                 },
                 true,
-                Some(bucket),
+                Some(creation_key(
+                    "bucket",
+                    &format!("{}/{bucket}", self.project_id()),
+                )),
             )
             .await?;
-        self.finish(&storage, operation).await?;
+        self.finish(&storage, diagnostics::CREATE_BUCKET, operation)
+            .await?;
         Ok(())
     }
 
@@ -158,7 +176,7 @@ impl Nebius {
                     }),
                 },
                 true,
-                Some(&format!("{id}-cpu")),
+                Some(creation_key("staging-vm", &id.to_string())),
             )
             .await?;
         if let Some(error) = Diagnostic::operation(CREATE_VM, &operation) {

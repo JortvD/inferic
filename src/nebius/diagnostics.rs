@@ -18,15 +18,17 @@ pub struct Diagnostic {
     field: Option<&'static str>,
     quota: Option<(u64, u64)>,
     trace: Option<String>,
+    provider_code: Option<String>,
 }
 
 pub(super) const CREATE_VM: &str = "VM creation";
 pub(super) const CREATE_POLICY: &str = "spot pricing policy creation";
+pub(super) const CREATE_BUCKET: &str = "Object Storage bucket creation";
 
 impl Diagnostic {
     pub(super) fn rpc(stage: &'static str, status: tonic::Status) -> Self {
         let details = RpcStatus::decode(status.details()).ok();
-        Self::from_status(
+        let mut diagnostic = Self::from_status(
             stage,
             status.code(),
             details.as_ref(),
@@ -36,7 +38,21 @@ impl Diagnostic {
                 .and_then(|id| id.to_str().ok())
                 .and_then(safe_reference)
                 .map(|id| ("request", id)),
-        )
+        );
+        diagnostic.trace = diagnostic.trace.or_else(|| {
+            status
+                .metadata()
+                .get("x-trace-id")
+                .and_then(|id| id.to_str().ok())
+                .and_then(safe_reference)
+        });
+        if status.code() == Code::InvalidArgument
+            && status.message().starts_with("invalid idempotency key:")
+        {
+            diagnostic.detail = Some("Nebius requires a UUID idempotency key");
+            diagnostic.field = Some("idempotency key");
+        }
+        diagnostic
     }
 
     pub(super) fn operation(stage: &'static str, operation: &Operation) -> Option<Self> {
@@ -65,6 +81,7 @@ impl Diagnostic {
         let mut field = None;
         let mut quota = None;
         let mut trace = None;
+        let mut provider_code = None;
         for value in status.into_iter().flat_map(|status| &status.details) {
             if value.type_url != "type.googleapis.com/nebius.common.v1.ServiceError" {
                 continue;
@@ -72,6 +89,15 @@ impl Diagnostic {
             let Ok(error) = ServiceError::decode(value.value.as_slice()) else {
                 continue;
             };
+            if provider_code.is_none()
+                && error
+                    .code
+                    .as_bytes()
+                    .first()
+                    .is_some_and(u8::is_ascii_alphabetic)
+            {
+                provider_code = safe_reference(&error.code);
+            }
             match &error.detail {
                 Some(ServiceErrorDetail::BadRequest(error)) if field.is_none() => {
                     field = error
@@ -143,6 +169,7 @@ impl Diagnostic {
             field,
             quota,
             trace,
+            provider_code,
         }
     }
 
@@ -167,6 +194,10 @@ impl Diagnostic {
                         | Code::Unimplemented
                 ))
     }
+
+    pub(super) fn code(&self) -> Code {
+        self.code
+    }
 }
 
 impl fmt::Display for Diagnostic {
@@ -179,6 +210,10 @@ impl fmt::Display for Diagnostic {
             Code::InvalidArgument => "Nebius rejected the request parameters",
             Code::PermissionDenied | Code::Unauthenticated => "access denied",
             Code::NotFound => "a referenced resource was not found",
+            Code::AlreadyExists => "a resource with this name already exists",
+            Code::Aborted => "Nebius aborted the operation",
+            Code::Unimplemented => "this Nebius operation is unavailable",
+            Code::Internal => "Nebius reported an internal error",
             Code::Unavailable | Code::DeadlineExceeded => "no successful response from Nebius",
             _ => "Nebius returned an error",
         });
@@ -193,6 +228,9 @@ impl fmt::Display for Diagnostic {
         if let Some(id) = &self.trace {
             write!(out, " · trace {id}")?;
         }
+        if let Some(code) = &self.provider_code {
+            write!(out, " · provider code {code}")?;
+        }
         if let Some(field) = self.field {
             write!(out, " · field {field}")?;
         }
@@ -201,6 +239,14 @@ impl fmt::Display for Diagnostic {
         }
         if let Some(policy) = self.policy {
             write!(out, " · {policy}")?;
+        }
+        if matches!(self.code, Code::PermissionDenied | Code::Unauthenticated)
+            && self.stage.starts_with("Object Storage")
+        {
+            write!(
+                out,
+                " · check the service account’s bucket permissions in the selected storage project"
+            )?;
         }
         match self.retry {
             1 => write!(out, " · Nebius advises retrying the call"),
@@ -220,6 +266,11 @@ fn request_field(field: &str) -> Option<&'static str> {
         "resources" | "platform" | "preset" => Some("GPU platform or preset"),
         "spot_pricing_policy" | "max_price" | "max_price_v1" => Some("spot pricing policy"),
         "cloud_init_user_data" => Some("cloud-init"),
+        "default_storage_class" | "force_storage_class" => Some("bucket storage class"),
+        "versioning_policy" => Some("bucket versioning"),
+        "labels" => Some("resource labels"),
+        "parent_id" => Some("parent project"),
+        "name" => Some("resource name"),
         _ => None,
     })
 }
@@ -246,12 +297,23 @@ mod tests {
             details: vec![Any {
                 type_url: "type.googleapis.com/nebius.common.v1.ServiceError".into(),
                 value: ServiceError {
+                    code: "FixtureProviderError".into(),
                     retry_type,
                     detail: Some(detail),
                 }
                 .encode_to_vec(),
             }],
         }
+    }
+
+    #[test]
+    fn identifies_bad_idempotency_keys_without_echoing_provider_messages() {
+        let status =
+            tonic::Status::invalid_argument("invalid idempotency key: sensitive request material");
+        let error = Diagnostic::rpc(CREATE_BUCKET, status).to_string();
+        assert!(error.contains("Object Storage bucket creation"));
+        assert!(error.contains("requires a UUID idempotency key"));
+        assert!(!error.contains("sensitive request material"));
     }
 
     #[test]

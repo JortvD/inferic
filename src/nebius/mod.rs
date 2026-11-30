@@ -155,7 +155,7 @@ impl Nebius {
         path: &'static str,
         input: I,
         authenticated: bool,
-        key: Option<&str>,
+        key: Option<Uuid>,
     ) -> Result<O, Error>
     where
         I: Message + Send + Sync + 'static,
@@ -174,11 +174,32 @@ impl Nebius {
         if let Some(key) = key {
             request.metadata_mut().insert(
                 "x-idempotency-key",
-                key.parse().map_err(|_| Error::Invalid)?,
+                key.to_string().parse().map_err(|_| Error::Invalid)?,
             );
         }
         let mut client = Grpc::new(channel.clone()).accept_compressed(CompressionEncoding::Gzip);
-        client.ready().await.map_err(|_| Error::Unavailable)?;
+        let stage = match path {
+            "/nebius.compute.v1.InstanceService/Create" => CREATE_VM,
+            "/nebius.billing.v1.PricingPolicyService/Create" => CREATE_POLICY,
+            "/nebius.storage.v1.BucketService/Create" => diagnostics::CREATE_BUCKET,
+            "/nebius.storage.v1.BucketService/GetByName" => "Object Storage bucket lookup",
+            "/nebius.common.v1.OperationService/Get" => "operation lookup",
+            "/nebius.compute.v1.InstanceService/Delete" => "VM deletion",
+            "/nebius.compute.v1.DiskService/Delete" => "boot disk deletion",
+            "/nebius.billing.v1.PricingPolicyService/Delete" => "spot pricing policy deletion",
+            "/nebius.iam.v2.ProjectService/Get" => "project lookup",
+            "/nebius.iam.v2.ProjectService/List" => "project discovery",
+            "/nebius.vpc.v1.SubnetService/List" => "subnet discovery",
+            "/nebius.compute.v1.PlatformService/List" => "platform discovery",
+            "/nebius.compute.v1.ImageService/ListPublic" => "public image lookup",
+            _ => path,
+        };
+        client.ready().await.map_err(|_| {
+            Error::from(Diagnostic::rpc(
+                stage,
+                tonic::Status::unavailable("transport unavailable"),
+            ))
+        })?;
         client
             .unary(
                 request,
@@ -188,33 +209,12 @@ impl Nebius {
             .await
             .map(tonic::Response::into_inner)
             .map_err(|status| {
-                let stage = match path {
-                    "/nebius.compute.v1.InstanceService/Create" => Some(CREATE_VM),
-                    "/nebius.billing.v1.PricingPolicyService/Create" => Some(CREATE_POLICY),
-                    "/nebius.compute.v1.InstanceService/Delete" => Some("VM deletion"),
-                    "/nebius.compute.v1.DiskService/Delete" => Some("boot disk deletion"),
-                    "/nebius.billing.v1.PricingPolicyService/Delete" => {
-                        Some("spot pricing policy deletion")
-                    }
-                    _ => None,
-                };
-                if let Some(stage) = stage
-                    .filter(|stage| !stage.ends_with("deletion") || status.code() != Code::NotFound)
+                if status.code() == Code::NotFound
+                    && (path.ends_with("/GetByName") || path.ends_with("/Delete"))
                 {
-                    return Diagnostic::rpc(stage, status).into();
+                    return Error::Missing;
                 }
-                match status.code() {
-                    Code::Unauthenticated | Code::PermissionDenied => Error::Access,
-                    Code::NotFound => Error::Missing,
-                    Code::Unavailable
-                    | Code::DeadlineExceeded
-                    | Code::Unknown
-                    | Code::Internal
-                    | Code::Aborted
-                    | Code::Cancelled
-                    | Code::FailedPrecondition => Error::Unavailable,
-                    _ => Error::Rejected,
-                }
+                Diagnostic::rpc(stage, status).into()
             })
     }
 
@@ -389,7 +389,12 @@ impl Nebius {
                 .await
             {
                 Ok(items) => offers.extend(items),
-                Err(Error::Access | Error::Missing) if project.id != self.settings.project_id => {}
+                Err(error)
+                    if project.id != self.settings.project_id
+                        && matches!(error, Error::Access | Error::Missing) => {}
+                Err(Error::Nebius(error))
+                    if project.id != self.settings.project_id
+                        && matches!(error.code(), Code::PermissionDenied | Code::NotFound) => {}
                 Err(error) => return Err(error),
             }
         }
@@ -572,29 +577,43 @@ impl Nebius {
         }
     }
 
-    async fn finish(&self, channel: &Channel, mut operation: Operation) -> Result<String, Error> {
-        for _ in 0..4 {
+    async fn finish(
+        &self,
+        channel: &Channel,
+        stage: &'static str,
+        mut operation: Operation,
+    ) -> Result<String, Error> {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        loop {
             if operation.finished_at.is_some() || operation.status.is_some() {
-                if let Some(diagnostic) = Diagnostic::operation(CREATE_POLICY, &operation) {
+                if let Some(diagnostic) = Diagnostic::operation(stage, &operation) {
                     return Err(diagnostic.into());
                 }
                 return Ok(operation.resource_id);
             }
             if operation.id.is_empty() {
-                return Err(Error::Unavailable);
+                return Err(
+                    Diagnostic::rpc(stage, tonic::Status::internal("operation has no ID")).into(),
+                );
             }
-            tokio::time::sleep(Duration::from_millis(750)).await;
-            operation = self
-                .rpc(
+            let id = operation.id;
+            let next = tokio::time::timeout_at(deadline, async {
+                tokio::time::sleep(Duration::from_millis(750)).await;
+                self.rpc(
                     channel,
                     "/nebius.common.v1.OperationService/Get",
-                    Id { id: operation.id },
+                    Id { id: id.clone() },
                     true,
                     None,
                 )
-                .await?;
+                .await
+            })
+            .await;
+            operation = next.map_err(|_| Error::OperationPending {
+                stage,
+                id: safe_reference(&id).unwrap_or_else(|| "unavailable".into()),
+            })??;
         }
-        Err(Error::Unavailable)
     }
 
     async fn owned_vm(&self, id: Uuid) -> Result<Option<Vm>, Error> {
@@ -825,10 +844,10 @@ impl Nebius {
                             }),
                         },
                         true,
-                        Some(&format!("{id}-policy")),
+                        Some(creation_key("spot-policy", &id.to_string())),
                     )
                     .await?;
-                self.finish(&self.pricing, operation).await?
+                self.finish(&self.pricing, CREATE_POLICY, operation).await?
             }
         };
         if policy.is_empty() {
@@ -870,7 +889,7 @@ impl Nebius {
                     }),
                 },
                 true,
-                Some(&format!("{id}-vm")),
+                Some(creation_key("spot-vm", &id.to_string())),
             )
             .await;
         let operation = match operation {
@@ -1162,6 +1181,16 @@ fn policy_created_for(
         })
 }
 
+// Resource-scoped keys survive retries and restarts. Nebius parses this header as a UUID.
+fn creation_key(operation: &str, resource: &str) -> Uuid {
+    use sha2::{Digest, Sha256};
+
+    let digest = Sha256::digest(format!("inferic-nebius:{operation}:{resource}"));
+    let mut bytes = [0; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    uuid::Builder::from_custom_bytes(bytes).into_uuid()
+}
+
 fn channel(uri: &'static str) -> Result<Channel, Error> {
     Ok(Endpoint::from_static(uri)
         .connect_timeout(Duration::from_secs(8))
@@ -1343,6 +1372,32 @@ mod tests {
             history
                 .iter()
                 .any(|price| price.region.starts_with("eu-") && price.microusd > 0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod idempotency_tests {
+    use super::*;
+
+    #[test]
+    fn creation_keys_are_stable_uuids_scoped_to_the_operation_and_resource() {
+        let bucket = "project-fixture/inferic-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let key = creation_key("bucket", bucket);
+        let encoded = key.to_string();
+        assert_eq!(encoded.len(), 36);
+        assert_eq!(Uuid::parse_str(&encoded), Ok(key));
+        assert_eq!(creation_key("bucket", bucket), key);
+        assert_ne!(creation_key("bucket", "project-other/inferic-fixture"), key);
+        let id = "1f24f297-948c-4553-80cd-66ea93c4b3c4";
+        let operations = ["staging-vm", "spot-vm", "spot-policy"];
+        assert_eq!(
+            operations
+                .iter()
+                .map(|operation| creation_key(operation, id))
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            operations.len()
         );
     }
 }

@@ -25,9 +25,24 @@ Open **Workers** in the dashboard to browse launch attempts, including released 
 
 Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Export `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
 
+## Rust workspace
+
+| Crate | Responsibility |
+| --- | --- |
+| `inferic-gateway` | Codex Responses API, dashboard, SQLite, worker connections, and worker lease recovery. Builds the `inferic` gateway executable. |
+| `inferic-installer` | Provider setup, CPU staging coordination, worker bootstrap, and signed artifact access. |
+| `inferic-worker` | Linux guest executable for artifact staging and vLLM inference. |
+| `inferic-provider` | Provider and project interfaces, normalized spot offers, launch plans, and instance status. |
+| `inferic-nebius` | Nebius authentication, tenant discovery, pricing, and compute and storage APIs. |
+| `inferic-protocol` | Worker bootstrap config and gateway-to-worker messages. |
+| `inferic-artifacts` | Release manifests, artifact validation, and Object Storage error decoding. |
+
+To add a provider, implement `Provider` and `ComputeProject` in a separate adapter crate. The installer connects that adapter and configures the artifact endpoint. The gateway uses the same worker lifecycle, and the worker receives the same bootstrap config and signed artifact URLs.
+
 ## Verify
 
-- `cargo test --locked` runs the local Rust test suite. The Nebius public-price test is opt-in.
+- `cargo test --workspace --locked` runs the local Rust test suite. The Nebius public-price test is opt-in.
+- `cargo clippy --workspace --all-targets --locked -- -D warnings` checks the workspace.
 - `cargo test --locked real_codex_exec_recovers_with_inline_image_input -- --ignored` exercises a real local Codex CLI and two simulated worker connections.
 - `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
 - The [live qualification checklist](deploy/qualification.md) covers the named tunnel, real Codex, and Nebius timing and cross-region recovery.

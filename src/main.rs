@@ -223,6 +223,7 @@ fn admin_router(app: Shared) -> Router {
         .route("/api/status", get(dashboard))
         .route("/api/install", post(install))
         .route("/api/install/projects", post(discover_projects))
+        .route("/api/install/check-gateway", post(check_gateway))
         .route("/api/install/retry", post(retry_staging))
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/settings", post(settings))
@@ -343,6 +344,50 @@ async fn discover_projects(
         .await
         .map(Json)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, format!("{error:#}")))
+}
+
+async fn check_gateway(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    same_origin(&headers)?;
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(8))
+        .build()
+        .map_err(|error| internal(error.into()))?;
+    let origin = &app.origin;
+    let (codex, worker) = tokio::join!(
+        check_gateway_route(
+            &client,
+            format!("{origin}/v1/models"),
+            "invalid Inferic API key"
+        ),
+        check_gateway_route(
+            &client,
+            format!("{origin}/worker/{}/files/inferic", Uuid::nil()),
+            "invalid worker credentials",
+        ),
+    );
+    Ok(Json(json!({"codex": codex, "worker": worker})))
+}
+
+async fn check_gateway_route(
+    client: &reqwest::Client,
+    url: String,
+    expected_error: &str,
+) -> Option<String> {
+    let Ok(response) = client.get(url).send().await else {
+        return Some("Could not connect over HTTPS.".into());
+    };
+    let status = response.status();
+    if status != StatusCode::UNAUTHORIZED {
+        return Some(format!("Received HTTP {status} from the public URL."));
+    }
+    match response.json::<Value>().await {
+        Ok(body) if body["error"]["message"].as_str() == Some(expected_error) => None,
+        _ => Some("The public URL returned an unexpected authentication response.".into()),
+    }
 }
 
 async fn retry_staging(

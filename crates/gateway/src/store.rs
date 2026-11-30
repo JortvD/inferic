@@ -248,9 +248,9 @@ pub fn now() -> u64 {
         .as_secs()
 }
 
-pub fn cached_manifest(store: &Store) -> Result<Option<Value>> {
-    Ok(store.get::<Value>("manifest")?.filter(|value| {
-        serde_json::from_value::<inferic_artifacts::Manifest>(value.clone())
-            .is_ok_and(|manifest| manifest.validate().is_ok())
-    }))
+pub fn cached_manifest(store: &Store) -> Result<Option<inferic_artifacts::Manifest>> {
+    Ok(store
+        .get::<Value>("manifest")?
+        .and_then(|value| serde_json::from_value::<inferic_artifacts::Manifest>(value).ok())
+        .filter(|manifest| manifest.validate().is_ok()))
 }

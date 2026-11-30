@@ -1,3 +1,6 @@
+//! Types shared by the gateway and the Linux worker.
+
+use inferic_artifacts::Manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -51,7 +54,7 @@ pub enum Command {
         id: Uuid,
     },
     Artifacts {
-        manifest: Value,
+        manifest: Manifest,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         urls: BTreeMap<String, String>,
     },
@@ -103,6 +106,6 @@ pub enum Report {
         transfer: Option<Transfer>,
     },
     Staged {
-        manifest: Value,
+        manifest: Manifest,
     },
 }

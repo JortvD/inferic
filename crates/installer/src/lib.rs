@@ -21,7 +21,6 @@ pub struct Installation {
 
 pub const MINIMUM_VRAM_GB: u32 = 80;
 pub const BOOT_DISK_GIB: i64 = 256;
-pub const CONTEXT_LIMIT: u32 = 65_536;
 
 impl Installation {
     pub async fn inventory(&self) -> Result<Inventory> {

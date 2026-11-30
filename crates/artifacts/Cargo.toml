@@ -3,9 +3,12 @@ name = "inferic-artifacts"
 version.workspace = true
 edition.workspace = true
 
+[features]
+http = ["dep:quick-xml", "dep:reqwest", "dep:thiserror"]
+
 [dependencies]
 anyhow.workspace = true
-quick-xml.workspace = true
-reqwest.workspace = true
+quick-xml = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
 serde.workspace = true
-thiserror.workspace = true
+thiserror = { workspace = true, optional = true }

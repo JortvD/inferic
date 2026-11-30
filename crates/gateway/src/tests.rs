@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
-use inferic_installer::CONTEXT_LIMIT;
+use inferic_artifacts::CONTEXT_LIMIT;
 use inferic_protocol::{self as protocol, Command, Report};
 use protocol::{Chunk, Frame};
 use serde_json::{Value, json};
@@ -48,6 +48,27 @@ impl Drop for TestDir {
     }
 }
 
+fn test_manifest() -> artifacts::Manifest {
+    artifacts::Manifest {
+        release: artifacts::RELEASE.into(),
+        revision: artifacts::REVISION.into(),
+        image: artifacts::IMAGE.into(),
+        files: [
+            artifacts::RUNTIME_PATH,
+            "model/config.json",
+            "model/model.safetensors",
+        ]
+        .into_iter()
+        .map(|path| artifacts::Artifact {
+            path: path.into(),
+            sha256: "a".repeat(64),
+            bytes: 1,
+            range_sha256: Vec::new(),
+        })
+        .collect(),
+    }
+}
+
 fn app(dir: &TestDir) -> Shared {
     Arc::new(App {
         store: store::Store::open(&dir.0.join("fixture.sqlite")).unwrap(),
@@ -59,7 +80,7 @@ fn app(dir: &TestDir) -> Shared {
         installed: tokio::sync::Mutex::new(None),
         slot: Mutex::new(None),
         ready: watch::channel(None).0,
-        manifest: Mutex::new(Some(json!({}))),
+        manifest: Mutex::new(Some(test_manifest())),
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
         admission: Arc::new(Semaphore::new(20)),
@@ -383,7 +404,10 @@ fn previous_flash_next_manifest_requires_restaging() {
     manifest["release"] = json!(artifacts::RELEASE);
     manifest["revision"] = json!(artifacts::REVISION);
     app.store.put("manifest", &manifest).unwrap();
-    assert_eq!(store::cached_manifest(&app.store).unwrap(), Some(manifest));
+    assert_eq!(
+        serde_json::to_value(store::cached_manifest(&app.store).unwrap()).unwrap(),
+        manifest
+    );
 }
 
 type FixtureSocket =

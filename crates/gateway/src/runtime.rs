@@ -379,7 +379,7 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
 
 fn save_manifest(app: &Shared, manifest: artifacts::Manifest) -> Result<()> {
     app.store.put("manifest", &manifest)?;
-    *app.manifest.lock().unwrap() = Some(serde_json::to_value(manifest)?);
+    *app.manifest.lock().unwrap() = Some(manifest);
     Ok(())
 }
 

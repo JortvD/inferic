@@ -5,7 +5,6 @@ mod storage;
 
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
-use inferic_artifacts::Manifest;
 use inferic_protocol::{
     Chunk, Command, Frame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
@@ -96,26 +95,14 @@ async fn service(
     let storage = storage::Storage::new(&config)?;
     if config.mode == WorkerMode::Stage {
         let manifest = staging::stage(&config, &storage, reports, root).await?;
-        reports
-            .send(Report::Staged {
-                manifest: serde_json::to_value(manifest)?,
-            })
-            .await?;
+        reports.send(Report::Staged { manifest }).await?;
         while commands.recv().await.is_some() {}
         return Ok(());
     }
     let Some(Command::Artifacts { manifest, urls }) = commands.recv().await else {
         anyhow::bail!("gateway did not send the artifact manifest");
     };
-    engine::start(
-        &config,
-        &storage,
-        reports,
-        root,
-        serde_json::from_value::<Manifest>(manifest)?,
-        &urls,
-    )
-    .await?;
+    engine::start(&config, &storage, reports, root, manifest, &urls).await?;
     reports
         .send(Report::Ready {
             context: config.context,

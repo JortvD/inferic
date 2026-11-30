@@ -3,6 +3,7 @@ use crate::{
     store::Store,
     worker::{Slot, Worker},
 };
+use inferic_artifacts::Manifest;
 use inferic_installer::Installation;
 use inferic_protocol::{StageStep, Transfer};
 use inferic_provider::ProjectStatus;
@@ -26,7 +27,7 @@ pub(crate) struct App {
     pub(crate) installed: tokio::sync::Mutex<Option<Arc<Installation>>>,
     pub(crate) slot: Mutex<Option<Slot>>,
     pub(crate) ready: watch::Sender<Option<Arc<Worker>>>,
-    pub(crate) manifest: Mutex<Option<Value>>,
+    pub(crate) manifest: Mutex<Option<Manifest>>,
     pub(crate) demand: AtomicUsize,
     pub(crate) wake: Notify,
     pub(crate) admission: Arc<Semaphore>,

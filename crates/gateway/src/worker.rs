@@ -239,12 +239,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             None,
             None,
         ));
-        let manifest = app.manifest.lock().unwrap().clone().unwrap_or_default();
+        let manifest = app.manifest.lock().unwrap().clone();
+        let Some(manifest) = manifest else {
+            events.failed("the gateway has no verified artifact manifest".into());
+            return;
+        };
         let cloud = app.installed.lock().await.clone();
         let urls = match cloud {
-            Some(cloud) => serde_json::from_value(manifest.clone())
-                .map_err(anyhow::Error::from)
-                .and_then(|parsed| cloud.artifacts.download_urls(&parsed))
+            Some(cloud) => cloud
+                .artifacts
+                .download_urls(&manifest)
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "worker will request artifact URLs individually");
                     Default::default()
@@ -282,7 +286,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                     match report {
                         Report::Ready { context } => {
                             if let SlotReports::Inference(reports) = &events
-                                && context == installer::CONTEXT_LIMIT
+                                && context == artifacts::CONTEXT_LIMIT
                             {
                                 let _ = reports.send(SlotEvent::Connected(worker.clone()));
                             } else {

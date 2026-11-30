@@ -13,7 +13,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use inferic_installer::CONTEXT_LIMIT;
+use inferic_artifacts::CONTEXT_LIMIT;
 use inferic_protocol::Command;
 use serde_json::{Value, json};
 use std::{

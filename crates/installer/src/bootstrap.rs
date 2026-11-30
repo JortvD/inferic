@@ -1,9 +1,7 @@
 use anyhow::Result;
-use inferic_artifacts::{IMAGE, MODEL, RELEASE, REVISION};
+use inferic_artifacts::{CONTEXT_LIMIT, IMAGE, MODEL, RELEASE, REVISION};
 use inferic_protocol::{WORKER_CONFIG_PATH, WorkerConfig, WorkerMode};
 use uuid::Uuid;
-
-use crate::CONTEXT_LIMIT;
 
 pub fn user_data(origin: &str, id: Uuid, token: &str, mode: WorkerMode) -> Result<String> {
     let config = WorkerConfig {
@@ -17,13 +15,15 @@ pub fn user_data(origin: &str, id: Uuid, token: &str, mode: WorkerMode) -> Resul
         revision: REVISION.into(),
         context: CONTEXT_LIMIT,
     };
+    let header = shell_quote(&format!("Authorization: Bearer {token}"));
+    let binary_url = shell_quote(&format!("{origin}/worker/{id}/files/inferic"));
     let bootstrap = format!(
         r#"#!/bin/bash
 set -eu
 umask 077
 install -d /opt/inferic
-curl -fsS --compressed --retry 5 --retry-all-errors -H 'Authorization: Bearer {token}' \
-  '{origin}/worker/{id}/files/inferic' -o /opt/inferic/inferic
+curl -fsS --compressed --retry 5 --retry-all-errors -H {header} \
+  {binary_url} -o /opt/inferic/inferic
 chmod 700 /opt/inferic/inferic
 cat > {WORKER_CONFIG_PATH} <<'INFERIC_CONFIG'
 {}
@@ -39,6 +39,10 @@ exit "$status"
         "#cloud-config\nwrite_files:\n  - path: /opt/inferic/bootstrap.sh\n    owner: root:root\n    permissions: '0700'\n    content: {}\nruncmd:\n  - [/opt/inferic/bootstrap.sh]\n",
         serde_json::Value::String(bootstrap)
     ))
+}
+
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -67,5 +71,11 @@ mod tests {
         assert!(script.starts_with("#!/bin/bash\n"));
         assert!(script.contains("/opt/inferic/inferic"));
         assert!(script.contains("Authorization: Bearer test-token"));
+        let config = script.split_once("<<'INFERIC_CONFIG'\n").unwrap().1;
+        let config = config.split_once("\nINFERIC_CONFIG").unwrap().0;
+        let decoded: WorkerConfig = serde_json::from_str(config).unwrap();
+        assert!(decoded.mode == WorkerMode::Stage);
+        assert_eq!(decoded.context, CONTEXT_LIMIT);
+        assert_eq!(decoded.release, RELEASE);
     }
 }

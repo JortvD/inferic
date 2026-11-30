@@ -1,10 +1,12 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { errorMessage, post } from "./api";
 import { elapsed, formatPrice } from "./format";
 import type { StagingStatus } from "./artifact-staging";
 import { NebiusSetup } from "./nebius";
 import { WorkerHistory } from "./worker-history";
 import { Actions, Badge, Button, Card, DataTable, Facts, Input, muted, Notice, Page, PageHeading } from "./ui";
+
+const LiveOverview = lazy(() => import("./live-overview"));
 
 interface Project {
   project: string;
@@ -43,7 +45,6 @@ interface Status {
   bucket_project: string | null;
   installing: boolean;
   paused: boolean;
-  requests: number;
   idle_seconds: number;
   recent_requests: RequestTiming[];
 }
@@ -140,6 +141,7 @@ export function Dashboard() {
       artifactReady={status.artifact_ready} staging={worker.staging} detail={worker.detail}
       gateway={status.gateway} refresh={refresh}
     />}
+    <Suspense fallback={<p className={muted}>Loading live overview…</p>}><LiveOverview /></Suspense>
     <div className="grid gap-4 lg:grid-cols-2">
       <Card title="Codex gateway" id="codex-gateway">
         <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-1.5 pl-3">
@@ -147,7 +149,6 @@ export function Dashboard() {
           <Button onClick={() => void copyGateway()}>{copied ? "Copied" : "Copy"}</Button>
         </div>
         <Facts rows={[
-          ["Requests", status.requests],
           ["Model artifacts", status.artifact_ready ? "Ready in Object Storage" : status.installing ? "Staging" : "Awaiting install"],
         ]} />
       </Card>

@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { ArtifactStaging, NebiusSetup, post, type StagingStatus } from "./nebius";
+import { SpotWorkerHistory, SpotWorkerDetails } from "./worker-history";
+import { elapsed, formatPrice } from "./format";
 import "./style.css";
 
 interface Project {
@@ -69,20 +71,7 @@ const labels: Record<string, string> = {
   error: "Needs attention",
 };
 
-const usd = new Intl.NumberFormat("en-US", {
-  style: "currency", currency: "USD", minimumFractionDigits: 2, maximumFractionDigits: 6,
-});
-
-function formatPrice(microusd: number | null) {
-  return microusd == null ? "—" : usd.format(microusd / 1_000_000);
-}
-
-function elapsed(milliseconds: number) {
-  const seconds = milliseconds / 1_000;
-  return seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
-}
-
-function App() {
+function Dashboard() {
   const [status, setStatus] = useState<Status | null>(null);
   const [loadError, setLoadError] = useState("");
   const [actionError, setActionError] = useState("");
@@ -122,12 +111,7 @@ function App() {
   const worker = status?.worker;
   const state = worker?.state || "connecting";
   const activePlacement = worker?.placement && ["ready", "booting", "allocating"].includes(state);
-  return <>
-    <header className="top"><div className="top-inner">
-      <span className="wordmark"><span className="glyph" aria-hidden="true">I</span> Inferic</span>
-      <span className="top-label">Operator dashboard</span>
-    </div></header>
-    <main>
+  return <main>
       {loadError && <p className="error" role="alert">{loadError}</p>}
       {!status || !worker ? <p className="muted">Connecting to the gateway…</p> : <>
         <div className="section-title">
@@ -193,6 +177,7 @@ function App() {
             </table>
           </div>}
         </section>
+        <SpotWorkerHistory preview />
         {worker.phases.length > 0 && <section className="panel">
           <h2>Worker startup</h2>
           <dl>{worker.phases.map((phase, index) => <div key={`${phase.phase}-${index}`}>
@@ -216,7 +201,22 @@ function App() {
           <ul>{worker.attempts.map((attempt, index) => <li key={index}>{attempt}</li>)}</ul>
         </details>}
       </>}
-    </main>
+  </main>;
+}
+
+function App() {
+  const pathname = window.location.pathname.replace(/\/$/, "");
+  const workerId = /^\/workers\/([^/]+)$/.exec(pathname)?.[1];
+  return <>
+    <header className="top"><div className="top-inner">
+      <a className="wordmark" href="/"><span className="glyph" aria-hidden="true">I</span> Inferic</a>
+      <nav className="top-nav" aria-label="Main navigation">
+        <a href="/" aria-current={pathname === "" ? "page" : undefined}>Dashboard</a>
+        <a href="/workers" aria-current={pathname.startsWith("/workers") ? "page" : undefined}>Spot workers</a>
+      </nav>
+    </div></header>
+    {workerId ? <SpotWorkerDetails id={workerId} /> : pathname === "/workers" ?
+      <main><SpotWorkerHistory /></main> : <Dashboard />}
   </>;
 }
 

@@ -1,0 +1,7 @@
+.git
+.env
+data
+target
+**/node_modules
+web/dist
+**/__pycache__

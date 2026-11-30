@@ -3,4 +3,5 @@
 /web/dist/
 .env
 /data/
+/inferic.sqlite3*
 __pycache__/

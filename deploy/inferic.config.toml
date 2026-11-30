@@ -1,0 +1,15 @@
+model = "inferic"
+model_provider = "inferic"
+model_context_window = 65536
+model_auto_compact_token_limit = 49152
+# Change this to the absolute path of the installed catalog.
+model_catalog_json = "/absolute/path/to/inferic.models.json"
+web_search = "disabled"
+
+[model_providers.inferic]
+name = "Inferic"
+base_url = "https://inferic.jortvd.com/v1"
+env_key = "INFERIC_API_KEY"
+wire_api = "responses"
+supports_websockets = false
+stream_idle_timeout_ms = 660000

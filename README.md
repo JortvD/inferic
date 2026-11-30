@@ -1,0 +1,28 @@
+# Inferic
+
+Inferic provides an OpenAI Responses endpoint for Codex and runs one Nebius H200 spot worker on demand. The Mac gateway keeps the request and generated token checkpoints in SQLite. If Nebius stops the worker, the gateway keeps the HTTP stream open and asks a replacement to continue from the saved token prefix.
+
+## Run the gateway
+
+1. Copy `.env.example` to `.env`. Generate an API key with `openssl rand -hex 32` and a separate configuration encryption key with `openssl rand -base64 32`. Keep the encryption key with any backup of the Compose volume.
+2. Run `docker compose up --build -d gateway`. Compose builds the Mac-side gateway container and a Linux AMD64 worker binary.
+3. Point the named Cloudflare Tunnel for `inferic.jortvd.com` at `http://127.0.0.1:8780` when running `cloudflared` on the Mac. For a remotely managed tunnel running in Compose, set `CLOUDFLARE_TUNNEL_TOKEN`, configure the origin as `http://gateway:8780`, and run `docker compose --profile tunnel up -d`. Use the named tunnel and bypass caching for `/v1/*` and `/worker/*`.
+4. Open the dashboard at `http://127.0.0.1:8781`. Enter a Nebius service-account credentials JSON file, an anchor project that grants tenant project discovery, a bucket project, an Object Storage access key pair, and a GPU hourly cap.
+
+The compute account needs permissions for project and subnet discovery, regional compute and spot-policy management, and bucket creation in the home project. Use an Object Storage key with list, read, write, and multipart permissions in the home project. The gateway keeps that key on the Mac and gives workers time-limited, object-specific request URLs. Nebius subnets need outbound HTTPS to the gateway and Object Storage. The CPU staging subnet also needs outbound HTTPS to Docker Hub, Hugging Face, and the Ubuntu package mirror.
+
+**Install and stage artifacts** provisions one private Enhanced Throughput bucket and a temporary CPU VM. The VM publishes a checksum manifest, then Inferic deletes the VM and its disk. The first Codex request starts the cheapest eligible H200 spot worker under the configured cap. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
+
+Use **Drain and pause** before shutting down Compose and wait until the dashboard shows **Paused**. This releases the GPU and leaves the staged bucket available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
+
+## Configure Codex
+
+Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Export `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
+
+## Verify
+
+- `cargo test --locked` runs the local Rust test suite. The Nebius public-price test is opt-in.
+- `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
+- The [live qualification checklist](deploy/qualification.md) covers the named tunnel, real Codex, and Nebius timing and cross-region recovery.
+
+The gateway and worker are Rust. The worker stages a [patch against vLLM 0.34.0](worker/vllm-checkpoints.patch) to expose token checkpoints and restore its Responses parser. A replacement reconstructs the prompt and saved output prefix and samples the remaining suffix. Continuation depends on the original client connection surviving. The cold-start and replacement targets are three minutes and one minute respectively, measured to model output.

@@ -1,0 +1,28 @@
+services:
+  gateway:
+    build: .
+    restart: unless-stopped
+    environment:
+      INFERIC_API_KEY: ${INFERIC_API_KEY:?Set INFERIC_API_KEY}
+      INFERIC_CONFIG_KEY: ${INFERIC_CONFIG_KEY:?Set INFERIC_CONFIG_KEY}
+      INFERIC_ORIGIN: ${INFERIC_ORIGIN:-https://inferic.jortvd.com}
+      INFERIC_PUBLIC_BIND: 0.0.0.0:8780
+      INFERIC_ADMIN_BIND: 0.0.0.0:8781
+      INFERIC_DB: /data/inferic.sqlite3
+      INFERIC_WEB: /opt/inferic/web
+    ports:
+      - "127.0.0.1:${INFERIC_GATEWAY_PORT:-8780}:8780"
+      - "127.0.0.1:${INFERIC_DASHBOARD_PORT:-8781}:8781"
+    volumes:
+      - inferic-data:/data
+  tunnel:
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    profiles: ["tunnel"]
+    restart: unless-stopped
+    depends_on: [gateway]
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:-}
+    command: tunnel --no-autoupdate run
+
+volumes:
+  inferic-data:

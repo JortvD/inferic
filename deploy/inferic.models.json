@@ -1,0 +1,22 @@
+{
+  "models": [
+    {
+      "slug": "inferic",
+      "display_name": "Flash Next",
+      "supported_reasoning_levels": [],
+      "shell_type": "unified_exec",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 99,
+      "base_instructions": "You are a coding agent. Use the available tools when needed.",
+      "include_apps_usage_instructions": false,
+      "default_reasoning_summary": "auto",
+      "support_verbosity": false,
+      "truncation_policy": { "mode": "bytes", "limit": 10000 },
+      "context_window": 65536,
+      "max_context_window": 65536,
+      "experimental_supported_tools": [],
+      "input_modalities": ["text", "image"]
+    }
+  ]
+}

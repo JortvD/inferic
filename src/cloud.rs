@@ -167,7 +167,7 @@ if ! command -v docker >/dev/null; then
   apt-get update -qq
   apt-get install -y docker.io
 fi
-if ! command -v patch >/dev/null; then
+if [ "{mode}" = stage ] && ! command -v patch >/dev/null; then
   apt-get update -qq
   apt-get install -y patch
 fi

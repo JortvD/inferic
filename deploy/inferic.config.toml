@@ -13,3 +13,8 @@ env_key = "INFERIC_API_KEY"
 wire_api = "responses"
 supports_websockets = false
 stream_idle_timeout_ms = 660000
+
+[features]
+apps = false
+image_generation = false
+in_app_browser = false

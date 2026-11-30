@@ -98,17 +98,58 @@ fn validate(request: &Value) -> Result<(), ApiError> {
     {
         return Err(invalid("this provider requires self-contained requests"));
     }
-    if let Some(tools) = request["tools"].as_array() {
-        if tools
-            .iter()
-            .any(|tool| !matches!(tool["type"].as_str(), Some("function" | "custom")))
-        {
-            return Err(invalid(
-                "the gateway supports client-executed function and custom tools",
-            ));
-        }
+    if !inline_images(&request["input"]) {
+        return Err(invalid(
+            "image inputs must be inline PNG, JPEG, WEBP, or GIF data URLs",
+        ));
+    }
+    if let Some(tools) = request["tools"].as_array()
+        && let Some(tool) = tools.iter().find(|tool| !client_tool(tool))
+    {
+        let kind = tool["type"].as_str().unwrap_or("missing");
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("unsupported tool type: {kind}"),
+        ));
     }
     Ok(())
+}
+
+fn client_tool(tool: &Value) -> bool {
+    match tool["type"].as_str() {
+        Some("function" | "custom") => true,
+        Some("namespace") => tool["tools"].as_array().is_some_and(|tools| {
+            tools
+                .iter()
+                .all(|tool| matches!(tool["type"].as_str(), Some("function" | "custom")))
+        }),
+        _ => false,
+    }
+}
+
+fn inline_images(value: &Value) -> bool {
+    match value {
+        Value::Array(values) => values.iter().all(inline_images),
+        Value::Object(fields) => {
+            if fields.get("type").and_then(Value::as_str) == Some("input_image") {
+                return fields
+                    .get("image_url")
+                    .and_then(Value::as_str)
+                    .is_some_and(|url| {
+                        [
+                            "data:image/png;base64,",
+                            "data:image/jpeg;base64,",
+                            "data:image/webp;base64,",
+                            "data:image/gif;base64,",
+                        ]
+                        .iter()
+                        .any(|prefix| url.starts_with(prefix))
+                    });
+            }
+            fields.values().all(inline_images)
+        }
+        _ => true,
+    }
 }
 
 struct Demand {

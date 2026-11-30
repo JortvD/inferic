@@ -66,9 +66,19 @@ pub async fn stage(
 
 async fn prepare_image(config: &Config, root: &Path) -> Result<()> {
     docker(["pull", "--platform", "linux/amd64", &config.image]).await?;
-    let target = docker_output(["run", "--rm", "--entrypoint", "python", &config.image, "-c",
-        "import importlib.util; print(next(iter(importlib.util.find_spec('vllm').submodule_search_locations)))"]).await?;
-    let target = format!("{target}/entrypoints/openai/responses");
+    let target = docker_output([
+        "run",
+        "--rm",
+        "--entrypoint",
+        "sh",
+        &config.image,
+        "-c",
+        "find /usr/local /opt -path '*/vllm/entrypoints/openai/responses/serving.py' -print -quit",
+    ])
+    .await?;
+    let target = target
+        .strip_suffix("/serving.py")
+        .context("could not locate vLLM Responses sources in the pinned image")?;
     let container = docker_output(["create", &config.image]).await?;
     let source = root.join("vllm-source");
     let result = async {
@@ -259,6 +269,10 @@ pub async fn start(
         "--ipc=host",
         "-e",
         "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT=0",
+        "-e",
+        "HF_HUB_OFFLINE=1",
+        "-e",
+        "VLLM_NO_USAGE_STATS=1",
         "-v",
         &volume,
         IMAGE_TAG,

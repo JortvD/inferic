@@ -242,7 +242,7 @@ pub fn rank(offers: &mut [(Offer, String)]) {
 }
 
 pub fn user_data(origin: &str, id: Uuid, token: &str, mode: &str) -> String {
-    format!(
+    let bootstrap = format!(
         r#"#!/bin/bash
 set -eu
 umask 077
@@ -271,5 +271,37 @@ exit "$status"
             "image": crate::artifacts::IMAGE, "model": crate::artifacts::MODEL, "revision": crate::artifacts::REVISION,
             "context": CONTEXT_LIMIT,
         })
+    );
+    format!(
+        "#cloud-config\nwrite_files:\n  - path: /opt/inferic/bootstrap.sh\n    owner: root:root\n    permissions: '0700'\n    content: {}\nruncmd:\n  - [/opt/inferic/bootstrap.sh]\n",
+        serde_json::Value::String(bootstrap)
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nebius_user_data_runs_a_root_only_bootstrap_from_cloud_config() {
+        let user_data = user_data(
+            "https://inferic.example.test",
+            Uuid::nil(),
+            "test-token",
+            "stage",
+        );
+        assert!(user_data.starts_with("#cloud-config\n"));
+        assert!(user_data.contains("permissions: '0700'"));
+        assert!(user_data.contains("runcmd:\n  - [/opt/inferic/bootstrap.sh]"));
+        let script: String = serde_json::from_str(
+            user_data
+                .lines()
+                .find_map(|line| line.strip_prefix("    content: "))
+                .unwrap(),
+        )
+        .unwrap();
+        assert!(script.starts_with("#!/bin/bash\n"));
+        assert!(script.contains("/opt/inferic/inferic worker"));
+        assert!(script.contains("Authorization: Bearer test-token"));
+    }
 }

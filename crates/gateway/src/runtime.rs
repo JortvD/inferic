@@ -1,7 +1,10 @@
-use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud, protocol::StageStep};
+use crate::{
+    Shared, Slot, SlotEvent, SlotRecord, SlotReports, artifacts, cloud,
+    protocol::{StageStep, WorkerMode},
+};
 use anyhow::{Context, Result, anyhow, ensure};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
@@ -152,7 +155,8 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         };
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
-        let (record, request, events) = open_slot(app, &offer.project_id, Some(offer), launch)?;
+        let (reports, events) = mpsc::unbounded_channel();
+        let (record, request) = open_slot(app, launch, Allocation::Inference { offer, reports })?;
         let result = run_gpu(
             app,
             project.as_ref(),
@@ -182,42 +186,52 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
     Ok(())
 }
 
+enum Allocation<'a> {
+    Staging(cloud::StagingReporter),
+    Inference {
+        offer: &'a Offer,
+        reports: mpsc::UnboundedSender<SlotEvent>,
+    },
+}
+
 fn open_slot(
     app: &Shared,
-    project: &str,
-    offer: Option<&Offer>,
     launch: Launch,
-) -> Result<(
-    SlotRecord,
-    InstanceRequest,
-    mpsc::UnboundedReceiver<SlotEvent>,
-)> {
-    let staging = offer.is_none();
+    allocation: Allocation<'_>,
+) -> Result<(SlotRecord, InstanceRequest)> {
+    let staging = matches!(allocation, Allocation::Staging(_));
     let id = Uuid::new_v4();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let record = SlotRecord {
         id,
-        project: project.into(),
+        project: launch.project_id.clone(),
         staging,
     };
-    if let Some(offer) = offer {
-        app.store.start_spot_worker(id, &record, offer)?;
-    } else {
-        app.store.put("slot", &record)?;
-    }
-    let (reports, events) = mpsc::unbounded_channel();
-    let cloud_init = cloud::user_data(
+    let cloud_init = cloud::bootstrap::user_data(
         &app.origin,
         id,
         &token,
-        if staging { "stage" } else { "infer" },
-    );
+        if staging {
+            WorkerMode::Stage
+        } else {
+            WorkerMode::Infer
+        },
+    )?;
+    let reports = match allocation {
+        Allocation::Staging(reports) => {
+            app.store.put("slot", &record)?;
+            SlotReports::Staging(reports)
+        }
+        Allocation::Inference { offer, reports } => {
+            app.store.start_spot_worker(id, &record, offer)?;
+            SlotReports::Inference(reports)
+        }
+    };
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
         token,
         reports,
         connected: false,
-        binary_requested: false,
     });
     app.status.lock().unwrap().phases.clear();
     Ok((
@@ -229,7 +243,6 @@ fn open_slot(
             boot_disk_gib: cloud::BOOT_DISK_GIB,
             minimum_vram_gb: cloud::MINIMUM_VRAM_GB,
         },
-        events,
     ))
 }
 
@@ -297,17 +310,11 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
     }
     state(app, "staging", None);
     crate::require_worker_binary().await?;
-    let project = cloud.provider.project(&cloud.bucket_project)?;
-    project
-        .prepare_artifact_bucket(&cloud.bucket.name)
-        .await
-        .with_context(|| {
-            format!(
-                "prepare Object Storage bucket {} in project {} ({})",
-                cloud.bucket.name, cloud.bucket_project, cloud.bucket.region
-            )
-        })?;
-    if let Some(manifest) = remote_manifest(cloud)
+    let staging = cloud.staging()?;
+    staging.prepare_bucket().await?;
+    if let Some(manifest) = cloud
+        .artifacts
+        .read_manifest()
         .await
         .context("read the Object Storage release manifest")?
     {
@@ -322,48 +329,20 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
         .lock()
         .unwrap()
         .staging_step(StageStep::StartVm, None);
-    let launch = project
-        .plan_staging()
-        .await
-        .context("find a CPU preset for staging")?;
-    let (record, request, mut events) = open_slot(app, &cloud.bucket_project, None, launch)?;
+    let launch = staging.plan_worker().await?;
+    let (reports, events) = cloud::staging_channel();
+    let (record, request) = open_slot(app, launch, Allocation::Staging(reports))?;
     let result = async {
-        project
-            .start_staging(&request)
-            .await
-            .context("start the staging VM")?;
-        wait_for_staging_worker(
-            app,
-            project.as_ref(),
-            cloud.provider.name(),
-            record.id,
-            &mut events,
-        )
-        .await?;
-        let deadline = Instant::now() + Duration::from_secs(3600);
-        loop {
-            match tokio::time::timeout_at(deadline, events.recv())
-                .await
-                .context("artifact staging timed out")?
-            {
-                Some(SlotEvent::Staged) => {
-                    app.status
-                        .lock()
-                        .unwrap()
-                        .staging_step(StageStep::VerifyRelease, None);
-                    let manifest = remote_manifest(cloud)
-                        .await?
-                        .context("staging worker did not publish a verified manifest")?;
-                    serde_json::from_value::<artifacts::Manifest>(manifest.clone())?.validate()?;
-                    return Ok(manifest);
-                }
-                Some(SlotEvent::Failed(message)) => return Err(anyhow!(message)),
-                Some(SlotEvent::Connected(_) | SlotEvent::StagingWorkerConnected) => {}
-                Some(SlotEvent::Disconnected) | None => {
-                    return Err(anyhow!("artifact staging worker disconnected"));
-                }
-            }
-        }
+        staging.run_worker(&app.origin, &request, events).await?;
+        app.status
+            .lock()
+            .unwrap()
+            .staging_step(StageStep::VerifyRelease, None);
+        cloud
+            .artifacts
+            .read_manifest()
+            .await?
+            .context("staging worker did not publish a verified manifest")
     }
     .await;
     {
@@ -395,99 +374,9 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_staging_worker(
-    app: &Shared,
-    project: &dyn ComputeProject,
-    provider_name: &str,
-    id: Uuid,
-    events: &mut mpsc::UnboundedReceiver<SlotEvent>,
-) -> Result<()> {
-    let mut poll = tokio::time::interval(Duration::from_secs(5));
-    let wait = async {
-        loop {
-            tokio::select! {
-                event = events.recv() => match event {
-                    Some(SlotEvent::StagingWorkerConnected) => return Ok(()),
-                    Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
-                    _ => return Err(anyhow!("staging worker connection closed before bootstrap finished")),
-                },
-                _ = poll.tick() => {
-                    if let Ok(Some(instance)) = project.get_instance(id).await
-                        && matches!(instance.status, Status::ProvisioningFailed | Status::RuntimeError | Status::Stopped)
-                    {
-                        return Err(anyhow!(
-                            "{provider_name} staging VM {} stopped during provisioning. {}",
-                            instance.id,
-                            instance.diagnostic.as_deref().unwrap_or("Check the instance in the provider console for its final status.")
-                        ));
-                    }
-                }
-            }
-        }
-    };
-    match tokio::time::timeout(Duration::from_secs(240), wait).await {
-        Ok(result) => result,
-        Err(_) => {
-            let instance = project.get_instance(id).await.ok().flatten();
-            let label = instance
-                .as_ref()
-                .map_or("".into(), |vm| format!(" {}", vm.id));
-            let binary_requested = app
-                .slot
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|slot| slot.record.id == id && slot.binary_requested);
-            let detail = if binary_requested {
-                "The VM requested the worker binary. Check the VM serial log for executable errors and verify the tunnel allows WebSocket upgrades."
-            } else {
-                "The gateway received no authorized worker download. Check the VM serial log for cloud-init errors and verify the subnet has outbound HTTPS."
-            };
-            Err(anyhow!(
-                "{provider_name} staging VM{label} did not connect to {} within 4 minutes. {detail}",
-                app.origin
-            ))
-        }
-    }
-}
-
-async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {
-    let url = cloud::signing::sign(
-        &cloud.bucket,
-        &cloud.s3_access_key,
-        &cloud.s3_secret_key,
-        &cloud::signing::SignRequest {
-            method: "GET".into(),
-            key: format!("{}/manifest.json", artifacts::RELEASE),
-            query: Default::default(),
-        },
-        false,
-    )?;
-    use reqwest::{StatusCode, redirect::Policy};
-    let response = reqwest::Client::builder()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()?
-        .get(url)
-        .send()
-        .await
-        .map_err(reqwest::Error::without_url)?;
-    if !response.status().is_success() {
-        let error = artifacts::StorageError::from_response(response).await;
-        if error.status == StatusCode::NOT_FOUND && error.code == Some("NoSuchKey") {
-            return Ok(None);
-        }
-        return Err(error.into());
-    }
-    let manifest: Value = response.json().await.map_err(reqwest::Error::without_url)?;
-    Ok(Some(manifest))
-}
-
-fn save_manifest(app: &Shared, manifest: Value) -> Result<()> {
-    let checked: artifacts::Manifest = serde_json::from_value(manifest.clone())?;
-    checked.validate()?;
+fn save_manifest(app: &Shared, manifest: artifacts::Manifest) -> Result<()> {
     app.store.put("manifest", &manifest)?;
-    *app.manifest.lock().unwrap() = Some(manifest);
+    *app.manifest.lock().unwrap() = Some(serde_json::to_value(manifest)?);
     Ok(())
 }
 
@@ -529,7 +418,6 @@ async fn run_gpu(
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::Disconnected) | None => return Err(anyhow!("worker connection lost")),
-                Some(SlotEvent::Staged | SlotEvent::StagingWorkerConnected) => return Err(anyhow!("unexpected artifact staging report")),
             },
             _ = poll.tick() => {
                 if let Ok(Some(instance)) = project.get_instance(request.id).await {

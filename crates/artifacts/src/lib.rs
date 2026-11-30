@@ -1,5 +1,15 @@
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignRequest {
+    pub method: String,
+    pub key: String,
+    #[serde(default)]
+    pub query: BTreeMap<String, String>,
+}
 
 pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
 pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";

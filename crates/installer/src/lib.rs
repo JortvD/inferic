@@ -1,14 +1,17 @@
-pub mod signing;
+pub mod bootstrap;
+mod signing;
+mod staging;
+
+pub use signing::ArtifactStore;
+pub use staging::{Staging, StagingConnection, StagingEvent, StagingReporter, staging_channel};
 
 use anyhow::{Context, Result, ensure};
-use inferic_artifacts as artifacts;
 use inferic_nebius::{
     Settings,
     nebius::{self, Nebius, NebiusProject},
 };
 use inferic_provider::{Inventory, Placement, Provider};
 use serde::{Deserialize, Serialize};
-use signing::Bucket;
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -25,10 +28,8 @@ pub struct Install {
 
 pub struct Cloud {
     pub provider: Arc<dyn Provider>,
-    pub bucket: Bucket,
+    pub artifacts: ArtifactStore,
     pub bucket_project: String,
-    pub s3_access_key: String,
-    pub s3_secret_key: zeroize::Zeroizing<String>,
 }
 
 pub const MINIMUM_VRAM_GB: u32 = 80;
@@ -125,13 +126,14 @@ impl Cloud {
         );
         Ok(Self {
             provider: Arc::new(provider),
-            bucket: Bucket {
-                name: format!("inferic-{}", owner.simple()),
-                region,
-            },
+            artifacts: ArtifactStore::new(
+                format!("inferic-{}", owner.simple()),
+                region.clone(),
+                nebius::storage_host(&region),
+                input.s3_access_key,
+                input.s3_secret_key,
+            )?,
             bucket_project: input.bucket_project,
-            s3_access_key: input.s3_access_key,
-            s3_secret_key: zeroize::Zeroizing::new(input.s3_secret_key),
         })
     }
 
@@ -139,62 +141,5 @@ impl Cloud {
         let mut inventory = self.provider.inventory(MINIMUM_VRAM_GB).await?;
         Placement::rank(&mut inventory.placements);
         Ok(inventory)
-    }
-}
-
-pub fn user_data(origin: &str, id: Uuid, token: &str, mode: &str) -> String {
-    let bootstrap = format!(
-        r#"#!/bin/bash
-set -eu
-umask 077
-install -d /opt/inferic
-curl -fsS --compressed --retry 5 --retry-all-errors -H 'Authorization: Bearer {token}' \
-  '{origin}/worker/{id}/files/inferic' -o /opt/inferic/inferic
-chmod 700 /opt/inferic/inferic
-cat > /opt/inferic/config.json <<'INFERIC_CONFIG'
-{}
-INFERIC_CONFIG
-status=0
-/opt/inferic/inferic || status=$?
-shutdown -h now
-exit "$status"
-"#,
-        serde_json::json!({
-            "origin": origin, "id": id, "token": token, "mode": mode, "release": artifacts::RELEASE,
-            "image": artifacts::IMAGE, "model": artifacts::MODEL, "revision": artifacts::REVISION,
-            "context": CONTEXT_LIMIT,
-        })
-    );
-    format!(
-        "#cloud-config\nwrite_files:\n  - path: /opt/inferic/bootstrap.sh\n    owner: root:root\n    permissions: '0700'\n    content: {}\nruncmd:\n  - [/opt/inferic/bootstrap.sh]\n",
-        serde_json::Value::String(bootstrap)
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn nebius_user_data_runs_a_root_only_bootstrap_from_cloud_config() {
-        let user_data = user_data(
-            "https://inferic.example.test",
-            Uuid::nil(),
-            "test-token",
-            "stage",
-        );
-        assert!(user_data.starts_with("#cloud-config\n"));
-        assert!(user_data.contains("permissions: '0700'"));
-        assert!(user_data.contains("runcmd:\n  - [/opt/inferic/bootstrap.sh]"));
-        let script: String = serde_json::from_str(
-            user_data
-                .lines()
-                .find_map(|line| line.strip_prefix("    content: "))
-                .unwrap(),
-        )
-        .unwrap();
-        assert!(script.starts_with("#!/bin/bash\n"));
-        assert!(script.contains("/opt/inferic/inferic"));
-        assert!(script.contains("Authorization: Bearer test-token"));
     }
 }

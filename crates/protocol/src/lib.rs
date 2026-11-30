@@ -3,6 +3,28 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+pub const WORKER_CONFIG_PATH: &str = "/opt/inferic/config.json";
+
+#[derive(Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkerMode {
+    Infer,
+    Stage,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct WorkerConfig {
+    pub origin: String,
+    pub id: Uuid,
+    pub token: String,
+    pub mode: WorkerMode,
+    pub release: String,
+    pub image: String,
+    pub model: String,
+    pub revision: String,
+    pub context: u32,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Chunk {
     pub tokens: Vec<u32>,

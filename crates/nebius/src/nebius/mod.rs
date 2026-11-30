@@ -39,6 +39,10 @@ const LIST_OPERATIONS: &str = "/nebius.common.v1.OperationService/List";
 const CREATE_POLICY_REQUEST: &str =
     "type.googleapis.com/nebius.billing.v1.CreatePricingPolicyRequest";
 
+pub fn storage_host(region: &str) -> String {
+    format!("storage.{region}.nebius.cloud")
+}
+
 #[derive(Debug, serde::Serialize, utoipa::ToSchema)]
 pub struct NebiusProject {
     pub id: String,

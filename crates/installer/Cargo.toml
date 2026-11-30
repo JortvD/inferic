@@ -10,6 +10,8 @@ hmac.workspace = true
 inferic-artifacts.workspace = true
 inferic-nebius.workspace = true
 inferic-provider.workspace = true
+inferic-protocol.workspace = true
+reqwest.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true
@@ -19,5 +21,6 @@ tokio.workspace = true
 uuid.workspace = true
 zeroize.workspace = true
 
+
 [dev-dependencies]
-reqwest.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

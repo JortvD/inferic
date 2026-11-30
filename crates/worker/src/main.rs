@@ -4,8 +4,9 @@ mod storage;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts::Manifest;
-use inferic_protocol::{Chunk, Command, Frame, Report};
-use serde::Deserialize;
+use inferic_protocol::{
+    Chunk, Command, Frame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+};
 use serde_json::Value;
 use std::{collections::HashMap, path::Path, time::Duration};
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -15,24 +16,10 @@ use tokio_tungstenite::{
 };
 use uuid::Uuid;
 
-#[derive(Deserialize)]
-struct Config {
-    origin: String,
-    id: Uuid,
-    token: String,
-    mode: String,
-    release: String,
-    image: String,
-    model: String,
-    revision: String,
-    context: u32,
-}
-
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
-    let config: Config =
-        serde_json::from_slice(&tokio::fs::read("/opt/inferic/config.json").await?)?;
+    let config: Config = serde_json::from_slice(&tokio::fs::read(WORKER_CONFIG_PATH).await?)?;
     let address = format!(
         "{}/worker/{}/connect",
         config.origin.replacen("https://", "wss://", 1),
@@ -105,7 +92,7 @@ async fn service(
     let root = Path::new("/var/lib/inferic");
     tokio::fs::create_dir_all(root).await?;
     let storage = storage::Storage::new(&config)?;
-    if config.mode == "stage" {
+    if config.mode == WorkerMode::Stage {
         let manifest = model::stage(&config, &storage, reports, root).await?;
         reports
             .send(Report::Staged {

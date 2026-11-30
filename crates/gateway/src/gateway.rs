@@ -299,9 +299,8 @@ async fn stream(
                         .as_ref()
                         .filter(|slot| Some(slot.record.id) == previous_worker)
                     {
-                        let _ = slot.reports.send(crate::SlotEvent::Failed(
-                            "vLLM generation transport failed".into(),
-                        ));
+                        slot.reports
+                            .failed("vLLM generation transport failed".into());
                     }
                     app.wake.notify_one();
                     recovery_started.get_or_insert_with(Instant::now);

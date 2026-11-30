@@ -18,7 +18,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
-use inferic_installer::{self as cloud, signing};
+use inferic_installer as cloud;
 use inferic_protocol as protocol;
 use protocol::{Command, Report, StageStep, Transfer};
 use serde::{Deserialize, Serialize};
@@ -65,9 +65,8 @@ struct App {
 struct Slot {
     record: SlotRecord,
     token: String,
-    reports: mpsc::UnboundedSender<SlotEvent>,
+    reports: SlotReports,
     connected: bool,
-    binary_requested: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -77,11 +76,42 @@ struct SlotRecord {
     staging: bool,
 }
 
+#[derive(Clone)]
+enum SlotReports {
+    Staging(cloud::StagingReporter),
+    Inference(mpsc::UnboundedSender<SlotEvent>),
+}
+
+impl SlotReports {
+    async fn closed(&self) {
+        match self {
+            Self::Staging(reports) => reports.closed().await,
+            Self::Inference(reports) => reports.closed().await,
+        }
+    }
+
+    fn failed(&self, message: String) {
+        match self {
+            Self::Staging(reports) => reports.send(cloud::StagingEvent::Failed(message)),
+            Self::Inference(reports) => {
+                let _ = reports.send(SlotEvent::Failed(message));
+            }
+        }
+    }
+
+    fn disconnected(&self) {
+        match self {
+            Self::Staging(reports) => reports.send(cloud::StagingEvent::Disconnected),
+            Self::Inference(reports) => {
+                let _ = reports.send(SlotEvent::Disconnected);
+            }
+        }
+    }
+}
+
 enum SlotEvent {
-    StagingWorkerConnected,
     Connected(Arc<Worker>),
     Disconnected,
-    Staged,
     Failed(String),
 }
 
@@ -657,10 +687,15 @@ async fn worker_file(
             )
         })?
     };
-    if let Some(slot) = app.slot.lock().unwrap().as_mut()
-        && slot.record.id == id
+    if let Some(slot) = app
+        .slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|slot| slot.record.id == id)
+        && let SlotReports::Staging(reports) = &slot.reports
     {
-        slot.binary_requested = true;
+        reports.binary_requested();
     }
     Ok((response_headers, bytes).into_response())
 }
@@ -669,7 +704,7 @@ async fn sign_artifact(
     State(app): State<Shared>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(request): Json<signing::SignRequest>,
+    Json(request): Json<artifacts::SignRequest>,
 ) -> Result<Response, ApiError> {
     let staging = authorize_worker(&app, id, &headers)?;
     let cloud = app
@@ -678,14 +713,10 @@ async fn sign_artifact(
         .await
         .clone()
         .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Nebius is unavailable"))?;
-    let url = signing::sign(
-        &cloud.bucket,
-        &cloud.s3_access_key,
-        &cloud.s3_secret_key,
-        &request,
-        staging,
-    )
-    .map_err(|error| api_error(StatusCode::FORBIDDEN, error))?;
+    let url = cloud
+        .artifacts
+        .sign(&request, staging)
+        .map_err(|error| api_error(StatusCode::FORBIDDEN, error))?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(json!({"url": url})),
@@ -724,8 +755,8 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         send,
         pending: Mutex::new(HashMap::new()),
     });
-    if staging {
-        let _ = events.send(SlotEvent::StagingWorkerConnected);
+    if let SlotReports::Staging(reports) = &events {
+        reports.send(cloud::StagingEvent::Connected);
     } else {
         record_spot(app.store.worker_log(
             id,
@@ -739,14 +770,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         let urls = match cloud {
             Some(cloud) => serde_json::from_value(manifest.clone())
                 .map_err(anyhow::Error::from)
-                .and_then(|parsed| {
-                    signing::download_urls(
-                        &cloud.bucket,
-                        &cloud.s3_access_key,
-                        &cloud.s3_secret_key,
-                        &parsed,
-                    )
-                })
+                .and_then(|parsed| cloud.artifacts.download_urls(&parsed))
                 .unwrap_or_else(|error| {
                     tracing::warn!(%error, "worker will request artifact URLs individually");
                     Default::default()
@@ -782,16 +806,18 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         break;
                     };
                     match report {
-                        Report::Ready { context }
-                            if !staging && context == cloud::CONTEXT_LIMIT =>
-                        {
-                            let _ = events.send(SlotEvent::Connected(worker.clone()));
-                        }
-                        Report::Ready { .. } => {
-                            let _ = events.send(SlotEvent::Failed(
-                                "worker context window differs from the configured profile".into(),
-                            ));
-                            break;
+                        Report::Ready { context } => {
+                            if let SlotReports::Inference(reports) = &events
+                                && context == cloud::CONTEXT_LIMIT
+                            {
+                                let _ = reports.send(SlotEvent::Connected(worker.clone()));
+                            } else {
+                                events.failed(
+                                    "worker context window differs from the configured profile"
+                                        .into(),
+                                );
+                                break;
+                            }
                         }
                         Report::Phase {
                             phase,
@@ -819,13 +845,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             app.status.lock().unwrap().staging_step(step, transfer);
                         }
                         Report::StageProgress { .. } => {}
-                        Report::Staged { .. } if staging => {
-                            let _ = events.send(SlotEvent::Staged);
-                        }
+                        Report::Staged { .. } => match &events {
+                            SlotReports::Staging(reports) => {
+                                reports.send(cloud::StagingEvent::Published)
+                            }
+                            SlotReports::Inference(_) => break,
+                        },
                         Report::Failed {
                             id: None, message, ..
                         } => {
-                            let _ = events.send(SlotEvent::Failed(message));
+                            events.failed(message);
                             break;
                         }
                         Report::Failed {
@@ -838,7 +867,6 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         Report::Frame { id, frame } => {
                             deliver(&worker, id, WorkerEvent::Frame(frame)).await
                         }
-                        Report::Staged { .. } => break,
                     }
                 }
                 Message::Close(_) => break,
@@ -856,7 +884,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             false
         }
     });
-    let _ = events.send(SlotEvent::Disconnected);
+    events.disconnected();
 }
 
 async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {

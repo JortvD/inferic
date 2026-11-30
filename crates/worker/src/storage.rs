@@ -1,9 +1,8 @@
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
-use inferic_artifacts::{Artifact, Manifest, PART_BYTES, StorageError};
+use inferic_artifacts::{Artifact, Manifest, PART_BYTES, SignRequest, StorageError};
 use reqwest::{Client, Method, Response, StatusCode, header};
 use serde::Deserialize;
-use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
@@ -37,16 +36,19 @@ impl Storage {
     }
 
     async fn sign(&self, method: Method, key: &str, fields: &[(&str, &str)]) -> Result<String> {
-        let query = fields
-            .iter()
-            .copied()
-            .collect::<std::collections::BTreeMap<_, _>>();
-        let payload = json!({"method": method.as_str(), "key": format!("{}/{key}", self.release), "query": query});
+        let request = SignRequest {
+            method: method.as_str().into(),
+            key: format!("{}/{key}", self.release),
+            query: fields
+                .iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        };
         let response = checked(
             self.client
                 .post(&self.signer)
                 .bearer_auth(&self.token)
-                .json(&payload)
+                .json(&request)
                 .send()
                 .await?,
         )

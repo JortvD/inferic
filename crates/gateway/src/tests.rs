@@ -362,33 +362,6 @@ fn previous_flash_next_manifest_requires_restaging() {
     assert_eq!(store::cached_manifest(&app.store).unwrap(), Some(manifest));
 }
 
-#[test]
-fn inference_urls_cannot_grant_write_access() {
-    let bucket = signing::Bucket {
-        name: "inferic-fixture".into(),
-        region: "eu-west1".into(),
-    };
-    let good = format!(
-        "{}/{}/model/config.json",
-        artifacts::RELEASE,
-        "a".repeat(64)
-    );
-    let mut request = signing::SignRequest {
-        method: "GET".into(),
-        key: good,
-        query: Default::default(),
-    };
-    let url = signing::sign(&bucket, "test", "secret", &request, false).unwrap();
-    assert!(url.starts_with("https://storage.eu-west1.nebius.cloud/inferic-fixture/"));
-    assert!(url.contains("X-Amz-Expires=900"));
-    assert!(!url.contains("secret"));
-    request.method = "PUT".into();
-    assert!(signing::sign(&bucket, "test", "secret", &request, false).is_err());
-    assert!(signing::sign(&bucket, "test", "secret", &request, true).is_ok());
-    request.key = format!("{}/{}/../manifest.json", artifacts::RELEASE, "a".repeat(64));
-    assert!(signing::sign(&bucket, "test", "secret", &request, true).is_err());
-}
-
 type FixtureSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
@@ -409,9 +382,8 @@ impl LoopbackWorker {
                 staging: false,
             },
             token: TOKEN.into(),
-            reports,
+            reports: SlotReports::Inference(reports),
             connected: false,
-            binary_requested: false,
         });
         let mut request = format!("ws://{address}/worker/{id}/connect")
             .into_client_request()

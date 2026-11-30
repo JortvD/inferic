@@ -1,0 +1,394 @@
+use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud};
+use anyhow::{Context, Result, anyhow, ensure};
+use inferic::provider::{InstanceRequest, Launch, Provider, Status};
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Duration,
+};
+use tokio::{
+    sync::mpsc,
+    time::{Instant, sleep},
+};
+use uuid::Uuid;
+
+pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
+    ensure!(
+        app.demand.load(Ordering::Acquire) == 0,
+        "wait for active requests before installing"
+    );
+    ensure!(
+        app.slot.lock().unwrap().is_none(),
+        "wait for the current worker to stop before installing"
+    );
+    if let Some(previous) = app
+        .store
+        .unseal::<cloud::Install>(&app.encryption_key, "provider")?
+    {
+        ensure!(
+            previous.bucket_project == input.bucket_project,
+            "this installation already owns a bucket in a different project"
+        );
+    }
+    let cloud = Arc::new(cloud::Cloud::connect(app.owner, input.clone()).await?);
+    let (_, projects) = cloud.offers().await?;
+    app.store.seal(&app.encryption_key, "provider", &input)?;
+    app.status.lock().unwrap().projects = projects;
+    *app.installed.lock().await = Some(cloud);
+    app.staging_requested.store(true, Ordering::Release);
+    app.wake.notify_one();
+    Ok(())
+}
+
+pub async fn supervise(app: Shared, initial: Option<cloud::Install>) {
+    let mut pending_startup = initial;
+    loop {
+        if let Err(error) = tick(&app, &mut pending_startup).await {
+            state(&app, "error", Some(error.to_string()));
+            sleep(Duration::from_secs(5)).await;
+        }
+        tokio::select! {
+            _ = app.wake.notified() => {}
+            _ = sleep(Duration::from_secs(2)) => {}
+        }
+    }
+}
+
+async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Result<()> {
+    if let Some(config) = pending_startup.take() {
+        state(app, "connecting", None);
+        let cloud = Arc::new(cloud::Cloud::connect(app.owner, config).await?);
+        if let Ok((_, projects)) = cloud.offers().await {
+            app.status.lock().unwrap().projects = projects;
+        }
+        *app.installed.lock().await = Some(cloud);
+        if app.manifest.lock().unwrap().is_none() {
+            app.installing.store(true, Ordering::Release);
+            app.staging_requested.store(true, Ordering::Release);
+        }
+    }
+    let Some(cloud) = app.installed.lock().await.clone() else {
+        if app.status.lock().unwrap().state.is_empty() {
+            state(app, "unconfigured", None);
+        }
+        return Ok(());
+    };
+    if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
+        cleanup(app, &cloud, &orphan).await?;
+    }
+    if app.staging_requested.swap(false, Ordering::AcqRel) {
+        let result = if app.manifest.lock().unwrap().is_none() {
+            stage(app, &cloud).await
+        } else {
+            Ok(())
+        };
+        app.installing.store(false, Ordering::Release);
+        if let Err(error) = result {
+            state(app, "install_failed", Some(error.to_string()));
+            return Ok(());
+        }
+    }
+    if app.manifest.lock().unwrap().is_none() {
+        return Ok(());
+    }
+    if app.paused.load(Ordering::Acquire) {
+        state(app, "paused", None);
+        return Ok(());
+    }
+    if app.demand.load(Ordering::Acquire) == 0 {
+        state(app, "idle", None);
+        return Ok(());
+    }
+    state(app, "looking_for_spot", None);
+    let (offers, statuses) = cloud.offers().await?;
+    app.status.lock().unwrap().projects = statuses;
+    if offers.is_empty() {
+        state(
+            app,
+            "waiting_for_capacity",
+            Some("No eligible H200 spot offer under the hourly cap".into()),
+        );
+    }
+    // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
+    for (offer, subnet_id) in offers {
+        if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
+            break;
+        }
+        let provider = cloud.provider.clone().with_project(&offer.project_id)?;
+        let image_id = match provider.runtime_image(cloud::PLATFORM).await {
+            Ok(Some(image)) => image,
+            result => {
+                record_attempt(
+                    app,
+                    &offer.project_id,
+                    match result {
+                        Err(ref error) => error.to_string(),
+                        _ => "no compatible CUDA image".into(),
+                    },
+                );
+                continue;
+            }
+        };
+        let launch = Launch {
+            project_id: Some(offer.project_id.clone()),
+            platform: offer.platform.clone(),
+            preset: offer.preset.clone(),
+            subnet_id,
+            image_id,
+        };
+        app.status.lock().unwrap().placement = Some(json!(offer));
+        state(app, "allocating", None);
+        let (record, request, events) = open_slot(app, &offer.project_id, false, launch)?;
+        let result = run_gpu(app, &provider, request, events).await;
+        let served = app.status.lock().unwrap().state == "ready";
+        cleanup(app, &cloud, &record).await?;
+        match result {
+            Ok(()) => break,
+            Err(error) => record_attempt(app, &offer.project_id, error.to_string()),
+        }
+        if served {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn open_slot(
+    app: &Shared,
+    project: &str,
+    staging: bool,
+    launch: Launch,
+) -> Result<(
+    SlotRecord,
+    InstanceRequest,
+    mpsc::UnboundedReceiver<SlotEvent>,
+)> {
+    let id = Uuid::new_v4();
+    let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    let record = SlotRecord {
+        id,
+        project: project.into(),
+        staging,
+    };
+    app.store.put("slot", &record)?;
+    let (reports, events) = mpsc::unbounded_channel();
+    let cloud_init = cloud::user_data(
+        &app.origin,
+        id,
+        &token,
+        if staging { "stage" } else { "infer" },
+    );
+    *app.slot.lock().unwrap() = Some(Slot {
+        record: record.clone(),
+        token,
+        reports,
+        connected: false,
+    });
+    app.status.lock().unwrap().phases.clear();
+    Ok((
+        record,
+        InstanceRequest {
+            id,
+            launch,
+            cloud_init,
+            boot_disk_gib: cloud::BOOT_DISK_GIB,
+            minimum_vram_gb: 128,
+        },
+        events,
+    ))
+}
+
+async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Result<()> {
+    app.ready.send_replace(None);
+    app.slot.lock().unwrap().take();
+    state(app, "cleaning_up", None);
+    let provider = cloud.provider.clone().with_project(&record.project)?;
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match provider.terminate_instance(record.id).await {
+            Ok(true) => {
+                app.store.clear("slot")?;
+                return Ok(());
+            }
+            Ok(false) => {}
+            Err(error) if Instant::now() < deadline => {
+                tracing::warn!(project = record.project, %error, "Nebius cleanup will retry");
+            }
+            Err(error) => return Err(error.into()),
+        }
+        ensure!(Instant::now() < deadline, "Nebius cleanup is still pending");
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
+    state(app, "staging", None);
+    let provider = cloud.provider.clone().with_project(&cloud.bucket_project)?;
+    let subnet = provider
+        .subnets()
+        .await?
+        .into_iter()
+        .next()
+        .context("bucket project has no subnet")?;
+    let launch = provider.cpu_launch(subnet.id).await?;
+    provider.ensure_bucket(&cloud.bucket.name).await?;
+    if let Some(manifest) = remote_manifest(cloud).await? {
+        return save_manifest(app, manifest);
+    }
+    let (record, request, mut events) = open_slot(app, &cloud.bucket_project, true, launch)?;
+    let result = async {
+        provider.create_cpu(&request).await?;
+        let deadline = Instant::now() + Duration::from_secs(3600);
+        loop {
+            match tokio::time::timeout_at(deadline, events.recv())
+                .await
+                .context("artifact staging timed out")?
+            {
+                Some(SlotEvent::Staged) => {
+                    let manifest = remote_manifest(cloud)
+                        .await?
+                        .context("staging worker did not publish a verified manifest")?;
+                    return save_manifest(app, manifest);
+                }
+                Some(SlotEvent::Failed(message)) => return Err(anyhow!(message)),
+                Some(SlotEvent::Connected(_)) => {}
+                Some(SlotEvent::Disconnected) | None => {
+                    return Err(anyhow!("artifact staging worker disconnected"));
+                }
+            }
+        }
+    }
+    .await;
+    cleanup(app, cloud, &record).await?;
+    result
+}
+
+async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {
+    let url = artifacts::sign(
+        &cloud.bucket,
+        &cloud.s3_access_key,
+        &cloud.s3_secret_key,
+        &artifacts::SignRequest {
+            method: "GET".into(),
+            key: format!("{}/manifest.json", artifacts::RELEASE),
+            query: Default::default(),
+        },
+        false,
+    )?;
+    use reqwest::{StatusCode, redirect::Policy};
+    let response = reqwest::Client::builder()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(15))
+        .build()?
+        .get(url)
+        .send()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    if response.status() == StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    let manifest: Value = response
+        .error_for_status()
+        .map_err(reqwest::Error::without_url)?
+        .json()
+        .await
+        .map_err(reqwest::Error::without_url)?;
+    Ok(Some(manifest))
+}
+
+fn save_manifest(app: &Shared, manifest: Value) -> Result<()> {
+    let checked: artifacts::Manifest = serde_json::from_value(manifest.clone())?;
+    checked.validate()?;
+    app.store.put("manifest", &manifest)?;
+    *app.manifest.lock().unwrap() = Some(manifest);
+    Ok(())
+}
+
+async fn run_gpu(
+    app: &Shared,
+    provider: &crate::nebius::Nebius,
+    request: InstanceRequest,
+    mut events: mpsc::UnboundedReceiver<SlotEvent>,
+) -> Result<()> {
+    let began = Instant::now();
+    let allocation_deadline = began + Duration::from_secs(60);
+    let boot_deadline = began + Duration::from_secs(540);
+    let instance = tokio::time::timeout_at(allocation_deadline, provider.create_instance(&request))
+        .await
+        .context("Nebius did not allocate within 60 seconds")??;
+    ensure!(
+        !matches!(instance.status, Status::ProvisioningFailed),
+        "{}",
+        instance
+            .diagnostic
+            .unwrap_or_else(|| "Nebius rejected the launch".into())
+    );
+    let mut allocated = false;
+    let mut ready = false;
+    let mut idle_since = Instant::now();
+    let mut poll = tokio::time::interval(Duration::from_secs(5));
+    loop {
+        tokio::select! {
+            event = events.recv() => match event {
+                Some(SlotEvent::Connected(worker)) => {
+                    allocated = true;
+                    ready = true;
+                    idle_since = Instant::now();
+                    app.ready.send_replace(Some(worker));
+                    state(app, "ready", None);
+                }
+                Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
+                Some(SlotEvent::Disconnected) | None => return Err(anyhow!("worker connection lost")),
+                Some(SlotEvent::Staged) => return Err(anyhow!("unexpected artifact staging report")),
+            },
+            _ = poll.tick() => {
+                if let Ok(Some(instance)) = provider.get_instance(request.id).await {
+                    match instance.status {
+                        Status::Ready if !allocated => {
+                            allocated = true;
+                            app.status.lock().unwrap().phases.push(json!({"phase":"allocated","elapsed_ms":began.elapsed().as_millis()}));
+                            state(app, "booting", None);
+                        }
+                        Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
+                            return Err(anyhow!(instance.diagnostic.unwrap_or_else(|| "Nebius worker stopped".into())));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            _ = sleep(Duration::from_secs(1)) => {}
+            _ = app.wake.notified() => {}
+        }
+        ensure!(
+            allocated || Instant::now() < allocation_deadline,
+            "Nebius did not allocate within 60 seconds"
+        );
+        ensure!(
+            ready || Instant::now() < boot_deadline,
+            "worker did not become ready"
+        );
+        let demand = app.demand.load(Ordering::Acquire);
+        if demand > 0 {
+            idle_since = Instant::now();
+        } else if app.paused.load(Ordering::Acquire)
+            || !ready
+            || idle_since.elapsed() >= Duration::from_secs(*app.idle_secs.lock().unwrap())
+        {
+            return Ok(());
+        }
+    }
+}
+
+fn state(app: &Shared, name: &str, detail: Option<String>) {
+    let mut status = app.status.lock().unwrap();
+    status.state = name.into();
+    status.detail = detail;
+}
+
+fn record_attempt(app: &Shared, project: &str, reason: String) {
+    let mut status = app.status.lock().unwrap();
+    if status.attempts.len() == 24 {
+        status.attempts.remove(0);
+    }
+    status.attempts.push(format!("{project}: {reason}"));
+}

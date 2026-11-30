@@ -1,0 +1,540 @@
+mod artifacts;
+mod cloud;
+mod gateway;
+mod protocol;
+mod runtime;
+mod store;
+mod worker;
+
+use anyhow::{Context, Result, ensure};
+use axum::{
+    Json, Router,
+    extract::{
+        DefaultBodyLimit, Path, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    routing::{get, post},
+};
+use base64::{Engine, engine::general_purpose::STANDARD};
+use futures::{SinkExt, StreamExt};
+use inferic::nebius;
+use protocol::{Command, Report};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
+use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tower_http::services::{ServeDir, ServeFile};
+use uuid::Uuid;
+
+type Shared = Arc<App>;
+type ApiError = (StatusCode, Json<Value>);
+
+struct App {
+    store: store::Store,
+    gateway_key: String,
+    encryption_key: [u8; 32],
+    origin: String,
+    owner: Uuid,
+    installed: tokio::sync::Mutex<Option<Arc<cloud::Cloud>>>,
+    slot: Mutex<Option<Slot>>,
+    ready: watch::Sender<Option<Arc<Worker>>>,
+    manifest: Mutex<Option<Value>>,
+    demand: AtomicUsize,
+    wake: Notify,
+    admission: Arc<Semaphore>,
+    active: Arc<Semaphore>,
+    paused: AtomicBool,
+    installing: AtomicBool,
+    staging_requested: AtomicBool,
+    idle_secs: Mutex<u64>,
+    status: Mutex<Dashboard>,
+}
+
+struct Slot {
+    record: SlotRecord,
+    token: String,
+    reports: mpsc::UnboundedSender<SlotEvent>,
+    connected: bool,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct SlotRecord {
+    id: Uuid,
+    project: String,
+    staging: bool,
+}
+
+enum SlotEvent {
+    Connected(Arc<Worker>),
+    Disconnected,
+    Staged,
+    Failed(String),
+}
+
+struct Worker {
+    id: Uuid,
+    send: mpsc::UnboundedSender<Command>,
+    pending: Mutex<HashMap<Uuid, mpsc::Sender<WorkerEvent>>>,
+}
+
+enum WorkerEvent {
+    Frame(protocol::Frame),
+    Failed { message: String, retryable: bool },
+}
+
+#[derive(Default, Clone, Serialize)]
+struct Dashboard {
+    state: String,
+    detail: Option<String>,
+    projects: Vec<cloud::ProjectOffer>,
+    placement: Option<Value>,
+    attempts: Vec<String>,
+    phases: Vec<Value>,
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().init();
+    if std::env::args().nth(1).as_deref() == Some("worker") {
+        return worker::run().await;
+    }
+    let origin = env("INFERIC_ORIGIN", "https://inferic.jortvd.com");
+    let origin = origin.trim_end_matches('/').to_owned();
+    let authority = origin
+        .strip_prefix("https://")
+        .context("INFERIC_ORIGIN must use HTTPS")?;
+    ensure!(
+        !authority.is_empty()
+            && authority
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)),
+        "INFERIC_ORIGIN must be an HTTPS origin"
+    );
+    let key = std::env::var("INFERIC_API_KEY").context("set INFERIC_API_KEY")?;
+    ensure!(
+        key.len() >= 24 && key.bytes().all(|b| b.is_ascii_graphic()),
+        "INFERIC_API_KEY must contain at least 24 visible characters"
+    );
+    let encryption_key: [u8; 32] = STANDARD
+        .decode(std::env::var("INFERIC_CONFIG_KEY").context("set INFERIC_CONFIG_KEY")?)?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("INFERIC_CONFIG_KEY must encode 32 bytes"))?;
+    let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
+    let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
+    store.put("owner", &owner)?;
+    let idle_secs = store.get("idle_secs")?.unwrap_or(300);
+    let paused = store.get("paused")?.unwrap_or(false);
+    let manifest = store.get("manifest")?;
+    let install = store.unseal::<cloud::Install>(&encryption_key, "provider")?;
+    let app = Arc::new(App {
+        store,
+        gateway_key: key,
+        encryption_key,
+        origin,
+        owner,
+        installed: tokio::sync::Mutex::new(None),
+        slot: Mutex::new(None),
+        ready: watch::channel(None).0,
+        manifest: Mutex::new(manifest),
+        demand: AtomicUsize::new(0),
+        wake: Notify::new(),
+        admission: Arc::new(Semaphore::new(20)),
+        active: Arc::new(Semaphore::new(4)),
+        paused: AtomicBool::new(paused),
+        installing: AtomicBool::new(false),
+        staging_requested: AtomicBool::new(false),
+        idle_secs: Mutex::new(idle_secs),
+        status: Mutex::new(Dashboard::default()),
+    });
+    tokio::spawn(runtime::supervise(app.clone(), install));
+    let expiration = app.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(60));
+        loop {
+            tick.tick().await;
+            if let Err(error) = expiration.store.expire() {
+                tracing::error!(%error, "transcript expiry failed");
+            }
+        }
+    });
+    let public = public_router(app.clone());
+    let admin = admin_router(app);
+    let public_addr: SocketAddr = env("INFERIC_PUBLIC_BIND", "127.0.0.1:8780").parse()?;
+    let admin_addr: SocketAddr = env("INFERIC_ADMIN_BIND", "127.0.0.1:8781").parse()?;
+    let public_listener = tokio::net::TcpListener::bind(public_addr).await?;
+    let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
+    tracing::info!(%public_addr, %admin_addr, "Inferic listening");
+    tokio::try_join!(
+        axum::serve(public_listener, public),
+        axum::serve(admin_listener, admin)
+    )?;
+    Ok(())
+}
+
+fn public_router(app: Shared) -> Router {
+    Router::new()
+        .route("/v1/models", get(gateway::models))
+        .route("/v1/responses", post(gateway::responses))
+        .route("/worker/{id}/connect", get(connect))
+        .route("/worker/{id}/files/{name}", get(worker_file))
+        .route("/worker/{id}/sign", post(sign_artifact))
+        .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
+        .with_state(app)
+}
+
+fn admin_router(app: Shared) -> Router {
+    let web = env("INFERIC_WEB", "web/dist");
+    Router::new()
+        .route("/api/status", get(dashboard))
+        .route("/api/install", post(install))
+        .route("/api/worker/pause", post(pause))
+        .route("/api/worker/settings", post(settings))
+        .fallback_service(
+            ServeDir::new(&web).not_found_service(ServeFile::new(format!("{web}/index.html"))),
+        )
+        .layer(axum::middleware::from_fn(admin_loopback))
+        .with_state(app)
+}
+
+fn env(key: &str, fallback: &str) -> String {
+    std::env::var(key).unwrap_or_else(|_| fallback.into())
+}
+
+fn api_error(status: StatusCode, message: impl std::fmt::Display) -> ApiError {
+    (
+        status,
+        Json(json!({"error": {"message": message.to_string(), "type": "inferic_error"}})),
+    )
+}
+
+fn auth(headers: &HeaderMap, token: &str) -> bool {
+    headers
+        .get("authorization")
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.strip_prefix("Bearer "))
+        .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+}
+
+async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
+    let configured = app.installed.lock().await.is_some();
+    let recent_requests = app.store.timings().map_err(internal)?;
+    Ok(Json(json!({
+        "gateway": format!("{}/v1", app.origin),
+        "worker": app.status.lock().unwrap().clone(),
+        "artifact_ready": app.manifest.lock().unwrap().is_some(),
+        "configured": configured,
+        "installing": app.installing.load(Ordering::Relaxed),
+        "paused": app.paused.load(Ordering::Relaxed),
+        "requests": app.demand.load(Ordering::Relaxed),
+        "idle_seconds": *app.idle_secs.lock().unwrap(),
+        "recent_requests": recent_requests,
+    })))
+}
+
+async fn admin_loopback(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
+    use axum::http::uri::Authority;
+    let host = request
+        .headers()
+        .get("host")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<Authority>().ok());
+    if !host.is_some_and(|host| matches!(host.host(), "localhost" | "127.0.0.1" | "[::1]")) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    next.run(request).await
+}
+
+fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+    if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
+        let host = headers.get("host").and_then(|value| value.to_str().ok());
+        if origin.strip_prefix("http://") != host || host.is_none() {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "dashboard origin mismatch",
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn install(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<cloud::Install>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if app.installing.swap(true, Ordering::AcqRel) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "installation is already running",
+        ));
+    }
+    let result = runtime::install(app.clone(), input).await;
+    if result.is_err() {
+        app.installing.store(false, Ordering::Release);
+    }
+    result
+        .map(|_| StatusCode::ACCEPTED)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Pause {
+    paused: bool,
+}
+
+async fn pause(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(value): Json<Pause>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    app.store.put("paused", &value.paused).map_err(internal)?;
+    app.paused.store(value.paused, Ordering::Release);
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Settings {
+    idle_seconds: u64,
+}
+
+async fn settings(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(value): Json<Settings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if !(30..=3600).contains(&value.idle_seconds) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "idle timeout must be 30 to 3600 seconds",
+        ));
+    }
+    app.store
+        .put("idle_secs", &value.idle_seconds)
+        .map_err(internal)?;
+    *app.idle_secs.lock().unwrap() = value.idle_seconds;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn internal(error: anyhow::Error) -> ApiError {
+    tracing::error!(%error, "local Inferic operation failed");
+    api_error(StatusCode::INTERNAL_SERVER_ERROR, "gateway storage error")
+}
+
+fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
+    app.slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|slot| slot.record.id == id && auth(headers, &slot.token))
+        .map(|slot| slot.record.staging)
+        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "invalid worker credentials"))
+}
+
+async fn worker_file(
+    State(app): State<Shared>,
+    Path((id, name)): Path<(Uuid, String)>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    authorize_worker(&app, id, &headers)?;
+    if name != "inferic" {
+        return Err(api_error(StatusCode::NOT_FOUND, "unknown worker file"));
+    }
+    let bytes = tokio::fs::read(env(
+        "INFERIC_WORKER_BINARY",
+        "/opt/inferic/inferic-linux-amd64",
+    ))
+    .await
+    .map_err(|_| {
+        api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Linux AMD64 worker binary is unavailable",
+        )
+    })?;
+    Ok((
+        [
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
+        ],
+        bytes,
+    )
+        .into_response())
+}
+
+async fn sign_artifact(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(request): Json<artifacts::SignRequest>,
+) -> Result<Response, ApiError> {
+    let staging = authorize_worker(&app, id, &headers)?;
+    let cloud = app
+        .installed
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Nebius is unavailable"))?;
+    let url = artifacts::sign(
+        &cloud.bucket,
+        &cloud.s3_access_key,
+        &cloud.s3_secret_key,
+        &request,
+        staging,
+    )
+    .map_err(|error| api_error(StatusCode::FORBIDDEN, error))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"url": url})),
+    )
+        .into_response())
+}
+
+async fn connect(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response, ApiError> {
+    authorize_worker(&app, id, &headers)?;
+    Ok(ws
+        .max_message_size(48 * 1024 * 1024)
+        .max_frame_size(48 * 1024 * 1024)
+        .on_upgrade(move |socket| worker_socket(app, id, socket)))
+}
+
+async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
+    let (events, staging) = {
+        let mut slot = app.slot.lock().unwrap();
+        let Some(slot) = slot
+            .as_mut()
+            .filter(|slot| slot.record.id == id && !slot.connected)
+        else {
+            return;
+        };
+        slot.connected = true;
+        (slot.reports.clone(), slot.record.staging)
+    };
+    let (send, mut commands) = mpsc::unbounded_channel();
+    let worker = Arc::new(Worker {
+        id,
+        send,
+        pending: Mutex::new(HashMap::new()),
+    });
+    if !staging {
+        let manifest = app.manifest.lock().unwrap().clone().unwrap_or_default();
+        let _ = worker.send.send(Command::Artifacts { manifest });
+    }
+    let (mut sink, mut source) = socket.split();
+    let writer = async {
+        let mut ping = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            let message = tokio::select! {
+                _ = ping.tick() => Message::Ping(Default::default()),
+                command = commands.recv() => {
+                    let Some(command) = command else { break; };
+                    let Ok(encoded) = serde_json::to_string(&command) else { break; };
+                    Message::Text(encoded.into())
+                }
+            };
+            if sink.send(message).await.is_err() {
+                break;
+            }
+        }
+    };
+    let reader = async {
+        while let Ok(Some(Ok(message))) =
+            tokio::time::timeout(Duration::from_secs(35), source.next()).await
+        {
+            match message {
+                Message::Text(message) => {
+                    let Ok(report) = serde_json::from_str::<Report>(&message) else {
+                        break;
+                    };
+                    match report {
+                        Report::Ready { context }
+                            if !staging && context == cloud::CONTEXT_LIMIT =>
+                        {
+                            let _ = events.send(SlotEvent::Connected(worker.clone()));
+                        }
+                        Report::Ready { .. } => {
+                            let _ = events.send(SlotEvent::Failed(
+                                "worker context window differs from the configured profile".into(),
+                            ));
+                            break;
+                        }
+                        Report::Phase {
+                            phase,
+                            elapsed_ms,
+                            bytes,
+                        } => {
+                            let mut status = app.status.lock().unwrap();
+                            if status.phases.len() == 64 {
+                                status.phases.remove(0);
+                            }
+                            status
+                                .phases
+                                .push(json!({"phase":phase,"elapsed_ms":elapsed_ms,"bytes":bytes}));
+                        }
+                        Report::Staged { .. } if staging => {
+                            let _ = events.send(SlotEvent::Staged);
+                        }
+                        Report::Failed {
+                            id: None, message, ..
+                        } => {
+                            let _ = events.send(SlotEvent::Failed(message));
+                            break;
+                        }
+                        Report::Failed {
+                            id: Some(id),
+                            message,
+                            retryable,
+                        } => {
+                            deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
+                        }
+                        Report::Frame { id, frame } => {
+                            deliver(&worker, id, WorkerEvent::Frame(frame)).await
+                        }
+                        Report::Staged { .. } => break,
+                    }
+                }
+                Message::Close(_) => break,
+                _ => {}
+            }
+        }
+    };
+    tokio::select! { _ = writer => {}, _ = reader => {}, _ = events.closed() => {} }
+    worker.pending.lock().unwrap().clear();
+    app.ready.send_if_modified(|ready| {
+        if ready.as_ref().is_some_and(|ready| ready.id == id) {
+            ready.take();
+            true
+        } else {
+            false
+        }
+    });
+    let _ = events.send(SlotEvent::Disconnected);
+}
+
+async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {
+    let sender = worker.pending.lock().unwrap().get(&id).cloned();
+    if let Some(sender) = sender {
+        let _ = sender.send(event).await;
+    }
+}

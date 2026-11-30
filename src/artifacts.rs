@@ -1,0 +1,171 @@
+use anyhow::{Result, ensure};
+use hmac::{Hmac, Mac};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+use time::OffsetDateTime;
+
+pub const MODEL: &str = "halt95/Qwen3.8-Flash-Next-W4A16-Merlin";
+pub const REVISION: &str = "e0ecba124b8dca66a248e8cca6cd777d9450513e";
+pub const IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
+pub const RELEASE: &str = "flash-next-v1";
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Bucket {
+    pub name: String,
+    pub region: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Manifest {
+    pub release: String,
+    pub revision: String,
+    pub image: String,
+    pub files: Vec<Artifact>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct Artifact {
+    pub path: String,
+    pub sha256: String,
+    pub bytes: u64,
+}
+
+impl Manifest {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.release == RELEASE && self.revision == REVISION && self.image == IMAGE,
+            "artifact release mismatch"
+        );
+        let mut files = std::collections::HashSet::new();
+        for file in &self.files {
+            ensure!(
+                valid_path(&file.path)
+                    && files.insert(file.path.as_str())
+                    && file.bytes > 0
+                    && valid_digest(&file.sha256),
+                "invalid artifact entry"
+            );
+        }
+        ensure!(
+            files.contains("runtime.tar")
+                && files.contains("model/config.json")
+                && files.iter().any(|name| name.ends_with(".safetensors")),
+            "incomplete artifact release"
+        );
+        Ok(())
+    }
+}
+
+fn valid_digest(text: &str) -> bool {
+    text.len() == 64
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+pub(crate) fn valid_path(text: &str) -> bool {
+    text.len() <= 350
+        && text.split('/').all(|part| {
+            !part.is_empty()
+                && part != "."
+                && part != ".."
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignRequest {
+    pub method: String,
+    pub key: String,
+    #[serde(default)]
+    pub query: BTreeMap<String, String>,
+}
+
+pub fn sign(
+    bucket: &Bucket,
+    access: &str,
+    secret: &str,
+    request: &SignRequest,
+    staging: bool,
+) -> Result<String> {
+    let key = request
+        .key
+        .strip_prefix(&format!("{RELEASE}/"))
+        .unwrap_or_default();
+    let valid_key = key == "manifest.json"
+        || key
+            .split_once('/')
+            .is_some_and(|(digest, path)| valid_digest(digest) && valid_path(path));
+    ensure!(valid_key, "invalid release object");
+    let fields = request.query.keys().map(String::as_str).collect::<Vec<_>>();
+    let permitted = match (request.method.as_str(), fields.as_slice()) {
+        ("GET" | "HEAD", []) => true,
+        ("POST", ["uploads"] | ["uploadId"]) | ("DELETE", ["uploadId"]) => staging,
+        ("PUT", [] | ["partNumber", "uploadId"]) => staging,
+        _ => false,
+    };
+    ensure!(permitted, "operation not allowed for this worker");
+    let now = OffsetDateTime::now_utc();
+    let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
+    let timestamp = format!(
+        "{date}T{:02}{:02}{:02}Z",
+        now.hour(),
+        now.minute(),
+        now.second()
+    );
+    let scope = format!("{date}/{}/s3/aws4_request", bucket.region);
+    let host = format!("storage.{}.nebius.cloud", bucket.region);
+    let path = format!("/{}/{}", bucket.name, request.key);
+    let mut query = request.query.clone();
+    query.extend([
+        ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
+        ("X-Amz-Credential".into(), format!("{access}/{scope}")),
+        ("X-Amz-Date".into(), timestamp.clone()),
+        ("X-Amz-Expires".into(), "900".into()),
+        ("X-Amz-SignedHeaders".into(), "host".into()),
+    ]);
+    let query = query
+        .iter()
+        .map(|(key, value)| format!("{}={}", encode(key), encode(value)))
+        .collect::<Vec<_>>()
+        .join("&");
+    let canonical = format!(
+        "{}\n{path}\n{query}\nhost:{host}\n\nhost\nUNSIGNED-PAYLOAD",
+        request.method
+    );
+    let payload = format!(
+        "AWS4-HMAC-SHA256\n{timestamp}\n{scope}\n{}",
+        hex::encode(Sha256::digest(canonical))
+    );
+    let date_key = mac(format!("AWS4{secret}").as_bytes(), &date);
+    let region_key = mac(&date_key, &bucket.region);
+    let service_key = mac(&region_key, "s3");
+    let signing_key = mac(&service_key, "aws4_request");
+    Ok(format!(
+        "https://{host}{path}?{query}&X-Amz-Signature={}",
+        hex::encode(mac(&signing_key, &payload))
+    ))
+}
+
+fn mac(key: &[u8], text: &str) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
+    mac.update(text.as_bytes());
+    mac.finalize().into_bytes().to_vec()
+}
+
+fn encode(value: &str) -> String {
+    let mut escaped = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            escaped.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            write!(escaped, "%{byte:02X}").expect("string write");
+        }
+    }
+    escaped
+}

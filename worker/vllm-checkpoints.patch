@@ -1,0 +1,134 @@
+--- a/protocol.py
++++ b/protocol.py
+@@ -245,6 +245,7 @@
+ 
+ 
+ class ResponsesRequest(OpenAIBaseModel):
++    inferic_prefix: list[dict] | None = Field(default=None, exclude=True)
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/responses/create
+     background: bool | None = False
+--- a/serving.py
++++ b/serving.py
+@@ -82,7 +82,8 @@
+ from vllm.logprobs import Logprob as SampleLogprob
+ from vllm.logprobs import SampleLogprobs
+ from vllm.lora.request import LoRARequest
+-from vllm.outputs import CompletionOutput
++from vllm.outputs import CompletionOutput, RequestOutput
++from .inferic_checkpoint import InfericCheckpoint
+ from vllm.parser import Parser, ParserManager
+ from vllm.renderers import TokenizeParams
+ from vllm.renderers.chat_utils import (
+@@ -531,6 +532,7 @@
+                 reasoning_parser_kwargs=reasoning_parser_kwargs,
+                 reasoning_ended=True if request._grammar_from_parser else None,
+                 max_tool_calls=request.max_tool_calls,
++                inferic_prefix=request.inferic_prefix,
+             )
+             generators.append(generator)
+ 
+@@ -655,7 +657,38 @@
+         reasoning_parser_kwargs: dict[str, Any] | None = None,
+         reasoning_ended: bool | None = None,
+         max_tool_calls: int | None = None,
++        inferic_prefix: list[dict] | None = None,
+     ):
++        original_prompt = None
++        if inferic_prefix:
++            original_prompt = list(engine_input["prompt_token_ids"])
++            saved_tokens = []
++            for chunk in inferic_prefix:
++                saved_tokens.extend(chunk["tokens"])
++                output = CompletionOutput(
++                    index=0, text=chunk["text"], token_ids=chunk["tokens"],
++                    cumulative_logprob=None, logprobs=None,
++                    finish_reason=chunk["finish_reason"], stop_reason=chunk["stop_reason"],
++                )
++                context.append_output(RequestOutput(
++                    request_id, None, original_prompt, None, [output], output.finished(),
++                ))
++                context._inferic_replaying = True
++                yield context
++            context._inferic_replaying = False
++            if inferic_prefix[-1]["finish_reason"] is not None:
++                return
++            remaining = sampling_params.max_tokens - len(saved_tokens)
++            if remaining < 1:
++                raise RuntimeError("Invalid Inferic checkpoint token budget")
++            engine_input = {**engine_input, "prompt_token_ids": original_prompt + saved_tokens}
++            if "prompt" in engine_input:
++                engine_input["prompt"] = None
++            sampling_params = replace(
++                sampling_params, max_tokens=remaining,
++                min_tokens=max(0, sampling_params.min_tokens - len(saved_tokens)),
++            )
++
+         max_model_len = self.model_config.max_model_len
+         cache_salt = cast(str | None, engine_input.get("cache_salt"))
+ 
+@@ -687,6 +720,9 @@
+             )
+ 
+             async for res in generator:
++                if original_prompt is not None:
++                    res.prompt_token_ids = original_prompt
++                    res.num_cached_tokens = min(res.num_cached_tokens or 0, len(original_prompt))
+                 context.request_metrics = res.metrics
+                 context.append_output(res)
+                 # NOTE(woosuk): The stop condition is handled by the engine.
+@@ -1254,6 +1290,11 @@
+             finish_reason = output.finish_reason
+             delta_text = output.text
+             delta_token_ids = as_list(output.token_ids)
++            checkpoint = InfericCheckpoint(
++                tokens=delta_token_ids, text=delta_text,
++                finish_reason=output.finish_reason, stop_reason=output.stop_reason,
++            )
++            replaying = getattr(ctx, "_inferic_replaying", False)
+ 
+             if ctx.response_parser:
+                 delta_message = ctx.response_parser.parse_delta(
+@@ -1267,6 +1308,8 @@
+                 delta_message = DeltaMessage(content=output.text)
+ 
+             if not delta_message:
++                if request.inferic_prefix is not None and not replaying:
++                    yield checkpoint
+                 continue
+             delta_message = maybe_filter_parallel_tool_calls(delta_message, request)
+ 
+@@ -1277,13 +1320,19 @@
+ 
+                 if processor.needs_transition(target_state, tool_call):
+                     for event in processor.close_current():
+-                        yield _increment_sequence_number_and_return(event)
++                        if not replaying:
++                            yield _increment_sequence_number_and_return(event)
+                     for event in processor.open(target_state, tool_call):
+-                        yield _increment_sequence_number_and_return(event)
++                        if not replaying:
++                            yield _increment_sequence_number_and_return(event)
+ 
+                 for event in processor.emit_delta(dm, output, _get_logprobs):
+-                    yield _increment_sequence_number_and_return(event)
++                    if not replaying:
++                        yield _increment_sequence_number_and_return(event)
+ 
++            if request.inferic_prefix is not None and not replaying:
++                yield checkpoint
++
+         for event in processor.close_current(response_item_status(finish_reason)):
+             yield _increment_sequence_number_and_return(event)
+ 
+--- /dev/null
++++ b/inferic_checkpoint.py
+@@ -0,0 +1,8 @@
++from pydantic import BaseModel
++
++class InfericCheckpoint(BaseModel):
++    type: str = 'inferic.checkpoint'
++    tokens: list[int]
++    text: str
++    finish_reason: str | None
++    stop_reason: int | str | None

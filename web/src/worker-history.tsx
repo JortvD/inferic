@@ -34,17 +34,39 @@ interface Entry {
 interface WorkerPage {
   workers: Worker[];
   next_before: number | null;
+  placement_notes?: string[];
+}
+
+interface Transfer {
+  bytes: number;
+  total_bytes: number;
+  files: number;
+  total_files: number;
+}
+
+type PhaseStatus = "running" | "done" | "failed" | "interrupted" | "skipped";
+
+interface Phase {
+  key: string;
+  title: string;
+  status: PhaseStatus;
+  started_at_ms: number;
+  elapsed_ms: number;
+  detail: string | null;
+  transfer: Transfer | null;
 }
 
 interface WorkerDetail {
   worker: Worker;
   entries: Entry[];
+  phases?: Phase[];
 }
 
 const labels: Record<string, string> = {
   allocating: "Allocating",
   booting: "Starting",
   ready: "Ready",
+  draining: "Draining",
   releasing: "Releasing",
   released: "Released",
   failed: "Failed",
@@ -98,11 +120,11 @@ function WorkerStatus({ state }: { state: string }) {
   return <Badge tone={tone}>{labels[state] ?? state}</Badge>;
 }
 
-export function WorkerHistory({ preview = false }: { preview?: boolean }) {
-  const before = preview ? null : new URLSearchParams(window.location.search).get("before");
+export function WorkerHistory() {
+  const before = new URLSearchParams(window.location.search).get("before");
   const endpoint = before ? "/api/workers?before=" + encodeURIComponent(before) : "/api/workers";
   const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
-  const workers = preview ? data?.workers.slice(0, 5) : data?.workers;
+  const workers = data?.workers;
   const history = <div className="space-y-3">
     {error && <Notice tone="error">{error}</Notice>}
     {!data && !error && <p className={muted}>Loading workers…</p>}
@@ -122,14 +144,18 @@ export function WorkerHistory({ preview = false }: { preview?: boolean }) {
     </DataTable>}
   </div>;
 
-  if (preview) return <Card title="Recent workers" titleId="worker-history-title"
-    action={<a href="/workers" className={link + " text-sm"}>View all workers</a>}>
-    {history}
-  </Card>;
-
   return <Page>
     <PageHeading title="Workers" />
     <Card>{history}</Card>
+    {!!data?.placement_notes?.length && <details className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs sm:px-6">
+      <summary className="cursor-pointer text-sm font-semibold text-slate-950">
+        Recent placement diagnostics <span className="ml-1 font-normal text-slate-600">({data.placement_notes.length})</span>
+      </summary>
+      <ul className="mt-3 divide-y divide-slate-100 text-sm text-slate-700">
+        {data.placement_notes.map((note, index) =>
+          <li key={index} className="py-2 first:pt-0 last:pb-0 [overflow-wrap:anywhere]">{note}</li>)}
+      </ul>
+    </details>}
     {(before || data?.next_before) && <nav className="flex flex-wrap items-center gap-5 text-sm" aria-label="Worker history pages">
       {before && <a className={link} href="/workers">Latest workers</a>}
       {data?.next_before && <a className={link} href={"/workers?before=" + data.next_before}>Older workers</a>}
@@ -137,8 +163,104 @@ export function WorkerHistory({ preview = false }: { preview?: boolean }) {
   </Page>;
 }
 
-function WorkerLog({ entries }: { entries: Entry[] }) {
-  return <Card title="Worker log">
+const phaseStyles = {
+  running: { label: "In progress", tone: "active", marker: "border-accent bg-accent ring-4 ring-blue-100", surface: "border-blue-200 bg-blue-50/60" },
+  done: { label: "Done", tone: "success", marker: "border-emerald-600 bg-emerald-600", surface: "border-slate-200 bg-white" },
+  failed: { label: "Failed", tone: "error", marker: "border-rose-500 bg-rose-500", surface: "border-rose-200 bg-rose-50/45" },
+  interrupted: { label: "Interrupted", tone: "warning", marker: "border-amber-500 bg-amber-500", surface: "border-amber-200 bg-amber-50/45" },
+  skipped: { label: "Skipped", tone: "neutral", marker: "border-slate-400 bg-white", surface: "border-slate-200 bg-white" },
+} as const;
+
+const phaseClock = new Intl.DateTimeFormat(undefined, { timeStyle: "medium" });
+
+function formatBytes(bytes: number) {
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  const scale = Math.min(units.length, Math.floor(Math.log(bytes) / Math.log(1024)));
+  return `${(bytes / 1024 ** scale).toFixed(scale < 3 ? 1 : 2)} ${units[scale - 1]}`;
+}
+
+function TransferProgress({ value, title, milliseconds, active }: {
+  value: Transfer;
+  title: string;
+  milliseconds: number;
+  active: boolean;
+}) {
+  const { bytes, total_bytes: totalBytes, files, total_files: totalFiles } = value;
+  const countsOnly = totalBytes === 0 && totalFiles > 0;
+  const maximum = countsOnly ? totalFiles : totalBytes;
+  const current = countsOnly ? files : bytes;
+  const percentage = maximum > 0 ? Math.min(100, Math.floor(100 * current / maximum)) : null;
+  const rate = milliseconds >= 1000 && bytes > 0 ? formatBytes(bytes * 1000 / milliseconds) + "/s avg" : null;
+  return <div className="space-y-2 rounded-lg bg-slate-950/[0.035] px-3 py-2.5">
+    <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
+      <span className="font-semibold text-slate-800">
+        {countsOnly ? `${files} of ${totalFiles} checks passed` :
+          formatBytes(bytes) + (totalBytes > 0 ? " of " + formatBytes(totalBytes) : " transferred")}
+      </span>
+      {percentage !== null && <span className="font-semibold text-slate-800">{percentage}%</span>}
+    </div>
+    {(percentage !== null || active) && <progress className="worker-progress block w-full"
+      aria-label={title + " progress"} aria-valuetext={percentage === null ? undefined : `${percentage}%`}
+      max={maximum || 100} value={percentage === null ? undefined : Math.min(current, maximum)} />}
+    {!countsOnly && (totalFiles > 0 || files > 0 || rate) &&
+      <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
+        {totalFiles > 0 ? <span>{files} of {totalFiles} items verified</span> : files > 0 ? <span>{files} items transferred</span> : null}
+        {rate && <span>{rate}</span>}
+      </div>}
+  </div>;
+}
+
+function PhaseDetail({ detail }: { detail: string }) {
+  const [summary, ...rest] = detail.split("\n");
+  if (rest.length === 0) return <p className="text-xs leading-relaxed text-slate-700 [overflow-wrap:anywhere]">{summary}</p>;
+  return <div className="space-y-1 text-xs leading-relaxed text-slate-700 [overflow-wrap:anywhere]">
+    <p>{summary}</p>
+    <details>
+      <summary className={link + " cursor-pointer"}>Full details</summary>
+      <p className="mt-1 whitespace-pre-wrap">{rest.join("\n")}</p>
+    </details>
+  </div>;
+}
+
+function WorkerTimeline({ phases }: { phases: Phase[] }) {
+  const active = phases.filter(phase => phase.status === "running").length;
+  return <Card title="Worker timeline" titleId="worker-timeline-title"
+    action={active > 0 ? <Badge tone="active">{active === 1 ? "1 phase active" : active + " phases active"}</Badge> : undefined}>
+    {phases.length === 0 ? <p className={muted}>This worker was recorded before phase tracking. Its events are available below.</p> :
+      <ol aria-label="Worker phases in start order" className="relative space-y-3 before:absolute before:inset-y-4 before:left-[5px] before:w-px before:bg-slate-200">
+        {phases.map(phase => {
+          const { label, tone, marker, surface } = phaseStyles[phase.status];
+          const live = phase.status === "running";
+          const start = new Date(phase.started_at_ms);
+          const duration = live ? Math.max(phase.elapsed_ms, Date.now() - phase.started_at_ms) : phase.elapsed_ms;
+          return <li key={phase.key} className="relative pl-6 sm:pl-7">
+            <span aria-hidden="true" className={"absolute left-0 top-[1.15rem] size-3 rounded-full border " + marker} />
+            <div className={"space-y-2.5 rounded-lg border px-3 py-3 sm:px-4 " + surface}>
+              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+                <h3 className="text-sm font-semibold text-slate-950">{phase.title}</h3>
+                <Badge tone={tone}>{label}</Badge>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+                <time dateTime={start.toISOString()}>{phaseClock.format(start)}</time>
+                <span>{elapsed(duration)}{live ? " elapsed" : ""}</span>
+              </div>
+              {phase.detail && <PhaseDetail detail={phase.detail} />}
+              {phase.transfer && <TransferProgress value={phase.transfer} title={phase.title}
+                milliseconds={phase.elapsed_ms} active={live} />}
+            </div>
+          </li>;
+        })}
+      </ol>}
+  </Card>;
+}
+
+function WorkerLog({ entries, expanded }: { entries: Entry[]; expanded: boolean }) {
+  return <details open={expanded} className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs sm:px-6">
+    <summary className="cursor-pointer text-sm font-semibold text-slate-950">
+      Event log <span className="ml-1 font-normal text-slate-600">({entries.length})</span>
+    </summary>
+    <div className="mt-4">
     {entries.length === 0 ? <p className={muted}>Worker events will appear here.</p> :
       <ol className="divide-y divide-slate-100">
         {entries.map((entry, index) => <li key={index}
@@ -152,13 +274,14 @@ function WorkerLog({ entries }: { entries: Entry[] }) {
             {(entry.elapsed_ms !== null || entry.bytes !== null) && <span className="text-xs text-slate-600 tabular-nums">
               {[
                 entry.elapsed_ms === null ? null : elapsed(entry.elapsed_ms),
-                entry.bytes === null ? null : (entry.bytes / 2 ** 30).toFixed(2) + " GiB",
+                entry.bytes === null ? null : formatBytes(entry.bytes),
               ].filter(Boolean).join(" · ")}
             </span>}
           </div>
         </li>)}
       </ol>}
-  </Card>;
+    </div>
+  </details>;
 }
 
 export function WorkerDetails({ id }: { id: string }) {
@@ -172,28 +295,33 @@ export function WorkerDetails({ id }: { id: string }) {
       <PageHeading title={worker.offer.gpu || worker.offer.platform}
         description={<>{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></>}
         action={<WorkerStatus state={worker.state} />} />
-      <div className="grid items-start gap-4 lg:grid-cols-2">
-        <Card title="Placement">
-          <Facts rows={[
-            ["Worker ID", <code>{worker.id}</code>],
-            ["Nebius instance", <code>{worker.instance_id ?? "—"}</code>],
-            ["Project", <code>{worker.offer.project_id}</code>],
-            ["Preset", worker.offer.preset],
-            ["Launch quote", formatPrice(worker.offer.gpu_hour_microusd) + " / GPU-hour"],
-            ["Model", worker.model],
-            ["Model revision", <code>{worker.revision}</code>],
-          ]} />
-        </Card>
-        <Card title="Lifecycle">
-          <Facts rows={[
-            ["Launch requested", timestamp(worker.started_at)],
-            ["Time to ready", worker.ready_ms === null ? "—" : elapsed(worker.ready_ms)],
-            ["Resources released", timestamp(worker.ended_at)],
-            ...(worker.outcome ? [["Outcome", worker.outcome] as const] : []),
-          ]} />
-        </Card>
+      <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-5">
+        <div className="min-w-0 space-y-4">
+          <WorkerTimeline phases={data.phases ?? []} />
+          <WorkerLog entries={data.entries} expanded={!data.phases?.length} />
+        </div>
+        <aside aria-label="Worker details" className="min-w-0 space-y-4">
+          <Card title="Lifecycle">
+            <Facts rows={[
+              ["Launch requested", timestamp(worker.started_at)],
+              ["Time to ready", worker.ready_ms === null ? "—" : elapsed(worker.ready_ms)],
+              ["Resources released", timestamp(worker.ended_at)],
+              ...(worker.outcome ? [["Outcome", worker.outcome] as const] : []),
+            ]} />
+          </Card>
+          <Card title="Placement">
+            <Facts rows={[
+              ["Worker ID", <code>{worker.id}</code>],
+              ["Nebius instance", <code>{worker.instance_id ?? "—"}</code>],
+              ["Project", <code>{worker.offer.project_id}</code>],
+              ["Preset", worker.offer.preset],
+              ["Launch quote", formatPrice(worker.offer.gpu_hour_microusd) + " / GPU-hour"],
+              ["Model", worker.model],
+              ["Model revision", <code>{worker.revision}</code>],
+            ]} />
+          </Card>
+        </aside>
       </div>
-      <WorkerLog entries={data.entries} />
     </>}
   </Page>;
 }

@@ -19,3 +19,18 @@
     @apply outline-2 outline-offset-2 outline-accent;
   }
 }
+
+@layer components {
+  .worker-progress {
+    @apply h-2.5 overflow-hidden rounded-full bg-slate-200 accent-accent;
+  }
+  .worker-progress::-webkit-progress-bar {
+    @apply rounded-full bg-slate-200;
+  }
+  .worker-progress::-webkit-progress-value {
+    @apply rounded-full bg-accent;
+  }
+  .worker-progress::-moz-progress-bar {
+    @apply rounded-full bg-accent;
+  }
+}

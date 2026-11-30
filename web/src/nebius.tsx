@@ -331,7 +331,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
 
       {active === 4 && (artifactReady ? <>
         <Notice tone="success">Qwen3.8-27B-FP8 and vLLM are ready in Object Storage. The next Codex request can start a worker.</Notice>
-        <a href="#codex-gateway" className={link + " text-sm"}>Go to Codex gateway</a>
+        <a href="#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
       </> : <>
         <ArtifactStaging staging={staging} busy={busy || working || !stagingFailed} detail={detail} />
         {stagingFailed && <Actions>

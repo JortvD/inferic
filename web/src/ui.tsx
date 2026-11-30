@@ -1,4 +1,4 @@
-import { cloneElement, useId, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactElement,
+import { cloneElement, useId, type ButtonHTMLAttributes, type ComponentPropsWithRef, type ReactElement,
   type ReactNode, type SelectHTMLAttributes } from "react";
 
 export const container = "mx-auto w-full max-w-[72rem] px-4 sm:px-7 lg:px-10";
@@ -58,7 +58,7 @@ export function Actions({ children }: { children: ReactNode }) {
   return <div className="flex flex-wrap items-center gap-2.5">{children}</div>;
 }
 
-export function Input({ className = "", ...props }: InputHTMLAttributes<HTMLInputElement>) {
+export function Input({ className = "", ...props }: ComponentPropsWithRef<"input">) {
   return <input className={control + " " + className} {...props} />;
 }
 

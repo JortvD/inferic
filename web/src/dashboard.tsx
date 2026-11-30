@@ -1,32 +1,24 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { errorMessage, post } from "./api";
-import { elapsed, formatPrice } from "./format";
+import { formatPrice } from "./format";
 import type { StagingStatus } from "./artifact-staging";
 import { NebiusSetup } from "./nebius";
-import { WorkerHistory } from "./worker-history";
-import { Actions, Badge, Button, Card, DataTable, Facts, Input, muted, Notice, Page, PageHeading } from "./ui";
+import { RecentRequests } from "./recent-requests";
+import { Actions, Badge, Button, Card, DataTable, Input, link, muted, Notice, Page, PageHeading } from "./ui";
 
 const LiveOverview = lazy(() => import("./live-overview"));
 
-interface Project {
-  project: string;
-  region: string;
-  quote: number | null;
-  gpu: string | null;
-  diagnostic: string | null;
-}
-
-interface Phase {
-  phase: string;
-  elapsed_ms: number;
-  bytes?: number | null;
-}
-
 interface Placement {
-  project_id: string;
   region: string;
   gpu: string;
   gpu_hour_microusd: number;
+}
+
+interface Offer extends Placement {
+  provider: string;
+  platform: string;
+  preset: string;
+  vram_gb_per_gpu: number;
 }
 
 interface Status {
@@ -35,9 +27,8 @@ interface Status {
     state: string;
     detail: string | null;
     placement: Placement | null;
-    projects: Project[];
-    phases: Phase[];
-    attempts: string[];
+    offers: Offer[];
+    offers_updated_at?: number | null;
     staging: StagingStatus | null;
   };
   artifact_ready: boolean;
@@ -46,16 +37,6 @@ interface Status {
   installing: boolean;
   paused: boolean;
   idle_seconds: number;
-  recent_requests: RequestTiming[];
-}
-
-interface RequestTiming {
-  id: string;
-  started: number;
-  first_output_ms: number | null;
-  recovery_ms: number | null;
-  recoveries: number;
-  outcome: string | null;
 }
 
 const labels: Record<string, string> = {
@@ -79,6 +60,7 @@ export function Dashboard() {
   const [actionError, setActionError] = useState("");
   const [working, setWorking] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [copying, setCopying] = useState(false);
 
   async function refresh() {
     try {
@@ -122,97 +104,98 @@ export function Dashboard() {
     : worker.state === "idle" ? "neutral" : "active";
 
   async function copyGateway() {
-    if (!status) return;
+    if (!status || copying) return;
+    setCopying(true);
+    setActionError("");
     try {
       await navigator.clipboard.writeText(status.gateway);
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 1_500);
+      window.setTimeout(() => setCopied(false), 2_000);
     } catch {
       setActionError("Could not copy the gateway URL.");
+    } finally {
+      setCopying(false);
     }
   }
 
+  const offers = worker.offers ?? [];
+
   return <Page>
-    <PageHeading title="Inference" description="Qwen3.8-27B-FP8 on Nebius spot"
+    <PageHeading title="Inference" description="Qwen3.8-27B-FP8"
       action={<Badge tone={tone}>{labels[worker.state] ?? "Connecting"}</Badge>} />
     {loadError && <Notice tone="error">{loadError}</Notice>}
+    <Card title="Response gateway" id="response-gateway" titleId="response-gateway-title"
+      action={<Badge tone={status.artifact_ready ? "success" : "neutral"}>
+        {status.artifact_ready ? "Model ready" : status.installing ? "Staging model" : "Setup required"}
+      </Badge>}>
+      <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(15rem,0.65fr)]">
+        <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3">
+          <p className="text-xs font-semibold text-slate-600">Base URL</p>
+          <div className="mt-1.5 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+            <code className="min-w-0 text-slate-900">{status.gateway}</code>
+            <Button disabled={copying} onClick={() => void copyGateway()}>{copied ? "Copied" : "Copy URL"}</Button>
+          </div>
+        </div>
+        <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3">
+          <p className="text-xs font-semibold text-slate-600">API keys</p>
+          <a href="/keys" className={link + " mt-2.5 inline-block text-sm"}>Manage API keys</a>
+        </div>
+      </div>
+      <p role="status" className="sr-only">{copied ? "Gateway URL copied" : ""}</p>
+    </Card>
+    {actionError && <Notice tone="error">{actionError}</Notice>}
     {(!status.artifact_ready || worker.staging) && <NebiusSetup
       busy={status.installing} configured={status.configured} bucketProject={status.bucket_project}
       artifactReady={status.artifact_ready} staging={worker.staging} detail={worker.detail}
       gateway={status.gateway} refresh={refresh}
     />}
-    <Suspense fallback={<p className={muted}>Loading live overview…</p>}><LiveOverview /></Suspense>
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Card title="Codex gateway" id="codex-gateway">
-        <div className="mb-4 flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 p-1.5 pl-3">
-          <code className="min-w-0 text-slate-800">{status.gateway}</code>
-          <Button onClick={() => void copyGateway()}>{copied ? "Copied" : "Copy"}</Button>
-        </div>
-        <Facts rows={[
-          ["Model artifacts", status.artifact_ready ? "Ready in Object Storage" : status.installing ? "Staging" : "Awaiting install"],
-        ]} />
-      </Card>
-      <Card title="Worker">
-        <Facts rows={[
+    <Card title="Worker settings">
+      <dl className="grid gap-3 sm:grid-cols-3">
+        {[
           ["GPU", placement?.gpu ?? "—"],
           ["Region", placement?.region ?? "—"],
           ["Launch quote", placement ? formatPrice(placement.gpu_hour_microusd) + " / hr" : "—"],
-        ]} />
-        <div className="mt-4 border-t border-slate-100 pt-4">
-          <Actions>
-            <form className="flex flex-wrap items-center gap-2" onSubmit={event => {
-              event.preventDefault();
-              const values = new FormData(event.currentTarget);
-              void act("/api/worker/settings", { idle_seconds: Number(values.get("idle")) });
-            }}>
-              <label className="flex items-center gap-2 text-sm text-slate-700">Idle timeout
-                <Input key={status.idle_seconds} className="w-18 tabular-nums" type="number" name="idle"
-                  min="30" max="3600" step="1" defaultValue={status.idle_seconds} required />
-                <span>s</span>
-              </label>
-              <Button type="submit" disabled={working}>Save</Button>
-            </form>
-            <Button disabled={working || !status.artifact_ready} onClick={() => void act("/api/worker/pause", { paused: !status.paused })}>
-              {status.paused ? "Allow launches" : "Drain and pause"}
-            </Button>
-          </Actions>
-        </div>
-      </Card>
-    </div>
-    {actionError && <Notice tone="error">{actionError}</Notice>}
+        ].map(([label, value]) => <div key={label} className="min-w-0 rounded-lg bg-slate-50 px-3 py-2 ring-1 ring-inset ring-slate-200">
+          <dt className="text-xs text-slate-600">{label}</dt>
+          <dd className="mt-1 text-sm font-semibold tabular-nums text-slate-900">{value}</dd>
+        </div>)}
+      </dl>
+      <div className="mt-4 border-t border-slate-100 pt-4">
+        <Actions>
+          <form className="flex flex-wrap items-center gap-2" onSubmit={event => {
+            event.preventDefault();
+            const values = new FormData(event.currentTarget);
+            void act("/api/worker/settings", { idle_seconds: Number(values.get("idle")) });
+          }}>
+            <label className="flex items-center gap-2 text-sm text-slate-700">Idle timeout
+              <Input key={status.idle_seconds} className="w-18 tabular-nums" type="number" name="idle"
+                min="30" max="3600" step="1" defaultValue={status.idle_seconds} required />
+              <span>s</span>
+            </label>
+            <Button type="submit" disabled={working}>Save</Button>
+          </form>
+          <Button disabled={working || !status.artifact_ready} onClick={() => void act("/api/worker/pause", { paused: !status.paused })}>
+            {status.paused ? "Allow launches" : "Drain and pause"}
+          </Button>
+        </Actions>
+      </div>
+    </Card>
     {worker.detail && worker.detail !== worker.staging?.failure && <Notice tone="warning">{worker.detail}</Notice>}
-    <Card title="Nebius projects">
-      {worker.projects.length === 0 ? <p className={muted}>Project quotes appear after connecting Nebius.</p> :
-        <DataTable label="Nebius project quotes" columns={["Region", "Project", "GPU", "GPU / hour", "Placement"]}>
-          {[...worker.projects].sort((a, b) => (a.quote ?? Infinity) - (b.quote ?? Infinity)).map(project =>
-            <tr key={project.project}>
-              <td>{project.region}</td><td><code>{project.project}</code></td>
-              <td>{project.gpu ?? "—"}</td><td>{formatPrice(project.quote)}</td><td>{project.diagnostic ?? "Eligible"}</td>
-            </tr>)}
+    <Suspense fallback={<p className={muted}>Loading live overview…</p>}><LiveOverview /></Suspense>
+    <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
+      <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
+      {offers.length === 0 ? <p className={muted}>No eligible spot offers are available under the current cap.</p> :
+        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour"]}>
+          {offers.map(offer => <tr key={JSON.stringify(offer)}>
+            <td>{offer.provider}</td>
+            <td><span className="font-medium">{offer.gpu || offer.platform}</span>
+              <span className="mt-0.5 block whitespace-nowrap text-xs text-slate-600">{offer.vram_gb_per_gpu} GB VRAM</span></td>
+            <td className="whitespace-nowrap">{offer.region}</td>
+            <td><code>{offer.preset}</code></td>
+            <td className="whitespace-nowrap font-medium tabular-nums">{formatPrice(offer.gpu_hour_microusd)}</td>
+          </tr>)}
         </DataTable>}
     </Card>
-    <WorkerHistory preview />
-    {worker.phases.length > 0 && <Card title="Worker startup">
-      <Facts rows={worker.phases.map(phase => [
-        phase.phase.replaceAll("_", " "),
-        elapsed(phase.elapsed_ms) + (phase.bytes ? " · " + (phase.bytes / 2 ** 30).toFixed(1) + " GiB" : ""),
-      ])} />
-    </Card>}
-    {!!status.recent_requests?.length && <Card title="Recent request timings">
-      <DataTable label="Recent request timings" columns={["Started", "First output", "Last recovery", "Result"]}>
-        {status.recent_requests.map(request => <tr key={request.id}>
-          <td>{new Date(request.started * 1000).toLocaleTimeString()}</td>
-          <td>{request.first_output_ms === null ? "—" : elapsed(request.first_output_ms)}</td>
-          <td>{request.recovery_ms === null ? "—" : elapsed(request.recovery_ms) + " · " + request.recoveries + " total"}</td>
-          <td>{request.outcome ?? "Running"}</td>
-        </tr>)}
-      </DataTable>
-    </Card>}
-    {worker.attempts.length > 0 && <details className="rounded-xl border border-slate-200 bg-white p-4 text-sm shadow-xs sm:p-6">
-      <summary className="cursor-pointer font-semibold">Previous launch attempts</summary>
-      <ul className="mt-3 list-disc space-y-1.5 pl-5 text-slate-700 [overflow-wrap:anywhere]">
-        {worker.attempts.map((attempt, index) => <li key={index}>{attempt}</li>)}
-      </ul>
-    </details>}
+    <RecentRequests />
   </Page>;
 }

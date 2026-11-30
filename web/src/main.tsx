@@ -1,5 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { Dashboard } from "./dashboard";
+import { ApiKeys } from "./api-keys";
 import { container } from "./ui";
 import { WorkerDetails, WorkerHistory } from "./worker-history";
 import "./style.css";
@@ -7,12 +8,13 @@ import "./style.css";
 const nav = [
   { href: "/", label: "Dashboard" },
   { href: "/workers", label: "Workers" },
+  { href: "/keys", label: "API keys" },
 ];
 
 function App() {
   const pathname = window.location.pathname.replace(/\/$/, "");
   const workerId = /^\/workers\/([^/]+)$/.exec(pathname)?.[1];
-  const activeNav = pathname === "/workers" || workerId ? "/workers" : "/";
+  const activeNav = pathname === "/workers" || workerId ? "/workers" : pathname === "/keys" ? "/keys" : "/";
   return <>
     <header className="border-b border-slate-200 bg-white">
       <div className={container + " flex min-h-16 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 sm:justify-start sm:gap-x-10"}>
@@ -28,7 +30,7 @@ function App() {
         </nav>
       </div>
     </header>
-    {workerId ? <WorkerDetails id={workerId} /> : pathname === "/workers" ? <WorkerHistory /> : <Dashboard />}
+    {workerId ? <WorkerDetails id={workerId} /> : pathname === "/workers" ? <WorkerHistory /> : pathname === "/keys" ? <ApiKeys /> : <Dashboard />}
   </>;
 }
 

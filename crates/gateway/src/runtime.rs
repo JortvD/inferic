@@ -3,6 +3,7 @@ use crate::{
     worker::{self, Slot, SlotEvent, SlotRecord, SlotReports},
 };
 use anyhow::{Context, Result, anyhow, ensure};
+use futures::{StreamExt, stream};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
 use inferic_protocol::{StageStep, WorkerMode};
@@ -95,19 +96,36 @@ pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
 }
 
 async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>) -> Result<()> {
-    if let Some(config) = pending_startup.take() {
-        state(app, "connecting", None);
-        let cloud = Arc::new(installer::connect(app.owner, config).await?);
-        if let Ok(inventory) = cloud.inventory().await {
-            app.status
-                .lock()
-                .unwrap()
-                .update_offers(cloud.provider.name(), &inventory.placements);
-        }
-        *app.installed.lock().await = Some(cloud);
-        if app.manifest.lock().unwrap().is_none() {
-            app.installing.store(true, Ordering::Release);
-            app.staging_requested.store(true, Ordering::Release);
+    if let Some(config) = pending_startup.as_ref() {
+        let already_installed = app.installed.lock().await.is_some();
+        if already_installed {
+            *pending_startup = None;
+        } else if app
+            .installing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            state(app, "connecting", None);
+            let cloud = match installer::connect(app.owner, config.clone()).await {
+                Ok(cloud) => Arc::new(cloud),
+                Err(error) => {
+                    app.installing.store(false, Ordering::Release);
+                    return Err(error);
+                }
+            };
+            if let Ok(inventory) = cloud.inventory().await {
+                app.status
+                    .lock()
+                    .unwrap()
+                    .update_offers(cloud.provider.name(), &inventory.placements);
+            }
+            *app.installed.lock().await = Some(cloud);
+            *pending_startup = None;
+            if app.manifest.lock().unwrap().is_none() {
+                app.staging_requested.store(true, Ordering::Release);
+            } else {
+                app.installing.store(false, Ordering::Release);
+            }
         }
     }
     let Some(cloud) = app.installed.lock().await.clone() else {
@@ -528,6 +546,14 @@ async fn run_gpu(
     let mut ready = false;
     let mut idle_since = Instant::now();
     let mut poll = tokio::time::interval(Duration::from_secs(5));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let id = request.id;
+    // Keep an in-flight provider poll across select iterations.
+    let provider_status = stream::unfold(poll, |mut poll| async move {
+        poll.tick().await;
+        Some((project.get_instance(id).await, poll))
+    });
+    tokio::pin!(provider_status);
     loop {
         tokio::select! {
             event = events.recv() => match event {
@@ -548,8 +574,8 @@ async fn run_gpu(
                 Some(SlotEvent::Handoff(_)) => return Err(anyhow!("Worker reported a handoff without a shutdown notice")),
                 None => return Err(anyhow!("Worker connection ended without a disconnect report")),
             },
-            _ = poll.tick() => {
-                if let Ok(Some(instance)) = project.get_instance(request.id).await {
+            observed = provider_status.next() => {
+                if let Some(Ok(Some(instance))) = observed {
                     match instance.status {
                         Status::Ready if !allocated => {
                             allocated = true;
@@ -669,6 +695,111 @@ fn record_attempt(app: &Shared, project: &str, reason: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tests::{TestDir, app};
+
+    #[tokio::test]
+    async fn failed_startup_keeps_the_saved_provider_setup_for_retry() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let mut config = Some(installer::NebiusSetup {
+            credentials: String::new(),
+            anchor_project: String::new(),
+            bucket_project: String::new(),
+            s3_access_key: String::new(),
+            s3_secret_key: String::new(),
+            max_gpu_hour_cents: 0,
+        });
+        for _ in 0..2 {
+            assert!(tick(&app, &mut config).await.is_err());
+            assert!(config.is_some());
+            assert!(!app.installing.load(Ordering::Acquire));
+        }
+    }
+
+    struct SlowProvider(tokio::sync::Notify);
+
+    impl ComputeProject for SlowProvider {
+        fn plan_worker<'a>(
+            &'a self,
+            _: &'a inferic_provider::Placement,
+        ) -> inferic_provider::Request<'a, Option<Launch>> {
+            unreachable!()
+        }
+
+        fn plan_staging(&self) -> inferic_provider::Request<'_, Launch> {
+            unreachable!()
+        }
+
+        fn prepare_artifact_bucket<'a>(&'a self, _: &'a str) -> inferic_provider::Request<'a, ()> {
+            unreachable!()
+        }
+
+        fn start_staging<'a>(
+            &'a self,
+            _: &'a InstanceRequest,
+        ) -> inferic_provider::Request<'a, ()> {
+            unreachable!()
+        }
+
+        fn start_worker<'a>(
+            &'a self,
+            _: &'a InstanceRequest,
+        ) -> inferic_provider::Request<'a, inferic_provider::Instance> {
+            Box::pin(async {
+                Ok(inferic_provider::Instance {
+                    id: "fixture".into(),
+                    status: Status::Booting,
+                    diagnostic: None,
+                })
+            })
+        }
+
+        fn get_instance(
+            &self,
+            _: Uuid,
+        ) -> inferic_provider::Request<'_, Option<inferic_provider::Instance>> {
+            Box::pin(async {
+                self.0.notify_one();
+                std::future::pending().await
+            })
+        }
+
+        fn terminate_instance(&self, _: Uuid) -> inferic_provider::Request<'_, bool> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_provider_poll_does_not_block_worker_shutdown_notice() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let request = InstanceRequest {
+            id: Uuid::new_v4(),
+            launch: Launch {
+                project_id: "fixture".into(),
+                platform: "fixture".into(),
+                preset: "fixture".into(),
+                subnet_id: "fixture".into(),
+                image_id: "fixture".into(),
+            },
+            cloud_init: String::new(),
+            boot_disk_gib: 1,
+            minimum_vram_gb: 1,
+        };
+        let (send, mut events) = mpsc::unbounded_channel();
+        let report = async {
+            project.0.notified().await;
+            send.send(SlotEvent::Preempting).unwrap();
+        };
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        let result = tokio::time::timeout(Duration::from_secs(1), async {
+            let (result, ()) = tokio::join!(run, report);
+            result
+        })
+        .await;
+        assert_eq!(result.unwrap().unwrap(), "preempting");
+    }
 
     #[test]
     fn starting_worker_survives_a_short_client_disconnect() {

@@ -32,10 +32,10 @@ use uuid::Uuid;
 
 const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-struct TestDir(std::path::PathBuf);
+pub(super) struct TestDir(std::path::PathBuf);
 
 impl TestDir {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let path = std::env::temp_dir().join(format!("inferic-test-{}", Uuid::new_v4()));
         std::fs::create_dir(&path).unwrap();
         Self(path)
@@ -69,7 +69,7 @@ fn test_manifest() -> artifacts::Manifest {
     }
 }
 
-fn app(dir: &TestDir) -> Shared {
+pub(super) fn app(dir: &TestDir) -> Shared {
     let store = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
     store.seed_api_key(TOKEN, None).unwrap();
     Arc::new(App {

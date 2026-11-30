@@ -1,0 +1,65 @@
+:root {
+  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  background: #f5f6f2;
+  color: #202921;
+  line-height: 1.45;
+  font-synthesis: none;
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+.top { border-bottom: 1px solid #dce2d9; background: #fefefa; }
+.top-inner, main { max-width: 1080px; margin: 0 auto; padding-inline: 28px; }
+.top-inner { display: flex; align-items: center; justify-content: space-between; height: 64px; }
+.wordmark { display: flex; align-items: center; gap: 10px; font-size: 20px; font-weight: 710; letter-spacing: -.035em; }
+.glyph { display: grid; place-items: center; width: 29px; height: 29px; border-radius: 7px; color: #e2f4dc; background: #244b38; font-family: ui-monospace, monospace; }
+.top-label, .muted { color: #526357; }
+.top-label { font-size: 13px; }
+main { padding-block: 34px 56px; }
+.section-title, .copy-row, .controls { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.section-title { margin-bottom: 21px; }
+h1 { font-size: clamp(28px, 5vw, 39px); font-weight: 680; letter-spacing: -.045em; line-height: 1.05; margin: 0 0 7px; }
+h2 { font-size: 17px; font-weight: 670; letter-spacing: -.02em; margin: 0 0 12px; }
+p { margin: 0; }
+.status { border: 1px solid #cfd9cf; padding: 6px 12px; border-radius: 20px; background: #fefefa; color: #435247; font-size: 13px; text-align: center; }
+.status.online { background: #e0efe1; border-color: #a9c9aa; color: #194b33; }
+.overview { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.panel { background: #fefefa; border: 1px solid #dce2d9; border-radius: 11px; margin-bottom: 16px; padding: 20px; min-width: 0; }
+.copy-row { background: #f2f5ef; padding: 5px 5px 5px 10px; border-radius: 7px; }
+code { font-family: ui-monospace, monospace; font-size: .84rem; overflow-wrap: anywhere; }
+dl { margin: 12px 0 0; }
+dl > div { display: flex; gap: 10px; justify-content: space-between; padding-block: 6px; }
+dl > div + div { border-top: 1px solid #edf0eb; }
+dt { color: #526357; font-size: 14px; }
+dd { margin: 0; text-align: right; font-size: 14px; font-variant-numeric: tabular-nums; }
+button, input { font: inherit; }
+button { white-space: nowrap; font-size: 13px; font-weight: 650; color: #264b37; background: #fefefa; border: 1px solid #c5d3c6; border-radius: 6px; padding: 7px 10px; cursor: pointer; }
+button:hover { background: #e9f1e8; }
+button:disabled { opacity: .55; cursor: default; }
+button.primary { background: #244b38; color: #fff; border-color: #244b38; justify-self: start; }
+button.primary:hover { background: #38694e; }
+.controls { margin-top: 12px; flex-wrap: wrap; }
+.controls form, .idle-label { display: flex; gap: 7px; align-items: center; }
+label, th { font-size: 13px; font-weight: 630; }
+input { min-width: 0; width: 100%; color: #202921; padding: 8px 10px; border-radius: 6px; border: 1px solid #c5d3c6; background: #fff; }
+input:focus-visible, button:focus-visible, summary:focus-visible { outline: 2px solid #3b7355; outline-offset: 2px; }
+.idle-label input { padding: 6px; width: 68px; }
+fieldset { margin: 16px 0 0; display: grid; grid-template-columns: 1fr 1fr; gap: 13px; border: 0; padding: 0; min-width: 0; }
+fieldset label { display: grid; gap: 5px; }
+.wide { grid-column: 1 / -1; }
+.small { font-size: 13px; }
+.table-wrap { overflow: auto; }
+table { border-collapse: collapse; width: 100%; text-align: left; }
+th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid #edf0eb; }
+td { font-size: 14px; }
+th { color: #526357; }
+tbody tr:last-child td { border-bottom: 0; }
+.notice, .error { overflow-wrap: anywhere; padding: 10px 13px; margin-bottom: 16px; border-radius: 6px; background: #f4ecd9; color: #634910; font-size: 14px; }
+.error { background: #f7e4df; color: #84372c; margin-top: 10px; }
+summary { cursor: pointer; font-weight: 650; }
+li { overflow-wrap: anywhere; font-size: 14px; }
+@media (max-width: 660px) {
+  .top-inner, main { padding-inline: 16px; }
+  .overview, fieldset { grid-template-columns: 1fr; }
+  .overview { gap: 0; }
+  .panel { padding: 15px; }
+}

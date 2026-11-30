@@ -197,7 +197,18 @@ async fn main() -> Result<()> {
             }
         }
     });
-    let public = public_router(app.clone());
+    let mut public = public_router(app.clone());
+    if let Ok(password) = std::env::var("INFERIC_DASHBOARD_KEY")
+        && !password.is_empty()
+    {
+        ensure!(
+            password.len() >= 24
+                && password.bytes().all(|byte| byte.is_ascii_graphic())
+                && !bool::from(password.as_bytes().ct_eq(app.gateway_key.as_bytes())),
+            "INFERIC_DASHBOARD_KEY must be a separate password of at least 24 visible characters"
+        );
+        public = public.merge(remote_dashboard_router(app.clone(), &password));
+    }
     let admin = admin_router(app);
     let public_addr: SocketAddr = env("INFERIC_PUBLIC_BIND", "127.0.0.1:8780").parse()?;
     let admin_addr: SocketAddr = env("INFERIC_ADMIN_BIND", "127.0.0.1:8781").parse()?;
@@ -224,6 +235,15 @@ fn public_router(app: Shared) -> Router {
 
 fn admin_router(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
+    dashboard_routes(app)
+        .fallback_service(
+            ServeDir::new(&web).not_found_service(ServeFile::new(format!("{web}/index.html"))),
+        )
+        .layer(axum::middleware::from_fn(admin_loopback))
+}
+
+fn dashboard_routes(app: Shared) -> Router {
+    let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
         .route("/api/metrics", get(metrics::history))
@@ -235,13 +255,84 @@ fn admin_router(app: Shared) -> Router {
         .route("/api/worker/settings", post(settings))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
+        .route_service("/", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))
-        .fallback_service(
-            ServeDir::new(&web).not_found_service(ServeFile::new(format!("{web}/index.html"))),
-        )
-        .layer(axum::middleware::from_fn(admin_loopback))
+        .nest_service("/assets", ServeDir::new(format!("{web}/assets")))
         .with_state(app)
+}
+
+#[derive(Clone)]
+struct DashboardAccess {
+    origin: String,
+    credentials: Arc<zeroize::Zeroizing<String>>,
+}
+
+fn remote_dashboard_router(app: Shared, password: &str) -> Router {
+    let policy = DashboardAccess {
+        origin: app.origin.clone(),
+        credentials: Arc::new(zeroize::Zeroizing::new(format!("inferic:{password}"))),
+    };
+    dashboard_routes(app).layer(axum::middleware::from_fn_with_state(
+        policy,
+        remote_dashboard_access,
+    ))
+}
+
+async fn remote_dashboard_access(
+    State(policy): State<DashboardAccess>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    use axum::http::{Method, header};
+    let headers = request.headers();
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok());
+    if host.is_none() || host != policy.origin.strip_prefix("https://") {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let authorized = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
+        .and_then(|(_, value)| STANDARD.decode(value).ok())
+        .map(zeroize::Zeroizing::new)
+        .is_some_and(|decoded| bool::from(decoded.as_slice().ct_eq(policy.credentials.as_bytes())));
+    if !authorized {
+        return (
+            StatusCode::UNAUTHORIZED,
+            [
+                (
+                    header::WWW_AUTHENTICATE,
+                    r#"Basic realm="Inferic dashboard""#,
+                ),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
+            "Sign in to Inferic",
+        )
+            .into_response();
+    }
+    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
+    if !safe
+        && headers
+            .get(header::ORIGIN)
+            .and_then(|value| value.to_str().ok())
+            != Some(policy.origin.as_str())
+    {
+        return api_error(StatusCode::FORBIDDEN, "dashboard origin mismatch").into_response();
+    }
+    let mut response = next.run(request).await;
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("private, no-store"),
+    );
+    response.headers_mut().insert(
+        header::X_FRAME_OPTIONS,
+        header::HeaderValue::from_static("DENY"),
+    );
+    response
 }
 
 fn env(key: &str, fallback: &str) -> String {
@@ -330,7 +421,12 @@ async fn admin_loopback(request: axum::extract::Request, next: axum::middleware:
 fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
         let host = headers.get("host").and_then(|value| value.to_str().ok());
-        if origin.strip_prefix("http://") != host || host.is_none() {
+        if origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            != host
+            || host.is_none()
+        {
             return Err(api_error(
                 StatusCode::FORBIDDEN,
                 "dashboard origin mismatch",

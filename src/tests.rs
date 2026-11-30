@@ -102,6 +102,71 @@ fn sse_data(bytes: &[u8]) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn remote_dashboard_requires_its_own_login_and_a_same_origin_for_writes() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let password = "separate-dashboard-password";
+    let login = format!("Basic {}", STANDARD.encode(format!("inferic:{password}")));
+    let router = public_router(app.clone()).merge(remote_dashboard_router(app, password));
+    let host = "inferic.example.test";
+    let get = |host: &str, authorization: &str| {
+        Request::get("/api/status")
+            .header("host", host)
+            .header("authorization", authorization)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router
+        .clone()
+        .oneshot(get(host, &format!("Bearer {TOKEN}")))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert!(
+        response.headers()["www-authenticate"]
+            .to_str()
+            .unwrap()
+            .starts_with("Basic ")
+    );
+    let response = router.clone().oneshot(get(host, &login)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let response = router
+        .clone()
+        .oneshot(get("another.example.test", &login))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for (origin, expected) in [
+        (None, StatusCode::FORBIDDEN),
+        (Some("https://another.example.test"), StatusCode::FORBIDDEN),
+        (Some("https://inferic.example.test"), StatusCode::NO_CONTENT),
+    ] {
+        let mut request = Request::post("/api/worker/settings")
+            .header("host", host)
+            .header("authorization", &login)
+            .header("content-type", "application/json");
+        if let Some(origin) = origin {
+            request = request.header("origin", origin);
+        }
+        let response = router
+            .clone()
+            .oneshot(request.body(Body::from(r#"{"idle_seconds":120}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let models = Request::get("/v1/models")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.oneshot(models).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn models_does_not_launch_and_admin_is_loopback_only() {
     let dir = TestDir::new();
     let app = app(&dir);

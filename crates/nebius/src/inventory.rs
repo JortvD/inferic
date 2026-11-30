@@ -1,10 +1,11 @@
-use super::{Nebius, market};
+use crate::{Error, Nebius, market};
 use anyhow::{Context, ensure};
 use futures::{StreamExt, stream};
-use inferic_provider::{Inventory, Placement, ProjectStatus};
+use inferic_provider::{Inventory, Launch, Offer, Placement, ProjectStatus};
+use std::collections::HashMap;
 
 impl Nebius {
-    pub(super) async fn scan_inventory(&self, minimum_vram_gb: u32) -> anyhow::Result<Inventory> {
+    pub(crate) async fn scan_inventory(&self, minimum_vram_gb: u32) -> anyhow::Result<Inventory> {
         let (projects, prices) = tokio::try_join!(self.projects(), market::current())?;
         let cap = u64::from(self.settings.max_gpu_hour_cents) * 10_000;
         let mut checks = stream::iter(projects.into_iter().filter(|project| project.enabled))
@@ -82,6 +83,106 @@ impl Nebius {
             placements: eligible,
             projects: statuses,
         })
+    }
+}
+
+impl Nebius {
+    /// Check the exact project, GPU and preset used by the launch.
+    pub(crate) async fn validate_launch_offer(
+        &self,
+        launch: &Launch,
+        minimum_vram_gb: u32,
+    ) -> Result<Offer, Error> {
+        if launch.project_id != self.project_id() {
+            return Err(Error::Invalid);
+        }
+        if self
+            .settings
+            .excluded_projects
+            .contains(&self.settings.project_id)
+            || (!self.settings.allowed_platforms.is_empty()
+                && !self.settings.allowed_platforms.contains(&launch.platform))
+        {
+            return Err(Error::OfferUnavailable);
+        }
+        let (region, prices) = tokio::try_join!(self.check_project(), market::current())?;
+        if !self.settings.allows_region(&region) {
+            return Err(Error::OfferUnavailable);
+        }
+        let hourly_microusd = prices
+            .iter()
+            .filter(|quote| quote.region == region && quote.platform == launch.platform)
+            .map(|quote| quote.microusd)
+            .max()
+            .ok_or(Error::OfferUnavailable)?;
+        let cap_cents = self.settings.max_gpu_hour_cents;
+        if hourly_microusd > u64::from(cap_cents) * 10_000 {
+            return Err(Error::Price {
+                hourly_microusd,
+                cap_cents,
+            });
+        }
+        self.project_offers(self.project_id(), &region, &prices)
+            .await?
+            .into_iter()
+            .find(|offer| {
+                offer.platform == launch.platform
+                    && offer.preset == launch.preset
+                    && offer.count == 1
+                    && offer.vram_gb_per_gpu >= minimum_vram_gb
+            })
+            .ok_or(Error::OfferUnavailable)
+    }
+
+    pub(crate) async fn project_offers(
+        &self,
+        project: &str,
+        region: &str,
+        market: &[market::Price],
+    ) -> Result<Vec<Offer>, Error> {
+        let mut prices = HashMap::<&str, u64>::new();
+        for quote in market.iter().filter(|quote| quote.region == region) {
+            let price = prices.entry(&quote.platform).or_default();
+            *price = (*price).max(quote.microusd);
+        }
+        let mut results = Vec::new();
+        for entry in self.platforms(project).await? {
+            let (Some(metadata), Some(spec), Some(status)) =
+                (entry.metadata, entry.spec, entry.status)
+            else {
+                continue;
+            };
+            let Some(price) = prices.get(metadata.name.as_str()) else {
+                continue;
+            };
+            if !status.allowed_for_preemptibles || spec.gpu_memory_gigabytes <= 0 {
+                continue;
+            }
+            for preset in spec.presets {
+                let Some(resources) = preset.resources.filter(|item| item.gpu_count > 0) else {
+                    continue;
+                };
+                let offer = Offer {
+                    project_id: project.to_owned(),
+                    region: region.to_owned(),
+                    platform: metadata.name.clone(),
+                    preset: preset.name,
+                    gpu: spec.human_readable_name.clone(),
+                    count: resources.gpu_count as u32,
+                    vram_gb_per_gpu: spec.gpu_memory_gigabytes as u32,
+                    gpu_hour_microusd: *price,
+                };
+                if self.settings.allows(&offer) {
+                    results.push(offer);
+                }
+            }
+        }
+        results.sort_by_key(|offer| {
+            offer
+                .gpu_hour_microusd
+                .saturating_mul(u64::from(offer.count))
+        });
+        Ok(results)
     }
 }
 

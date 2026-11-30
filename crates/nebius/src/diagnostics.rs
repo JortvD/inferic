@@ -283,7 +283,7 @@ pub(super) fn safe_reference(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nebius::wire::{
+    use crate::wire::{
         Any, BadRequestField, BadRequestFields, Empty, QuotaFailure, QuotaViolation,
     };
 

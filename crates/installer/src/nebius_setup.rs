@@ -1,9 +1,6 @@
 use crate::{ArtifactStore, Installation};
 use anyhow::{Context, Result, ensure};
-use inferic_nebius::{
-    Settings,
-    nebius::{self, Nebius, NebiusProject},
-};
+use inferic_nebius::{self as nebius, Nebius, NebiusProject, Settings};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;

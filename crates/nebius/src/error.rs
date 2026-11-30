@@ -1,4 +1,4 @@
-use crate::nebius;
+use crate::diagnostics::Diagnostic;
 
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
@@ -50,11 +50,11 @@ pub enum Error {
     #[error("This provider configuration is invalid.")]
     Invalid,
     #[error("{0}")]
-    Nebius(Box<nebius::Diagnostic>),
+    Nebius(Box<Diagnostic>),
 }
 
-impl From<nebius::Diagnostic> for Error {
-    fn from(diagnostic: nebius::Diagnostic) -> Self {
+impl From<Diagnostic> for Error {
+    fn from(diagnostic: Diagnostic) -> Self {
         Self::Nebius(Box::new(diagnostic))
     }
 }

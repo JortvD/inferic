@@ -1,7 +1,16 @@
-use super::*;
+use crate::{
+    Error, Nebius,
+    diagnostics::{CREATE_BUCKET, CREATE_VM, Diagnostic},
+    id_has_prefix,
+    instances::PROVIDER_TAG,
+    transport::{channel, creation_key},
+    wire::*,
+};
+use inferic_provider::{InstanceRequest, Launch};
+use std::collections::HashMap;
 
 impl Nebius {
-    pub async fn ensure_bucket(&self, bucket: &str) -> Result<(), Error> {
+    pub(crate) async fn ensure_bucket(&self, bucket: &str) -> Result<(), Error> {
         const ENHANCED_THROUGHPUT: i32 = 2;
         let storage = channel("https://cpl.storage.api.nebius.cloud")?;
         let path = "/nebius.storage.v1.BucketService/GetByName";
@@ -48,19 +57,17 @@ impl Nebius {
                         default_storage_class: ENHANCED_THROUGHPUT,
                     }),
                 },
-                true,
                 Some(creation_key(
                     "bucket",
                     &format!("{}/{bucket}", self.project_id()),
                 )),
             )
             .await?;
-        self.finish(&storage, diagnostics::CREATE_BUCKET, operation)
-            .await?;
+        self.finish(&storage, CREATE_BUCKET, operation).await?;
         Ok(())
     }
 
-    pub async fn cpu_launch(&self, subnet: String) -> Result<Launch, Error> {
+    pub(crate) async fn cpu_launch(&self, subnet: String) -> Result<Launch, Error> {
         let region = self.check_project().await?;
         let platforms = self.platforms(self.project_id()).await?;
         let mut choices = Vec::new();
@@ -94,94 +101,41 @@ impl Nebius {
                 "Nebius returned no CPU preset with 4 to 8 vCPUs.",
             ));
         }
-        let mut cursor = String::new();
-        for _ in 0..10 {
-            let page: PublicImages = self
-                .rpc(
-                    &self.compute,
-                    "/nebius.compute.v1.ImageService/ListPublic",
-                    PublicImagesRequest {
-                        region: region.clone(),
-                        page_size: 100,
-                        page_token: cursor,
-                    },
-                    true,
-                    None,
-                )
-                .await?;
+        self.find_public_image(&region, |images| {
             for (.., platform, preset) in &choices {
-                for image in &page.items {
-                    let (Some(metadata), Some(spec), Some(status)) =
-                        (&image.metadata, &image.spec, &image.status)
+                for image in images {
+                    let (Some(metadata), Some(spec), Some(status)) = (&image.metadata, &image.spec, &image.status)
                     else {
                         continue;
                     };
                     if staging_image(spec, status, platform)
                         && id_has_prefix(&metadata.id, "computeimage-")
                     {
-                        return Ok(Launch {
-                            project_id: self.project_id().into(),
-                            platform: platform.clone(),
-                            preset: preset.clone(),
-                            subnet_id: subnet,
-                            image_id: metadata.id.clone(),
-                        });
+                        return Some((platform.clone(), preset.clone(), metadata.id.clone()));
                     }
                 }
             }
-            cursor = page.next_page_token;
-            if cursor.is_empty() {
-                break;
-            }
-        }
-        Err(unavailable(
+            None
+        })
+        .await?
+        .map(|(platform, preset, image_id)| Launch {
+            project_id: self.project_id().into(),
+            platform,
+            preset,
+            subnet_id: subnet,
+            image_id,
+        })
+        .ok_or_else(|| unavailable(
             "Nebius returned no ready AMD64 Ubuntu 24.04 driverless image for the available CPU platforms.",
         ))
     }
 
-    pub async fn create_cpu(&self, request: &InstanceRequest) -> Result<(), Error> {
+    pub(crate) async fn create_cpu(&self, request: &InstanceRequest) -> Result<(), Error> {
         let id = request.id;
         if self.owned_vm(id).await?.is_some() {
             return Ok(());
         }
-        let metadata = self.metadata(id);
-        let operation: Operation = self
-            .rpc(
-                &self.compute,
-                "/nebius.compute.v1.InstanceService/Create",
-                Resource {
-                    metadata: Some(metadata.clone()),
-                    spec: Some(VmSpec {
-                        resources: Some(Resources {
-                            platform: request.launch.platform.clone(),
-                            preset: request.launch.preset.clone(),
-                        }),
-                        network_interfaces: vec![NetworkInterface {
-                            subnet_id: request.launch.subnet_id.clone(),
-                            name: "eth0".into(),
-                            ip_address: Some(Empty {}),
-                        }],
-                        boot_disk: Some(AttachedDisk {
-                            attach_mode: 2,
-                            managed_disk: Some(ManagedDisk {
-                                name: format!("{}-boot", metadata.name),
-                                labels: metadata.labels,
-                                spec: Some(DiskSpec {
-                                    size_gibibytes: request.boot_disk_gib,
-                                    disk_type: 1,
-                                    source_image_id: request.launch.image_id.clone(),
-                                }),
-                            }),
-                        }),
-                        cloud_init_user_data: request.cloud_init.clone(),
-                        recovery_policy: 1,
-                        ..Default::default()
-                    }),
-                },
-                true,
-                Some(creation_key("staging-vm", &id.to_string())),
-            )
-            .await?;
+        let operation = self.submit_vm(request, None).await?;
         if let Some(error) = Diagnostic::operation(CREATE_VM, &operation) {
             return Err(error.into());
         }

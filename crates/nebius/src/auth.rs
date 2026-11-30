@@ -172,24 +172,6 @@ impl Auth {
     }
 }
 
-pub fn generate_key_pair() -> Result<(String, Zeroizing<String>), Error> {
-    use rsa::{
-        RsaPrivateKey,
-        pkcs8::{EncodePrivateKey, EncodePublicKey, LineEnding},
-        rand_core::OsRng,
-    };
-
-    let key = RsaPrivateKey::new(&mut OsRng, 4096).map_err(|_| Error::Unavailable)?;
-    let public = key
-        .to_public_key()
-        .to_public_key_pem(LineEnding::LF)
-        .map_err(|_| Error::Unavailable)?;
-    let private = key
-        .to_pkcs8_pem(LineEnding::LF)
-        .map_err(|_| Error::Unavailable)?;
-    Ok((public, private))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

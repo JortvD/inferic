@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM --platform=$BUILDPLATFORM node:24.22.3-bookworm-slim AS web
+FROM node:24.22.3-bookworm-slim AS web
 WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
@@ -13,19 +13,26 @@ COPY src/ src/
 COPY worker/ worker/
 RUN cargo build --locked --release
 
-FROM --platform=linux/amd64 rust:1-bookworm AS amd64-worker
-WORKDIR /app
-COPY Cargo.toml Cargo.lock ./
-COPY src/ src/
-COPY worker/ worker/
-RUN cargo build --locked --release
+FROM server AS amd64-worker
+RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
+      cp target/release/inferic /inferic-linux-amd64; \
+    else \
+      apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
+      && rustup target add x86_64-unknown-linux-gnu \
+      && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+         CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+         AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
+         cargo build --locked --release --target x86_64-unknown-linux-gnu \
+      && cp target/x86_64-unknown-linux-gnu/release/inferic /inferic-linux-amd64; \
+    fi \
+    && test "$(od -An -tx1 -j18 -N2 /inferic-linux-amd64 | tr -d ' \n')" = "3e00"
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && install -d -o 10001 -g 10001 -m 0700 /data
 COPY --from=server /app/target/release/inferic /usr/local/bin/inferic
-COPY --from=amd64-worker /app/target/release/inferic /opt/inferic/inferic-linux-amd64
+COPY --from=amd64-worker /inferic-linux-amd64 /opt/inferic/inferic-linux-amd64
 COPY --from=web /app/web/dist /opt/inferic/web
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/inferic"]

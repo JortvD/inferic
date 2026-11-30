@@ -348,6 +348,26 @@ fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, Ap
         .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "invalid worker credentials"))
 }
 
+fn worker_binary_path() -> String {
+    env("INFERIC_WORKER_BINARY", "/opt/inferic/inferic-linux-amd64")
+}
+
+async fn require_worker_binary() -> Result<()> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(worker_binary_path())
+        .await
+        .context("the Linux AMD64 worker binary is missing; rebuild the Compose image")?;
+    let mut header = [0; 20];
+    file.read_exact(&mut header)
+        .await
+        .context("worker executable has a truncated ELF header")?;
+    ensure!(
+        &header[..6] == b"\x7fELF\x02\x01" && header[18..20] == [0x3e, 0],
+        "worker executable is not Linux AMD64; rebuild the Compose image"
+    );
+    Ok(())
+}
+
 async fn worker_file(
     State(app): State<Shared>,
     Path((id, name)): Path<(Uuid, String)>,
@@ -357,12 +377,7 @@ async fn worker_file(
     if name != "inferic" {
         return Err(api_error(StatusCode::NOT_FOUND, "unknown worker file"));
     }
-    let bytes = tokio::fs::read(env(
-        "INFERIC_WORKER_BINARY",
-        "/opt/inferic/inferic-linux-amd64",
-    ))
-    .await
-    .map_err(|_| {
+    let bytes = tokio::fs::read(worker_binary_path()).await.map_err(|_| {
         api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Linux AMD64 worker binary is unavailable",

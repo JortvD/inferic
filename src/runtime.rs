@@ -30,6 +30,7 @@ pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
             "this installation already owns a bucket in a different project"
         );
     }
+    crate::require_worker_binary().await?;
     let cloud = Arc::new(cloud::Cloud::connect(app.owner, input.clone()).await?);
     let (_, projects) = cloud.offers().await?;
     app.store.seal(&app.encryption_key, "provider", &input)?;
@@ -99,6 +100,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         state(app, "idle", None);
         return Ok(());
     }
+    crate::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
     let (offers, statuses) = cloud.offers().await?;
     app.status.lock().unwrap().projects = statuses;
@@ -222,6 +224,7 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
 }
 
 async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
+    crate::require_worker_binary().await?;
     state(app, "staging", None);
     let provider = cloud.provider.clone().with_project(&cloud.bucket_project)?;
     let subnet = provider

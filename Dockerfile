@@ -25,7 +25,8 @@ RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
          cargo build --locked --release --target x86_64-unknown-linux-gnu \
       && cp target/x86_64-unknown-linux-gnu/release/inferic /inferic-linux-amd64; \
     fi \
-    && test "$(od -An -tx1 -j18 -N2 /inferic-linux-amd64 | tr -d ' \n')" = "3e00"
+    && test "$(od -An -tx1 -j18 -N2 /inferic-linux-amd64 | tr -d ' \n')" = "3e00" \
+    && gzip -n -1 -c /inferic-linux-amd64 > /inferic-linux-amd64.gz
 
 FROM debian:bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates \
@@ -33,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     && install -d -o 10001 -g 10001 -m 0700 /data
 COPY --from=server /app/target/release/inferic /usr/local/bin/inferic
 COPY --from=amd64-worker /inferic-linux-amd64 /opt/inferic/inferic-linux-amd64
+COPY --from=amd64-worker /inferic-linux-amd64.gz /opt/inferic/inferic-linux-amd64.gz
 COPY --from=web /app/web/dist /opt/inferic/web
 USER 10001:10001
 ENTRYPOINT ["/usr/local/bin/inferic"]

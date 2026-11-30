@@ -1,5 +1,6 @@
 use crate::artifacts::Bucket;
 use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, stream};
 use inferic::{
     nebius::{self, Nebius, NebiusProject},
     provider::{Offer, Settings},
@@ -149,61 +150,74 @@ impl Cloud {
     pub async fn offers(&self) -> Result<(Vec<(Offer, String)>, Vec<ProjectOffer>)> {
         let (projects, prices) =
             tokio::try_join!(self.provider.projects(), nebius::market::current())?;
+        let cap = u64::from(self.provider.max_gpu_hour_cents()) * 10_000;
+        let mut checks = stream::iter(projects)
+            .map(|project| {
+                let prices = &prices;
+                async move {
+                    let quote = prices
+                        .iter()
+                        .filter(|price| {
+                            price.region == project.region
+                                && PLATFORMS.contains(&price.platform.as_str())
+                                && price.microusd > 0
+                        })
+                        .min_by_key(|price| (price.microusd, price.platform.as_str()));
+                    let mut status = ProjectOffer {
+                        project: project.id.clone(),
+                        region: project.region.clone(),
+                        quote: quote.map(|price| price.microusd),
+                        gpu: quote.map(|price| price.gpu.clone()),
+                        diagnostic: None,
+                    };
+                    let result = async {
+                        let quote = quote.context("no current quote for a supported spot GPU")?;
+                        ensure!(
+                            quote.microusd <= cap,
+                            "all supported spot quotes exceed the hourly cap"
+                        );
+                        let scoped = self.provider.clone().with_project(&project.id)?;
+                        let (offers, subnets) = tokio::try_join!(
+                            scoped.project_offers(&project.id, &project.region, prices),
+                            scoped.subnets()
+                        )?;
+                        let subnet = subnets.first().context("no usable subnet")?.id.clone();
+                        let mut offers = offers
+                            .into_iter()
+                            .filter(eligible_offer)
+                            .map(|offer| (offer, subnet.clone()))
+                            .collect::<Vec<_>>();
+                        ensure!(
+                            !offers.is_empty(),
+                            "no compatible single-GPU spot preset under the hourly cap"
+                        );
+                        rank(&mut offers);
+                        Ok::<_, anyhow::Error>(offers)
+                    }
+                    .await;
+                    let offers = match result {
+                        Ok(offers) => {
+                            let (best, _) = &offers[0];
+                            status.quote = Some(best.gpu_hour_microusd);
+                            status.gpu = Some(best.gpu.clone());
+                            offers
+                        }
+                        Err(error) => {
+                            status.diagnostic = Some(error.to_string());
+                            Vec::new()
+                        }
+                    };
+                    (status, offers)
+                }
+            })
+            .buffer_unordered(8);
         let mut eligible = Vec::new();
         let mut statuses = Vec::new();
-        let cap = u64::from(self.provider.max_gpu_hour_cents()) * 10_000;
-        for project in projects {
-            let quote = prices
-                .iter()
-                .filter(|price| {
-                    price.region == project.region
-                        && PLATFORMS.contains(&price.platform.as_str())
-                        && price.microusd > 0
-                })
-                .min_by_key(|price| (price.microusd, price.platform.as_str()));
-            let mut status = ProjectOffer {
-                project: project.id.clone(),
-                region: project.region.clone(),
-                quote: quote.map(|price| price.microusd),
-                gpu: quote.map(|price| price.gpu.clone()),
-                diagnostic: None,
-            };
-            let result = async {
-                let quote = quote.context("no current quote for a supported spot GPU")?;
-                ensure!(
-                    quote.microusd <= cap,
-                    "all supported spot quotes exceed the hourly cap"
-                );
-                let scoped = self.provider.clone().with_project(&project.id)?;
-                let (offers, subnets) = tokio::try_join!(
-                    scoped.project_offers(&project.id, &project.region, &prices),
-                    scoped.subnets()
-                )?;
-                let subnet = subnets.first().context("no usable subnet")?.id.clone();
-                let mut offers = offers
-                    .into_iter()
-                    .filter(eligible_offer)
-                    .map(|offer| (offer, subnet.clone()))
-                    .collect::<Vec<_>>();
-                ensure!(
-                    !offers.is_empty(),
-                    "no compatible single-GPU spot preset under the hourly cap"
-                );
-                rank(&mut offers);
-                Ok::<_, anyhow::Error>(offers)
-            }
-            .await;
-            match result {
-                Ok(offers) => {
-                    let (best, _) = &offers[0];
-                    status.quote = Some(best.gpu_hour_microusd);
-                    status.gpu = Some(best.gpu.clone());
-                    eligible.extend(offers);
-                }
-                Err(error) => status.diagnostic = Some(error.to_string()),
-            }
+        while let Some((status, offers)) = checks.next().await {
             statuses.push(status);
+            eligible.extend(offers);
         }
+        statuses.sort_unstable_by(|a, b| a.project.cmp(&b.project));
         rank(&mut eligible);
         Ok((eligible, statuses))
     }
@@ -233,7 +247,7 @@ pub fn user_data(origin: &str, id: Uuid, token: &str, mode: &str) -> String {
 set -eu
 umask 077
 install -d /opt/inferic
-curl -fsS --retry 5 --retry-all-errors -H 'Authorization: Bearer {token}' \
+curl -fsS --compressed --retry 5 --retry-all-errors -H 'Authorization: Bearer {token}' \
   '{origin}/worker/{id}/files/inferic' -o /opt/inferic/inferic
 chmod 700 /opt/inferic/inferic
 cat > /opt/inferic/config.json <<'INFERIC_CONFIG'

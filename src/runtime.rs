@@ -136,7 +136,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         }
         let provider = cloud.provider.clone().with_project(&offer.project_id)?;
         let placement = format!("{} · {}", offer.project_id, offer.gpu);
-        let image_id = match provider.runtime_image(&offer.platform).await {
+        let image_id = match provider.runtime_image(&offer.region, &offer.platform).await {
             Ok(Some(image)) => image,
             result => {
                 record_attempt(

@@ -269,12 +269,15 @@ impl Nebius {
         Ok(self.project().await?.spec.ok_or(Error::Unavailable)?.region)
     }
 
-    pub async fn runtime_image(&self, platform: &str) -> Result<Option<String>, Error> {
+    pub async fn runtime_image(
+        &self,
+        region: &str,
+        platform: &str,
+    ) -> Result<Option<String>, Error> {
         const AMD64: i32 = 1;
         const READY: i32 = 2;
         const CUDA13: &str = "ubuntu24.04-cuda13.0";
 
-        let region = self.check_project().await?;
         let mut page_token = String::new();
         for _ in 0..10 {
             let page: PublicImages = self
@@ -282,7 +285,7 @@ impl Nebius {
                     &self.compute,
                     "/nebius.compute.v1.ImageService/ListPublic",
                     PublicImagesRequest {
-                        region: region.clone(),
+                        region: region.into(),
                         page_size: 100,
                         page_token,
                     },
@@ -411,18 +414,19 @@ impl Nebius {
         {
             return Err(Error::Invalid);
         }
-        let region = self.check_project().await?;
         if self
             .settings
             .excluded_projects
             .contains(&self.settings.project_id)
-            || !self.settings.allows_region(&region)
             || (!self.settings.allowed_platforms.is_empty()
                 && !self.settings.allowed_platforms.contains(&launch.platform))
         {
             return Err(Error::OfferUnavailable);
         }
-        let prices = market::current().await?;
+        let (region, prices) = tokio::try_join!(self.check_project(), market::current())?;
+        if !self.settings.allows_region(&region) {
+            return Err(Error::OfferUnavailable);
+        }
         let hourly_microusd = prices
             .iter()
             .filter(|quote| quote.region == region && quote.platform == launch.platform)

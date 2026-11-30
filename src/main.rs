@@ -532,20 +532,37 @@ async fn worker_file(
     if name != "inferic" {
         return Err(api_error(StatusCode::NOT_FOUND, "unknown worker file"));
     }
-    let bytes = tokio::fs::read(worker_binary_path()).await.map_err(|_| {
+    let path = worker_binary_path();
+    let accepts_gzip = headers
+        .get_all(axum::http::header::ACCEPT_ENCODING)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|coding| coding.trim().eq_ignore_ascii_case("gzip"));
+    let mut response_headers = HeaderMap::new();
+    response_headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        "no-store".parse().unwrap(),
+    );
+    response_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        "application/octet-stream".parse().unwrap(),
+    );
+    response_headers.insert(axum::http::header::VARY, "Accept-Encoding".parse().unwrap());
+    if accepts_gzip && let Ok(bytes) = tokio::fs::read(format!("{path}.gz")).await {
+        response_headers.insert(
+            axum::http::header::CONTENT_ENCODING,
+            "gzip".parse().unwrap(),
+        );
+        return Ok((response_headers, bytes).into_response());
+    }
+    let bytes = tokio::fs::read(path).await.map_err(|_| {
         api_error(
             StatusCode::SERVICE_UNAVAILABLE,
             "Linux AMD64 worker binary is unavailable",
         )
     })?;
-    Ok((
-        [
-            (axum::http::header::CACHE_CONTROL, "no-store"),
-            (axum::http::header::CONTENT_TYPE, "application/octet-stream"),
-        ],
-        bytes,
-    )
-        .into_response())
+    Ok((response_headers, bytes).into_response())
 }
 
 async fn sign_artifact(

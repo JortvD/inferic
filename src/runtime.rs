@@ -108,7 +108,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         state(
             app,
             "waiting_for_capacity",
-            Some("No eligible H200 spot offer under the hourly cap".into()),
+            Some("No eligible spot GPU offer under the hourly cap".into()),
         );
     }
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
@@ -117,12 +117,13 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
             break;
         }
         let provider = cloud.provider.clone().with_project(&offer.project_id)?;
-        let image_id = match provider.runtime_image(cloud::PLATFORM).await {
+        let placement = format!("{} · {}", offer.project_id, offer.gpu);
+        let image_id = match provider.runtime_image(&offer.platform).await {
             Ok(Some(image)) => image,
             result => {
                 record_attempt(
                     app,
-                    &offer.project_id,
+                    &placement,
                     match result {
                         Err(ref error) => error.to_string(),
                         _ => "no compatible CUDA image".into(),
@@ -146,7 +147,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         cleanup(app, &cloud, &record).await?;
         match result {
             Ok(()) => break,
-            Err(error) => record_attempt(app, &offer.project_id, error.to_string()),
+            Err(error) => record_attempt(app, &placement, error.to_string()),
         }
         if served {
             break;
@@ -194,7 +195,7 @@ fn open_slot(
             launch,
             cloud_init,
             boot_disk_gib: cloud::BOOT_DISK_GIB,
-            minimum_vram_gb: 128,
+            minimum_vram_gb: cloud::MINIMUM_VRAM_GB,
         },
         events,
     ))

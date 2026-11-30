@@ -1,6 +1,6 @@
 # Inferic
 
-Inferic provides an OpenAI Responses endpoint for Codex and runs one Nebius H200 spot worker on demand. The Mac gateway keeps the request and generated token checkpoints in SQLite. If Nebius stops the worker, the gateway keeps the HTTP stream open and asks a replacement to continue from the saved token prefix.
+Inferic provides an OpenAI Responses endpoint for Codex and runs Qwen3.8-27B-FP8 on one Nebius spot worker on demand. The Mac gateway keeps the request and generated token checkpoints in SQLite. If Nebius stops the worker, the gateway keeps the HTTP stream open and asks a replacement to continue from the saved token prefix.
 
 ## Run the gateway
 
@@ -11,7 +11,9 @@ Inferic provides an OpenAI Responses endpoint for Codex and runs one Nebius H200
 
 The compute account needs permissions for project and subnet discovery, regional compute and spot-policy management, and bucket creation in the home project. Use an Object Storage key with list, read, write, and multipart permissions in the home project. The gateway keeps that key on the Mac and gives workers time-limited, object-specific request URLs. Nebius subnets need outbound HTTPS to the gateway and Object Storage. The CPU staging subnet also needs outbound HTTPS to Docker Hub, Hugging Face, and the Ubuntu package mirror.
 
-**Install and stage artifacts** provisions one private Enhanced Throughput bucket and a temporary CPU VM. The VM publishes a checksum manifest, then Inferic deletes the VM and its disk. The first Codex request starts the cheapest eligible H200 spot worker under the configured cap. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
+**Install and stage artifacts** provisions one private Enhanced Throughput bucket and a temporary CPU VM. The VM publishes a checksum manifest, then Inferic deletes the VM and its disk. The first Codex request starts the cheapest eligible H200, H100, or RTX PRO 6000 spot worker across the tenant under the configured cap. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
+
+Upgrading from Flash Next reuses the existing bucket and stages the 27B bundle under a new release prefix. Existing Flash Next artifacts remain in the bucket.
 
 Use **Drain and pause** before shutting down Compose and wait until the dashboard shows **Paused**. This releases the GPU and leaves the staged bucket available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
 

@@ -17,5 +17,5 @@ Use the normal operator install form and the Codex profile supplied with the rep
 ## Preemption and recovery
 
 - While Codex is streaming, stop the active GPU VM from the Nebius console. Repeat before first output, mid-text, mid-reasoning, during streamed tool arguments, and with multiple turns in flight.
-- Where two H200 projects qualify, arrange a price or capacity difference that places the replacement outside the original region. Confirm the second worker reads the same manifest, the original Codex stream continues, and the client receives each text fragment or completed tool call once.
+- Where multiple GPU types or regions qualify, arrange a price or capacity difference that causes the replacement to use a different GPU or region. Confirm the second worker reads the same manifest, the original Codex stream continues, and the client receives each text fragment or completed tool call once.
 - Record at least three time-to-resume measurements using the dashboard's recovery timing. Compare against the three-minute cold-start and one-minute recovery targets. Record capacity waits separately from artifact and engine startup phases.

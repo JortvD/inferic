@@ -5,7 +5,6 @@ use inferic::{
     provider::{Offer, Settings},
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -32,10 +31,17 @@ pub struct ProjectOffer {
     pub project: String,
     pub region: String,
     pub quote: Option<u64>,
+    pub gpu: Option<String>,
     pub diagnostic: Option<String>,
 }
 
-pub const PLATFORM: &str = "gpu-h200-sxm";
+pub const PLATFORMS: &[&str] = &[
+    "gpu-h200-sxm",
+    "gpu-h100-sxm",
+    "gpu-rtx6000",
+    "gpu-rtx6000-a",
+];
+pub const MINIMUM_VRAM_GB: u32 = 80;
 pub const BOOT_DISK_GIB: i64 = 256;
 pub const CONTEXT_LIMIT: u32 = 65_536;
 
@@ -57,7 +63,10 @@ impl Cloud {
             Settings {
                 project_id: input.anchor_project,
                 allowed_regions: Vec::new(),
-                allowed_platforms: vec![PLATFORM.into()],
+                allowed_platforms: PLATFORMS
+                    .iter()
+                    .map(|platform| (*platform).into())
+                    .collect(),
                 excluded_projects: Vec::new(),
                 max_gpu_hour_cents: input.max_gpu_hour_cents,
                 preferred_gpu: None,
@@ -97,41 +106,54 @@ impl Cloud {
         let mut eligible = Vec::new();
         let mut statuses = Vec::new();
         let cap = u64::from(self.provider.max_gpu_hour_cents()) * 10_000;
-        let mut quotes = BTreeMap::new();
-        for price in &prices {
-            if price.platform == PLATFORM {
-                let highest = quotes.entry(&price.region).or_insert(0);
-                *highest = (*highest).max(price.microusd);
-            }
-        }
         for project in projects {
-            let quote = quotes.get(&project.region).copied().filter(|p| *p > 0);
+            let quote = prices
+                .iter()
+                .filter(|price| {
+                    price.region == project.region
+                        && PLATFORMS.contains(&price.platform.as_str())
+                        && price.microusd > 0
+                })
+                .min_by_key(|price| (price.microusd, price.platform.as_str()));
             let mut status = ProjectOffer {
                 project: project.id.clone(),
                 region: project.region.clone(),
-                quote,
+                quote: quote.map(|price| price.microusd),
+                gpu: quote.map(|price| price.gpu.clone()),
                 diagnostic: None,
             };
             let result = async {
-                let quote = quote.context("no current H200 spot quote")?;
-                ensure!(quote <= cap, "spot quote exceeds hourly cap");
+                let quote = quote.context("no current quote for a supported spot GPU")?;
+                ensure!(
+                    quote.microusd <= cap,
+                    "all supported spot quotes exceed the hourly cap"
+                );
                 let scoped = self.provider.clone().with_project(&project.id)?;
                 let (offers, subnets) = tokio::try_join!(
                     scoped.project_offers(&project.id, &project.region, &prices),
                     scoped.subnets()
                 )?;
                 let subnet = subnets.first().context("no usable subnet")?.id.clone();
-                let offers = offers
+                let mut offers = offers
                     .into_iter()
-                    .filter(|offer| offer.count == 1 && offer.vram_gb_per_gpu >= 128)
+                    .filter(eligible_offer)
                     .map(|offer| (offer, subnet.clone()))
                     .collect::<Vec<_>>();
-                ensure!(!offers.is_empty(), "no single-H200 spot preset");
+                ensure!(
+                    !offers.is_empty(),
+                    "no compatible single-GPU spot preset under the hourly cap"
+                );
+                rank(&mut offers);
                 Ok::<_, anyhow::Error>(offers)
             }
             .await;
             match result {
-                Ok(offers) => eligible.extend(offers),
+                Ok(offers) => {
+                    let (best, _) = &offers[0];
+                    status.quote = Some(best.gpu_hour_microusd);
+                    status.gpu = Some(best.gpu.clone());
+                    eligible.extend(offers);
+                }
                 Err(error) => status.diagnostic = Some(error.to_string()),
             }
             statuses.push(status);
@@ -141,11 +163,19 @@ impl Cloud {
     }
 }
 
+pub fn eligible_offer(offer: &Offer) -> bool {
+    PLATFORMS.contains(&offer.platform.as_str())
+        && offer.count == 1
+        && offer.vram_gb_per_gpu >= MINIMUM_VRAM_GB
+        && offer.gpu_hour_microusd > 0
+}
+
 pub fn rank(offers: &mut [(Offer, String)]) {
     offers.sort_by(|(a, _), (b, _)| {
-        (a.gpu_hour_microusd, &a.project_id, &a.preset).cmp(&(
+        (a.gpu_hour_microusd, &a.project_id, &a.platform, &a.preset).cmp(&(
             b.gpu_hour_microusd,
             &b.project_id,
+            &b.platform,
             &b.preset,
         ))
     });

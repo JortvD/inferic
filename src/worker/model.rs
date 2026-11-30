@@ -19,6 +19,7 @@ use tokio::{fs, io::AsyncWriteExt, process::Command, sync::mpsc};
 
 const IMAGE_TAG: &str = "inferic-vllm:0.34.0";
 const PORT: u16 = 18765;
+const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
 const PATCH: &str = include_str!("../../worker/vllm-checkpoints.patch");
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
@@ -167,12 +168,12 @@ async fn stage_model(config: &Config, root: &Path) -> Result<Vec<Artifact>> {
     base.path_segments_mut()
         .map_err(|_| anyhow::anyhow!("invalid checkpoint URL"))?
         .pop_if_empty();
-    stream::iter(
-        snapshot
-            .siblings
-            .into_iter()
-            .filter(|file| !matches!(file.rfilename.as_str(), ".gitattributes" | "README.md")),
-    )
+    stream::iter(snapshot.siblings.into_iter().filter(|file| {
+        !matches!(
+            file.rfilename.as_str(),
+            ".gitattributes" | "README.md" | "safetensors-md5sum.txt"
+        )
+    }))
     .map(|entry| {
         let mut url = base.clone();
         let client = &client;
@@ -273,6 +274,8 @@ pub async fn start(
         "HF_HUB_OFFLINE=1",
         "-e",
         "VLLM_NO_USAGE_STATS=1",
+        "-e",
+        "VLLM_USE_DEEP_GEMM=0",
         "-v",
         &volume,
         IMAGE_TAG,
@@ -290,7 +293,7 @@ pub async fn start(
         "--load-format",
         "safetensors",
         "--kv-cache-memory-bytes",
-        "51539607552",
+        &KV_CACHE_BYTES.to_string(),
         "--max-num-seqs",
         "4",
         "--reasoning-parser",
@@ -298,12 +301,6 @@ pub async fn start(
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "qwen3_coder",
-        "--engram-config",
-        r#"{"disk_offload":true}"#,
-        "--attention-config.indexer_kv_dtype",
-        "fp8",
-        "--moe-backend",
-        "marlin",
         "--gdn-prefill-backend",
         "triton",
         "--kernel-config",

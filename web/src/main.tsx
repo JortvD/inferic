@@ -6,6 +6,7 @@ interface Project {
   project: string;
   region: string;
   quote: number | null;
+  gpu: string | null;
   diagnostic: string | null;
 }
 
@@ -133,7 +134,7 @@ function Setup({ installing, configured, refresh }: {
         <label>Object Storage access key <input name="access" autoComplete="off" required /></label>
         <label>Object Storage secret key <input name="secret" type="password" autoComplete="new-password" required /></label>
         <label>GPU hourly cap (USD) <input name="cap" type="number" min="0.01" max="100" step="0.01" required /></label>
-        <p className="wide muted small">At $0.11 per GiB-month, 128 GiB of Enhanced Throughput storage costs about $14.08 per month. Setup also runs a temporary CPU VM.</p>
+        <p className="wide muted small">Enhanced Throughput storage is billed for the stored model and runtime. Setup also runs a temporary CPU VM.</p>
         <button type="submit" className="primary">{installing ? "Staging…" : submitting ? "Connecting…" : "Install and stage artifacts"}</button>
       </fieldset>
       {error && <p className="error" role="alert">{error}</p>}
@@ -190,7 +191,7 @@ function App() {
       {loadError && <p className="error" role="alert">{loadError}</p>}
       {!status || !worker ? <p className="muted">Connecting to the gateway…</p> : <>
         <div className="section-title">
-          <div><h1>Inference</h1><p className="muted">Flash Next on Nebius H200 spot</p></div>
+          <div><h1>Inference</h1><p className="muted">Qwen3.8-27B-FP8 on Nebius spot</p></div>
           <span className={`status ${state === "ready" ? "online" : ""}`}>{labels[state] ?? "Connecting"}</span>
         </div>
         <div className="overview">
@@ -214,6 +215,7 @@ function App() {
           <section className="panel">
             <h2>Spot worker</h2>
             <dl>
+              <div><dt>GPU</dt><dd>{activePlacement ? worker.placement?.gpu : "—"}</dd></div>
               <div><dt>Region</dt><dd>{activePlacement ? worker.placement?.region : "—"}</dd></div>
               <div><dt>Launch quote</dt><dd>{activePlacement ? `${formatPrice(worker.placement!.gpu_hour_microusd)} / hr` : "—"}</dd></div>
             </dl>
@@ -241,11 +243,11 @@ function App() {
         <section className="panel">
           <h2>Nebius projects</h2>
           {worker.projects.length === 0 ? <p className="muted">Project quotes appear after connecting Nebius.</p> : <div className="table-wrap">
-            <table><thead><tr><th>Region</th><th>Project</th><th>GPU / hour</th><th>Placement</th></tr></thead>
+            <table><thead><tr><th>Region</th><th>Project</th><th>GPU</th><th>GPU / hour</th><th>Placement</th></tr></thead>
               <tbody>{[...worker.projects].sort((a, b) => (a.quote ?? Infinity) - (b.quote ?? Infinity)).map(project =>
                 <tr key={project.project}>
                   <td>{project.region}</td><td><code>{project.project}</code></td>
-                  <td>{formatPrice(project.quote)}</td><td>{project.diagnostic ?? "Eligible"}</td>
+                  <td>{project.gpu ?? "—"}</td><td>{formatPrice(project.quote)}</td><td>{project.diagnostic ?? "Eligible"}</td>
                 </tr>)}</tbody>
             </table>
           </div>}

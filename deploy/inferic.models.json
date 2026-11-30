@@ -2,7 +2,7 @@
   "models": [
     {
       "slug": "inferic",
-      "display_name": "Flash Next",
+      "display_name": "Qwen3.8-27B-FP8",
       "supported_reasoning_levels": [],
       "shell_type": "unified_exec",
       "visibility": "list",

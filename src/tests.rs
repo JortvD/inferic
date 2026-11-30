@@ -271,47 +271,119 @@ async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
 }
 
 #[test]
-fn ranks_h200_offers_across_regions_below_the_cap() {
+fn ranks_compatible_gpu_types_and_regions_below_the_cap() {
     use inferic::provider::{Offer, Settings};
     let settings = Settings {
         project_id: "project-anchor".into(),
         allowed_regions: Vec::new(),
-        allowed_platforms: vec![cloud::PLATFORM.into()],
+        allowed_platforms: cloud::PLATFORMS
+            .iter()
+            .map(|platform| (*platform).into())
+            .collect(),
         excluded_projects: Vec::new(),
         max_gpu_hour_cents: 25,
         preferred_gpu: None,
     };
     let mut candidates = [
-        ("project-europe", "eu-west1", 200_000),
-        ("project-over-cap", "eu-north1", 250_001),
-        ("project-america", "us-central1", 125_000),
-        ("project-asia", "ap-southeast1", 125_000),
+        (
+            "project-europe",
+            "eu-west1",
+            "gpu-h200-sxm",
+            200_000,
+            141,
+            1,
+        ),
+        (
+            "project-over-cap",
+            "eu-north1",
+            "gpu-h100-sxm",
+            250_001,
+            80,
+            1,
+        ),
+        (
+            "project-america",
+            "us-central1",
+            "gpu-h200-sxm",
+            125_000,
+            141,
+            1,
+        ),
+        (
+            "project-america",
+            "us-central1",
+            "gpu-rtx6000",
+            100_000,
+            96,
+            1,
+        ),
+        ("project-uk", "uk-south2", "gpu-rtx6000-a", 99_000, 96, 1),
+        ("project-north", "eu-north1", "gpu-h100-sxm", 125_000, 80, 1),
+        ("project-small", "eu-north1", "gpu-h100-sxm", 40_000, 64, 1),
+        ("project-unpriced", "eu-north1", "gpu-h100-sxm", 0, 80, 1),
+        ("project-multi", "eu-north1", "gpu-h100-sxm", 40_000, 80, 8),
+        ("project-other", "eu-north1", "gpu-b200-sxm", 40_000, 180, 1),
     ]
     .into_iter()
-    .map(|(project_id, region, quote)| {
+    .map(|(project_id, region, platform, quote, vram, count)| {
         (
             Offer {
                 project_id: project_id.into(),
                 region: region.into(),
                 gpu_hour_microusd: quote,
-                platform: cloud::PLATFORM.into(),
-                preset: "1gpu".into(),
-                gpu: "H200".into(),
-                count: 1,
-                vram_gb_per_gpu: 141,
+                platform: platform.into(),
+                preset: format!("{count}gpu"),
+                gpu: platform.into(),
+                count,
+                vram_gb_per_gpu: vram,
             },
             "vpcsubnet-test".to_owned(),
         )
     })
     .collect::<Vec<_>>();
-    candidates.retain(|(offer, _)| offer.allowed_by(&settings));
+    candidates.retain(|(offer, _)| offer.allowed_by(&settings) && cloud::eligible_offer(offer));
     cloud::rank(&mut candidates);
     assert_eq!(
         candidates
             .iter()
-            .map(|(offer, _)| offer.project_id.as_str())
+            .map(|(offer, _)| (offer.project_id.as_str(), offer.platform.as_str()))
             .collect::<Vec<_>>(),
-        ["project-america", "project-asia", "project-europe"]
+        [
+            ("project-uk", "gpu-rtx6000-a"),
+            ("project-america", "gpu-rtx6000"),
+            ("project-america", "gpu-h200-sxm"),
+            ("project-north", "gpu-h100-sxm"),
+            ("project-europe", "gpu-h200-sxm"),
+        ]
+    );
+}
+
+#[test]
+fn previous_flash_next_manifest_requires_restaging() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let files = [
+        "runtime.tar",
+        "model/config.json",
+        "model/layers-0.safetensors",
+    ]
+    .map(|path| {
+        json!({
+            "path": path, "sha256": "a".repeat(64), "bytes": 1,
+        })
+    });
+    let mut manifest = json!({
+        "release": "flash-next-v1", "revision": "e0ecba124b8dca66a248e8cca6cd777d9450513e",
+        "image": artifacts::IMAGE, "files": files,
+    });
+    app.store.put("manifest", &manifest).unwrap();
+    assert!(artifacts::cached_manifest(&app.store).unwrap().is_none());
+    manifest["release"] = json!(artifacts::RELEASE);
+    manifest["revision"] = json!(artifacts::REVISION);
+    app.store.put("manifest", &manifest).unwrap();
+    assert_eq!(
+        artifacts::cached_manifest(&app.store).unwrap(),
+        Some(manifest)
     );
 }
 

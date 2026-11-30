@@ -1,14 +1,15 @@
 use anyhow::{Result, ensure};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use time::OffsetDateTime;
 
-pub const MODEL: &str = "halt95/Qwen3.8-Flash-Next-W4A16-Merlin";
-pub const REVISION: &str = "e0ecba124b8dca66a248e8cca6cd777d9450513e";
+pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
+pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";
 pub const IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
-pub const RELEASE: &str = "flash-next-v1";
+pub const RELEASE: &str = "qwen38-27b-fp8-v1";
 
 #[derive(Serialize, Deserialize, Clone)]
 pub struct Bucket {
@@ -55,6 +56,13 @@ impl Manifest {
         );
         Ok(())
     }
+}
+
+pub fn cached_manifest(store: &crate::store::Store) -> Result<Option<Value>> {
+    Ok(store.get::<Value>("manifest")?.filter(|value| {
+        serde_json::from_value::<Manifest>(value.clone())
+            .is_ok_and(|manifest| manifest.validate().is_ok())
+    }))
 }
 
 fn valid_digest(text: &str) -> bool {

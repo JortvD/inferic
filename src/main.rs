@@ -135,7 +135,7 @@ async fn main() -> Result<()> {
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(300);
     let paused = store.get("paused")?.unwrap_or(false);
-    let manifest = store.get("manifest")?;
+    let manifest = artifacts::cached_manifest(&store)?;
     let install = store.unseal::<cloud::Install>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,

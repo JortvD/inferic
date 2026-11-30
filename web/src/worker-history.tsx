@@ -66,7 +66,7 @@ function useWorkerHistory<T>(endpoint: string) {
       try {
         const response = await fetch(endpoint, { cache: "no-store", signal: controller.signal });
         if (!response.ok) {
-          const message = response.status === 404 ? "Spot worker not found." : `Could not load spot worker history (HTTP ${response.status}).`;
+          const message = response.status === 404 ? "Worker not found." : `Could not load worker history (HTTP ${response.status}).`;
           throw new Error(message);
         }
         const result: T = await response.json();
@@ -101,11 +101,11 @@ export function SpotWorkerHistory({ preview = false }: { preview?: boolean }) {
   const rows = preview ? data?.workers.slice(0, 5) : data?.workers;
   return <section className={preview ? "panel" : undefined} aria-labelledby="worker-history-title">
     <div className="history-heading">
-      {preview ? <h2 id="worker-history-title">Recent spot workers</h2> : <h1 id="worker-history-title">Spot workers</h1>}
+      {preview ? <h2 id="worker-history-title">Recent workers</h2> : <h1 id="worker-history-title">Workers</h1>}
       {preview && <a href="/workers">View all workers</a>}
     </div>
     {error && <p className="error" role="alert">{error}</p>}
-    {!data && !error && <p className="muted">Loading spot workers…</p>}
+    {!data && !error && <p className="muted">Loading workers…</p>}
     {rows?.length === 0 && <p className="muted">Worker history appears when Inferic attempts a spot launch.</p>}
     {!!rows?.length && <div className={preview ? "table-wrap" : "panel table-wrap"}>
       <table>
@@ -132,7 +132,7 @@ export function SpotWorkerDetails({ id }: { id: string }) {
   const { data, error } = useWorkerHistory<WorkerDetail>(`/api/workers/${encodeURIComponent(id)}`);
   const worker = data?.worker;
   return <main>
-    <a className="back-link" href="/workers">← All spot workers</a>
+    <a className="back-link" href="/workers">← All workers</a>
     {error && <p className="error" role="alert">{error}</p>}
     {!worker && !error && <p className="muted">Loading worker…</p>}
     {worker && data && <>

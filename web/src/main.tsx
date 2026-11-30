@@ -142,7 +142,7 @@ function Dashboard() {
             </dl>
           </section>
           <section className="panel">
-            <h2>Spot worker</h2>
+            <h2>Worker</h2>
             <dl>
               <div><dt>GPU</dt><dd>{activePlacement ? worker.placement?.gpu : "—"}</dd></div>
               <div><dt>Region</dt><dd>{activePlacement ? worker.placement?.region : "—"}</dd></div>
@@ -215,7 +215,7 @@ function App() {
       <a className="wordmark" href="/"><span className="glyph" aria-hidden="true">I</span> Inferic</a>
       <nav className="top-nav" aria-label="Main navigation">
         <a href="/" aria-current={pathname === "" ? "page" : undefined}>Dashboard</a>
-        <a href="/workers" aria-current={pathname.startsWith("/workers") ? "page" : undefined}>Spot workers</a>
+        <a href="/workers" aria-current={pathname.startsWith("/workers") ? "page" : undefined}>Workers</a>
       </nav>
     </div></header>
     {workerId ? <SpotWorkerDetails id={workerId} /> : pathname === "/workers" ?

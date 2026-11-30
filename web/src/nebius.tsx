@@ -374,7 +374,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
       <fieldset disabled={working}>
         <label>Maximum spot price (USD per GPU-hour)
           <input value={cap} onChange={event => setCap(event.target.value)} type="number" min="0.01" max="100" step="0.01" placeholder="0.50" required />
-          <span className="field-hint">Inferic launches the cheapest eligible spot worker within this limit when Codex sends its first request.</span>
+          <span className="field-hint">When Codex sends its first request, Inferic launches a worker on the cheapest eligible spot GPU within this limit.</span>
         </label>
         <p className="wide muted">Starting setup creates or reuses a private bucket and may start a temporary CPU VM. Nebius bills storage and CPU time separately from GPU rental.</p>
         <div className="wide setup-actions">
@@ -386,7 +386,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
 
     {active === 4 && <>
       {artifactReady ? <>
-        <p role="status">Qwen3.8-27B-FP8 and vLLM are ready in Object Storage. The next Codex request can start a spot worker.</p>
+        <p role="status">Qwen3.8-27B-FP8 and vLLM are ready in Object Storage. The next Codex request can start a worker.</p>
         <div className="setup-actions"><a href="#codex-gateway">Go to Codex gateway</a></div>
       </> : <>
         <ArtifactStaging staging={staging} busy={busy || working || !stagingFailed} detail={detail} />

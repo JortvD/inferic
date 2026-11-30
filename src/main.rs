@@ -1,6 +1,7 @@
 mod artifacts;
 mod cloud;
 mod gateway;
+mod metrics;
 mod protocol;
 mod runtime;
 mod store;
@@ -42,6 +43,7 @@ type ApiError = (StatusCode, Json<Value>);
 
 struct App {
     store: store::Store,
+    metrics: metrics::LiveMetrics,
     gateway_key: String,
     encryption_key: [u8; 32],
     origin: String,
@@ -163,6 +165,7 @@ async fn main() -> Result<()> {
     let install = store.unseal::<cloud::Install>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,
+        metrics: metrics::LiveMetrics::default(),
         gateway_key: key,
         encryption_key,
         origin,
@@ -182,6 +185,7 @@ async fn main() -> Result<()> {
         status: Mutex::new(Dashboard::default()),
     });
     tokio::spawn(runtime::supervise(app.clone(), install));
+    tokio::spawn(metrics::sample(app.clone()));
     let expiration = app.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
@@ -221,6 +225,7 @@ fn admin_router(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
+        .route("/api/metrics", get(metrics::history))
         .route("/api/install", post(install))
         .route("/api/install/projects", post(discover_projects))
         .route("/api/install/check-gateway", post(check_gateway))

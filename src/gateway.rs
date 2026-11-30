@@ -314,11 +314,9 @@ async fn stream(
                 "could not checkpoint inference".to_owned()
             })?;
             ordinal += 1;
-            if frame
-                .chunk
-                .as_ref()
-                .is_some_and(|chunk| !chunk.tokens.is_empty())
-            {
+            let tokens = frame.chunk.as_ref().map_or(0, |chunk| chunk.tokens.len());
+            if tokens > 0 {
+                app.metrics.record_tokens(tokens);
                 deadline = Instant::now() + DEADLINE;
             }
             let has_output = frame.events.iter().any(|event| {

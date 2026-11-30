@@ -27,6 +27,7 @@ impl Drop for TestDir {
 fn app(dir: &TestDir) -> Shared {
     Arc::new(App {
         store: store::Store::open(&dir.0.join("fixture.sqlite")).unwrap(),
+        metrics: metrics::LiveMetrics::default(),
         gateway_key: TOKEN.into(),
         encryption_key: [0; 32],
         origin: "https://inferic.example.test".into(),
@@ -843,4 +844,78 @@ fn spot_worker_history_paginates_without_repeating_rows() {
     assert_eq!(next["workers"].as_array().unwrap().len(), 1);
     assert_eq!(next["workers"][0]["id"], ids[0]);
     assert!(next["next_before"].is_null());
+}
+
+#[test]
+fn cache_size_tracks_unique_payloads_across_expiry_and_restart() {
+    let dir = TestDir::new();
+    let path = dir.0.join("cache.sqlite");
+    let store = store::Store::open(&path).unwrap();
+    let expired = Uuid::new_v4();
+    let retained = Uuid::new_v4();
+    let input = json!({"input": "é"});
+    let frame = json!({"delta": "東京"});
+    let input_bytes = input.to_string().len() as u64;
+    let frame_bytes = frame.to_string().len() as u64;
+
+    store.begin(expired, &input).unwrap();
+    store.checkpoint(expired, 0, &frame).unwrap();
+    assert!(store.checkpoint(expired, 0, &frame).is_err());
+    store.begin(retained, &input).unwrap();
+    assert_eq!(store.cached_bytes(), input_bytes * 2 + frame_bytes);
+    drop(store);
+
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute(
+        "UPDATE requests SET ended=0 WHERE id=?",
+        [expired.to_string()],
+    )
+    .unwrap();
+    drop(db);
+    let reopened = store::Store::open(&path).unwrap();
+    assert_eq!(reopened.cached_bytes(), input_bytes * 2 + frame_bytes);
+    reopened.expire().unwrap();
+    reopened.expire().unwrap();
+    assert_eq!(reopened.cached_bytes(), input_bytes);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (active, mut commands) = worker(&app);
+    let sampler = tokio::spawn(metrics::sample(app.clone()));
+    tokio::task::yield_now().await;
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected inference");
+    };
+    frame(
+        &active,
+        id,
+        Some(chunk(vec![1, 2, 3, 4], "Hi")),
+        vec![text_delta("Hi")],
+    )
+    .await;
+    body.next().await.unwrap().unwrap();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+
+    let endpoint = Request::get("/api/metrics")
+        .header("host", "127.0.0.1:8781")
+        .body(Body::empty())
+        .unwrap();
+    let response = admin_router(app.clone()).oneshot(endpoint).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let points: Vec<Value> =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert_eq!(points.len(), 2);
+    assert_eq!(points[0]["cache_bytes"], 0);
+    assert_eq!(points[1]["tokens_per_second"], 2.0);
+    assert_eq!(points[1]["live_requests"], 1);
+    assert_eq!(points[1]["dispatched_requests"], 1);
+    assert_eq!(points[1]["cache_bytes"], app.store.cached_bytes());
+    assert!(app.store.cached_bytes() > 0);
+    sampler.abort();
 }

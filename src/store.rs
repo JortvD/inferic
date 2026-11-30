@@ -11,12 +11,15 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
-pub struct Store(Mutex<Connection>);
+pub struct Store(Mutex<Connection>, AtomicU64);
 
 #[derive(Serialize)]
 pub struct RequestTiming {
@@ -53,7 +56,17 @@ impl Store {
             "UPDATE request_timings SET outcome='Gateway restarted' WHERE outcome IS NULL",
             [],
         )?;
-        Ok(Self(Mutex::new(db)))
+        let bytes: i64 = db.query_row(
+            "SELECT (SELECT coalesce(sum(octet_length(input)), 0) FROM requests)
+                  + (SELECT coalesce(sum(octet_length(body)), 0) FROM frames)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self(Mutex::new(db), AtomicU64::new(bytes as u64)))
+    }
+
+    pub fn cached_bytes(&self) -> u64 {
+        self.1.load(Ordering::Relaxed)
     }
 
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -86,17 +99,19 @@ impl Store {
     }
 
     pub fn begin(&self, id: Uuid, input: &Value) -> Result<()> {
+        let input = serde_json::to_string(input)?;
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         tx.execute(
             "INSERT INTO requests(id,input) VALUES (?,?)",
-            params![id.to_string(), serde_json::to_string(input)?],
+            params![id.to_string(), input],
         )?;
         tx.execute(
             "INSERT INTO request_timings(id,started) VALUES (?,?)",
             params![id.to_string(), now() as i64],
         )?;
         tx.commit()?;
+        self.1.fetch_add(input.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -137,14 +152,13 @@ impl Store {
     }
 
     pub fn checkpoint(&self, id: Uuid, ordinal: usize, frame: &impl Serialize) -> Result<()> {
-        self.0.lock().unwrap().execute(
+        let body = serde_json::to_string(frame)?;
+        let db = self.0.lock().unwrap();
+        db.execute(
             "INSERT INTO frames VALUES (?,?,?)",
-            params![
-                id.to_string(),
-                ordinal as i64,
-                serde_json::to_string(frame)?
-            ],
+            params![id.to_string(), ordinal as i64, body],
         )?;
+        self.1.fetch_add(body.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
@@ -167,6 +181,13 @@ impl Store {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let cutoff = now().saturating_sub(86_400) as i64;
+        let bytes: i64 = tx.query_row(
+            "SELECT (SELECT coalesce(sum(octet_length(input)), 0) FROM requests WHERE ended<=?1)
+                  + (SELECT coalesce(sum(octet_length(body)), 0) FROM frames
+                      WHERE request IN (SELECT id FROM requests WHERE ended<=?1))",
+            [cutoff],
+            |row| row.get(0),
+        )?;
         tx.execute(
             "DELETE FROM frames WHERE request IN (SELECT id FROM requests WHERE ended<=?)",
             [cutoff],
@@ -177,6 +198,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM requests WHERE ended<=?", [cutoff])?;
         tx.commit()?;
+        self.1.fetch_sub(bytes as u64, Ordering::Relaxed);
         Ok(())
     }
 

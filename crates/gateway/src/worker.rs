@@ -482,7 +482,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             let message = tokio::select! {
                 _ = ping.tick() => Message::Ping(Default::default()),
                 command = commands.recv() => {
-                    let Some(command) = command else { return None; };
+                    let command = command?;
                     let Ok(encoded) = serde_json::to_string(&command) else {
                         return Some("Gateway could not encode a worker command".into());
                     };

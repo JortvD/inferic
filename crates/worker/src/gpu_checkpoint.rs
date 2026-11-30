@@ -45,35 +45,36 @@ pub async fn export(
             .into_iter()
             .filter(|(path, _)| !files.contains_key(path))
             .collect();
-        let copies = stream::iter(pending)
-            .map(|(path, source)| async move {
-                let bytes = fs::read(source).await?;
-                ensure!(bytes.len() <= WORKER_MESSAGE_LIMIT, "oversized cache block");
-                let object = storage.put_bytes(storage.attempt, bytes.into()).await?;
-                Ok::<_, anyhow::Error>(GpuFile { path, object })
-            })
-            .buffer_unordered(12);
-        tokio::pin!(copies);
         let mut saved = Vec::new();
-        while let Ok(Some(result)) = timeout_at(deadline, copies.next()).await {
-            match result {
-                Ok(file) => {
-                    uploaded += file.object.bytes as u64;
-                    saved.push(file);
-                    if last.elapsed() >= Duration::from_secs(2) {
-                        progress(Transfer {
-                            bytes: uploaded,
-                            total_bytes: 0,
-                            files: files.len() + saved.len(),
-                            total_files: 0,
-                        });
-                        last = Instant::now();
+        {
+            let copies = stream::iter(pending)
+                .map(|(path, source)| async move {
+                    let bytes = fs::read(source).await?;
+                    ensure!(bytes.len() <= WORKER_MESSAGE_LIMIT, "oversized cache block");
+                    let object = storage.put_bytes(storage.attempt, bytes.into()).await?;
+                    Ok::<_, anyhow::Error>(GpuFile { path, object })
+                })
+                .buffer_unordered(12);
+            tokio::pin!(copies);
+            while let Ok(Some(result)) = timeout_at(deadline, copies.next()).await {
+                match result {
+                    Ok(file) => {
+                        uploaded += file.object.bytes as u64;
+                        saved.push(file);
+                        if last.elapsed() >= Duration::from_secs(2) {
+                            progress(Transfer {
+                                bytes: uploaded,
+                                total_bytes: 0,
+                                files: files.len() + saved.len(),
+                                total_files: 0,
+                            });
+                            last = Instant::now();
+                        }
                     }
+                    Err(error) => tracing::debug!(%error, "cache block export failed"),
                 }
-                Err(error) => tracing::debug!(%error, "cache block export failed"),
             }
         }
-        drop(copies);
         for file in saved {
             files.insert(file.path.clone(), file);
         }

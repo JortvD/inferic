@@ -25,6 +25,10 @@ const IMAGE_TAG: &str = "inferic-vllm:0.34.0";
 const PORT: u16 = 18765;
 const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
 const GIB: u64 = 1024 * 1024 * 1024;
+const ENGINE_NAME: &str = "inferic-engine";
+const FAST_COMPILATION: &str = r#"{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
+const COMPILED: &str =
+    r#"{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
 const PATCH: &str = include_str!("../../worker/vllm-checkpoints.patch");
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
@@ -515,14 +519,50 @@ pub async fn start(
     };
     tokio::try_join!(model, image)?;
     phase(reports, "artifacts_ready", started.elapsed(), None).await;
+
+    let client = super::client(false)?;
     let started = Instant::now();
+    let deadline = started + Duration::from_secs(300);
+    let profile = match start_engine(config.context, root, &client, deadline, true).await {
+        Ok(()) => "engine_start_fast",
+        Err(error) if started.elapsed() < Duration::from_secs(90) => {
+            tracing::warn!(%error, "fast vLLM startup failed; trying the compiled profile");
+            phase(reports, "fast_engine_retry", started.elapsed(), None).await;
+            let _ = Command::new("docker")
+                .kill_on_drop(true)
+                .args(["rm", "-f", ENGINE_NAME])
+                .output()
+                .await?;
+            start_engine(config.context, root, &client, deadline, false)
+                .await
+                .with_context(|| {
+                    format!("compiled retry after fast vLLM startup failed ({error:#})")
+                })?;
+            "engine_start_compiled"
+        }
+        Err(error) => return Err(error),
+    };
+    phase(reports, profile, started.elapsed(), None).await;
+    let started = Instant::now();
+    probe(&client, &responses_url()).await?;
+    phase(reports, "readiness_probes", started.elapsed(), None).await;
+    Ok(())
+}
+
+async fn start_engine(
+    context: u32,
+    root: &Path,
+    client: &Client,
+    deadline: Instant,
+    fast: bool,
+) -> Result<()> {
     let volume = format!("{}:/model:ro", path(&root.join("model"))?);
     docker([
         "run",
         "--detach",
         "--rm",
         "--name",
-        "inferic-engine",
+        ENGINE_NAME,
         "--network",
         "host",
         "--gpus",
@@ -548,10 +588,12 @@ pub async fn start(
         "--port",
         &PORT.to_string(),
         "--max-model-len",
-        &config.context.to_string(),
+        &context.to_string(),
         "--enable-prefix-caching",
         "--load-format",
         "safetensors",
+        "--safetensors-load-strategy",
+        "lazy",
         "--kv-cache-memory-bytes",
         &KV_CACHE_BYTES.to_string(),
         "--max-num-seqs",
@@ -564,23 +606,25 @@ pub async fn start(
         "--gdn-prefill-backend",
         "triton",
         "--kernel-config",
-        r#"{"enable_jit_warmup":false}"#,
+        if fast {
+            r#"{"enable_jit_warmup":false,"enable_flashinfer_autotune":false}"#
+        } else {
+            r#"{"enable_jit_warmup":false}"#
+        },
         "--max-num-batched-tokens",
         "4096",
         "--enable-chunked-prefill",
         "--compilation-config",
-        r#"{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#,
+        if fast { FAST_COMPILATION } else { COMPILED },
         "--limit-mm-per-prompt",
         r#"{"image":4,"video":0,"audio":0}"#,
     ])
     .await?;
-    let client = super::client(false)?;
     let url = format!("http://127.0.0.1:{PORT}/v1/models");
-    let deadline = Instant::now() + Duration::from_secs(300);
     loop {
         if let Ok(response) = client.get(&url).send().await
             && let Ok(value) = response.json::<Value>().await
-            && value["data"][0]["max_model_len"] == config.context
+            && value["data"][0]["max_model_len"] == context
         {
             break;
         }
@@ -589,55 +633,53 @@ pub async fn start(
             "vLLM did not become ready before the engine deadline"
         );
         ensure!(
-            docker_output([
-                "inspect",
-                "--format",
-                "{{.State.Running}}",
-                "inferic-engine"
-            ])
-            .await?
+            docker_output(["inspect", "--format", "{{.State.Running}}", ENGINE_NAME]).await?
                 == "true",
             "vLLM container exited during startup"
         );
         tokio::time::sleep(Duration::from_secs(1)).await;
     }
-    phase(reports, "engine_start", started.elapsed(), None).await;
-    let started = Instant::now();
-    probe(&client).await?;
-    phase(reports, "readiness_probes", started.elapsed(), None).await;
     Ok(())
 }
 
-async fn probe(client: &Client) -> Result<()> {
-    let request = |mut input: Value| async move {
+async fn probe(client: &Client, url: &str) -> Result<()> {
+    let request = |mut input: Value, max_tokens| async move {
         input["model"] = json!("inferic");
         input["stream"] = json!(false);
-        input["max_output_tokens"] = json!(256);
+        input["max_output_tokens"] = json!(max_tokens);
+        input["reasoning"] = json!({"effort": "none"});
         input["temperature"] = json!(0);
-        let response = checked(client.post(responses_url()).json(&input).send().await?).await?;
+        let response = checked(client.post(url).json(&input).send().await?).await?;
         Ok::<_, anyhow::Error>(response.json::<Value>().await?)
     };
-    let text = request(json!({"input":"Reply with one short word."})).await?;
+    let text = request(json!({"input":"Reply with one short word."}), 48);
+    let tool = request(
+        json!({"input":"Call inferic_probe with ready true.",
+            "tools":[{"type":"function","name":"inferic_probe","description":"Report readiness",
+                "parameters":{"type":"object","properties":{"ready":{"type":"boolean"}},"required":["ready"]}}],
+            "tool_choice":{"type":"function","name":"inferic_probe"}
+        }),
+        96,
+    );
+    let image = request(
+        json!({"input":[{"role":"user","content":[
+        {"type":"input_text","text":"What color is this image?"},
+        {"type":"input_image","detail":"auto","image_url":format!("data:image/png;base64,{PNG}")}]}]}),
+        48,
+    );
+    let (text, tool, image) = tokio::try_join!(text, tool, image)?;
     ensure!(
         text["output"]
             .as_array()
             .is_some_and(|output| !output.is_empty()),
         "text readiness probe had no output"
     );
-    let tool = request(json!({"input":"Call inferic_probe with ready true.",
-        "tools":[{"type":"function","name":"inferic_probe","description":"Report readiness",
-            "parameters":{"type":"object","properties":{"ready":{"type":"boolean"}},"required":["ready"]}}],
-        "tool_choice":{"type":"function","name":"inferic_probe"}
-    })).await?;
     ensure!(
         tool["output"]
             .as_array()
             .is_some_and(|items| items.iter().any(|item| item["type"] == "function_call")),
         "tool readiness probe had no call"
     );
-    let image = request(json!({"input":[{"role":"user","content":[
-        {"type":"input_text","text":"What color is this image?"},
-        {"type":"input_image","detail":"auto","image_url":format!("data:image/png;base64,{PNG}")}]}]})).await?;
     ensure!(
         image["output"]
             .as_array()
@@ -716,5 +758,44 @@ mod tests {
         let (digest, ranges) = storage::range_digests(archive.clone()).await.unwrap();
         assert_eq!(ranges, [digest]);
         fs::remove_file(archive).await.unwrap();
+    }
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn readiness_checks_text_tools_and_images_concurrently() {
+        use axum::{Json, Router, routing::post};
+        use std::sync::Arc;
+        use tokio::sync::Barrier;
+
+        let all_requests = Arc::new(Barrier::new(3));
+        let router = Router::new().route(
+            "/responses",
+            post(move |Json(input): Json<Value>| {
+                let all_requests = all_requests.clone();
+                async move {
+                    assert_eq!(input["reasoning"]["effort"], "none");
+                    assert_eq!(input["stream"], false);
+                    assert!(input["max_output_tokens"].as_u64().unwrap() <= 96);
+                    all_requests.wait().await;
+                    let output = if input["tool_choice"]["name"] == "inferic_probe" {
+                        json!({"type":"function_call"})
+                    } else {
+                        if input["input"].is_array() {
+                            assert_eq!(input["input"][0]["content"][1]["type"], "input_image");
+                        }
+                        json!({"type":"message"})
+                    };
+                    Json(json!({"output":[output]}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/responses", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        tokio::time::timeout(Duration::from_secs(5), probe(&client, &url))
+            .await
+            .unwrap()
+            .unwrap();
+        server.abort();
     }
 }

@@ -11,7 +11,9 @@ Use the normal operator install form and the Codex profile supplied with the rep
 ## Placement and cold startup
 
 - Record the eligible offers before each launch and check the chosen hourly price against the dashboard. Confirm the GPU remains stopped before the first inference request and is deleted after the idle timeout.
-- Run at least three cold starts with empty guest disks. Capture first output latency, boot and allocation time, download throughput, verification, image import, startup, and readiness probes. Compare worker regions inside and outside the bucket's region.
+- Run at least three cold starts with empty guest disks on each supported GPU family. Compare time to first output with the previous build in the same region and on the same preset. Repeat with the bucket in another region. Record placement and capacity waits separately.
+- In Workers, compare `model to ram` or `model to disk`, `runtime transfer and import`, and `artifacts ready`. The model and runtime phases overlap. Use `artifacts ready` for their combined wall time. Compare a legacy manifest with a newly staged one to isolate the effect of streaming the verified image into Docker.
+- Record `engine start fast` or `engine start compiled` and readiness probe time. Compare sustained output throughput after boot as well as startup latency. Verify a long prompt, four in-flight requests, and text, tool, and inline image responses on each GPU family. [vLLM 0.34 CUDA graph design](https://docs.vllm.ai/en/v0.34.0/design/cuda_graphs/)
 - Verify over-cap and unavailable offers fall through to the next eligible project or produce a capacity wait. Let one capacity wait run to the ten-minute deadline.
 
 ## Preemption and recovery
@@ -19,3 +21,9 @@ Use the normal operator install form and the Codex profile supplied with the rep
 - While Codex is streaming, stop the active GPU VM from the Nebius console. Repeat before first output, mid-text, mid-reasoning, during streamed tool arguments, and with multiple turns in flight.
 - Where multiple GPU types or regions qualify, arrange a price or capacity difference that causes the replacement to use a different GPU or region. Confirm the second worker reads the same manifest, the original Codex stream continues, and the client receives each text fragment or completed tool call once.
 - Record at least three time-to-resume measurements using the dashboard's recovery timing. Compare against the three-minute cold-start and one-minute recovery targets. Record capacity waits separately from artifact and engine startup phases.
+
+## Cold-start changes in this build
+
+- The pinned snapshot has 28.75 GiB of weights across 66 shards and the largest shard is 5.59 GiB. The pinned upstream AMD64 vLLM image is 9.35 GiB across compressed registry layers. The worker starts the largest weight shard first and uses 32 MiB GET ranges aligned to the existing upload part size. [Pinned Qwen snapshot](https://huggingface.co/Qwen/Qwen3.8-27B-FP8/tree/c3a462cc3d38cf351f3b26cbd763469eeb74ef81) · [Nebius Object Storage performance](https://docs.nebius.com/object-storage/performance-cost-best-practices)
+- A 256 GiB standard boot disk has eight 32 GiB allocation units, each rated at 15 MiB/s per direction. A worker with enough available RAM stages weights on a size-limited tmpfs and leaves at least 32 GiB for other work. [Nebius storage bandwidth](https://docs.nebius.com/compute/storage/types#performance-metrics)
+- Artifact verification and model writes happen as ranges arrive. New staged runtime archives include SHA-256 digests for each range, so workers can validate bytes before streaming them into Docker. Older manifests still work with a validated local archive. [Docker image load](https://docs.docker.com/reference/cli/docker/image/load/)

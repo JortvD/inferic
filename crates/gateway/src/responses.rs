@@ -194,6 +194,9 @@ impl Demand {
 
 impl Drop for Demand {
     fn drop(&mut self) {
+        if self.outcome == "Cancelled" {
+            tracing::info!(request = %self.id, output_tokens = self.output_tokens, "client response stream closed before completion");
+        }
         crate::worker::purge_checkpoints(&self.app, self.id);
         self.app.demand.fetch_sub(1, Ordering::AcqRel);
         self.app.wake.notify_one();

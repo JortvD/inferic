@@ -18,6 +18,8 @@ use tokio::{
 };
 use uuid::Uuid;
 
+const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+
 pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(
         app.demand.load(Ordering::Acquire) == 0,
@@ -578,13 +580,31 @@ async fn run_gpu(
         let demand = app.demand.load(Ordering::Acquire);
         if demand > 0 {
             idle_since = Instant::now();
-        } else if app.paused.load(Ordering::Acquire) {
-            return Ok("Worker stopped by the operator");
-        } else if !ready {
-            return Ok("Requests ended before the worker was ready");
-        } else if idle_since.elapsed() >= Duration::from_secs(*app.idle_secs.lock().unwrap()) {
-            return Ok("Worker reached the idle timeout");
+        } else if let Some(reason) = idle_stop_reason(
+            ready,
+            app.paused.load(Ordering::Acquire),
+            idle_since.elapsed(),
+            Duration::from_secs(*app.idle_secs.lock().unwrap()),
+        ) {
+            return Ok(reason);
         }
+    }
+}
+
+fn idle_stop_reason(
+    ready: bool,
+    paused: bool,
+    idle: Duration,
+    limit: Duration,
+) -> Option<&'static str> {
+    if paused {
+        Some("Worker stopped by the operator")
+    } else if !ready && idle >= STARTUP_RECONNECT_GRACE {
+        Some("No inference requests arrived during the 30-second startup reconnect window")
+    } else if ready && idle >= limit {
+        Some("Worker reached the idle timeout")
+    } else {
+        None
     }
 }
 
@@ -644,4 +664,27 @@ fn record_attempt(app: &Shared, project: &str, reason: String) {
         status.attempts.remove(0);
     }
     status.attempts.push(format!("{project}: {reason}"));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn starting_worker_survives_a_short_client_disconnect() {
+        let idle_limit = Duration::from_secs(10);
+        assert_eq!(
+            idle_stop_reason(false, false, Duration::from_secs(18), idle_limit),
+            None
+        );
+        assert!(idle_stop_reason(false, false, STARTUP_RECONNECT_GRACE, idle_limit).is_some());
+        assert_eq!(
+            idle_stop_reason(false, true, Duration::ZERO, idle_limit),
+            Some("Worker stopped by the operator")
+        );
+        assert_eq!(
+            idle_stop_reason(true, false, idle_limit, idle_limit),
+            Some("Worker reached the idle timeout")
+        );
+    }
 }

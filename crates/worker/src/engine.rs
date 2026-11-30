@@ -453,6 +453,23 @@ async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Er
     }
 }
 
+pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
+    let code = match docker.output(["wait", ENGINE_NAME]).await {
+        Ok(code) => code,
+        Err(error) => return error.context("lost the Docker connection while monitoring vLLM"),
+    };
+    let oom = tokio::time::timeout(
+        Duration::from_secs(2),
+        docker.output(["inspect", "--format", "{{.State.OOMKilled}}", ENGINE_NAME]),
+    )
+    .await;
+    if matches!(oom, Ok(Ok(status)) if status == "true") {
+        anyhow::anyhow!("Docker recorded an out-of-memory kill of vLLM (exit code {code})")
+    } else {
+        anyhow::anyhow!("vLLM container exited while serving (exit code {code})")
+    }
+}
+
 struct EngineProfile {
     fast: bool,
     eager_weights: bool,

@@ -28,16 +28,27 @@ chmod 700 /opt/inferic/inferic
 cat > {WORKER_CONFIG_PATH} <<'INFERIC_CONFIG'
 {}
 INFERIC_CONFIG
+cat > /opt/inferic/worker-stopped <<'INFERIC_STOP'
+#!/bin/sh
+summary="Inferic worker exited (result=${{SERVICE_RESULT:-unknown}}, exit_code=${{EXIT_CODE:-unknown}}, exit_status=${{EXIT_STATUS:-unknown}}); requesting guest poweroff"
+printf '%s\n' "$summary"
+printf '%s\n' "$summary" > /dev/console || :
+if [ "${{SERVICE_RESULT:-unknown}}" != success ]; then
+  /opt/inferic/inferic report-exit "${{SERVICE_RESULT:-unknown}}" "${{EXIT_CODE:-unknown}}" "${{EXIT_STATUS:-unknown}}" || :
+fi
+exec /usr/bin/systemctl --no-block poweroff
+INFERIC_STOP
+chmod 700 /opt/inferic/worker-stopped
 cat > /etc/systemd/system/inferic-worker.service <<'INFERIC_SERVICE'
 [Unit]
 Description=Inferic inference or staging worker
-After=network-online.target docker.service
+After=network.target network-online.target docker.service
 Wants=network-online.target
 
 [Service]
 Type=exec
 ExecStart=/opt/inferic/inferic
-ExecStopPost=/usr/bin/systemctl --no-block poweroff
+ExecStopPost=/opt/inferic/worker-stopped
 KillMode=mixed
 TimeoutStopSec=55
 INFERIC_SERVICE

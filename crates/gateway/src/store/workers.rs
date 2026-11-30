@@ -292,7 +292,7 @@ impl Store {
         )? > 0 {
             lifecycle(&tx, &id, "drain", "Drain and hand off requests", PhaseStatus::Running,
                 Some("Shutdown notice received. The gateway can launch a replacement while active streams finish or checkpoint."))?;
-            entry(&tx, &id, "warning", "Worker received a shutdown notice", None, None)?;
+            entry(&tx, &id, "shutdown", "Worker reported receipt of SIGTERM", None, None)?;
         }
         tx.commit()?;
         Ok(())
@@ -497,8 +497,10 @@ fn close_running_phases(
     let single_failed_phase = failed && !explicit_failure && phases.len() == 1;
     for (started, body) in phases {
         let mut update: WorkerPhase = serde_json::from_str(&body)?;
-        update.status = if update.key == "serve" || (update.key == "drain" && !failed) {
+        update.status = if (update.key == "serve" || update.key == "drain") && !failed {
             PhaseStatus::Done
+        } else if update.key == "serve" {
+            PhaseStatus::Interrupted
         } else if single_failed_phase {
             PhaseStatus::Failed
         } else {

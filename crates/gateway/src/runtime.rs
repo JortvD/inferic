@@ -335,20 +335,29 @@ async fn begin_handoff(
     let cloud = cloud.clone();
     let app = app.clone();
     tokio::spawn(async move {
-        let _ = tokio::time::timeout(Duration::from_secs(50), async {
-            while let Some(event) = events.recv().await {
-                if matches!(event, SlotEvent::Disconnected | SlotEvent::Failed(_)) {
-                    break;
+        let handoff = tokio::time::timeout(Duration::from_secs(50), async {
+            loop {
+                match events.recv().await {
+                    Some(SlotEvent::Handoff(true)) => break Ok("GPU checkpoint published"),
+                    Some(SlotEvent::Handoff(false)) => {
+                        break Ok("Handoff completed without a GPU checkpoint");
+                    }
+                    Some(SlotEvent::Disconnected(reason) | SlotEvent::Failed(reason)) => {
+                        break Err(reason);
+                    }
+                    None => break Err("Worker connection ended during handoff".into()),
+                    _ => {}
                 }
             }
         })
         .await;
         drop(events);
-        record_spot(app.store.worker_releasing(
-            record.id,
-            "Worker received a shutdown notice",
-            false,
-        ));
+        let (outcome, failed) = match handoff {
+            Ok(Ok(outcome)) => (outcome.to_owned(), false),
+            Ok(Err(reason)) => (format!("Shutdown handoff interrupted · {reason}"), true),
+            Err(_) => ("Shutdown handoff timed out after 50 seconds".into(), true),
+        };
+        record_spot(app.store.worker_releasing(record.id, &outcome, failed));
         loop {
             match release_resources(&app, &cloud, &record).await {
                 Ok(()) => break,
@@ -504,7 +513,7 @@ async fn run_gpu(
     let boot_deadline = began + Duration::from_secs(540);
     let instance = tokio::time::timeout_at(allocation_deadline, project.start_worker(&request))
         .await
-        .context("{provider_name} did not allocate within 60 seconds")??;
+        .with_context(|| format!("{provider_name} did not allocate within 60 seconds"))??;
     record_spot(app.store.worker_allocated_id(request.id, &instance.id));
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
@@ -530,7 +539,12 @@ async fn run_gpu(
                 }
                 Some(SlotEvent::Preempting) => return Ok("preempting"),
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
-                Some(SlotEvent::Disconnected) | None => return Err(anyhow!("worker connection lost")),
+                Some(SlotEvent::Disconnected(reason)) => {
+                    let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id).await;
+                    return Err(anyhow!(diagnostic.unwrap_or(reason)));
+                }
+                Some(SlotEvent::Handoff(_)) => return Err(anyhow!("Worker reported a handoff without a shutdown notice")),
+                None => return Err(anyhow!("Worker connection ended without a disconnect report")),
             },
             _ = poll.tick() => {
                 if let Ok(Some(instance)) = project.get_instance(request.id).await {
@@ -542,7 +556,9 @@ async fn run_gpu(
                             state(app, "booting", None);
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
-                            return Err(anyhow!(instance.diagnostic.unwrap_or_else(|| format!("{provider_name} worker stopped"))));
+                            let reason = instance.diagnostic.unwrap_or_else(|| format!("{provider_name} reported VM status {:?}", instance.status));
+                            record_spot(app.store.worker_log(request.id, "provider", &reason, None, None));
+                            return Err(anyhow!(reason));
                         }
                         _ => {}
                     }
@@ -570,6 +586,50 @@ async fn run_gpu(
             return Ok("Worker reached the idle timeout");
         }
     }
+}
+
+async fn observe_disconnected_vm(
+    app: &Shared,
+    project: &dyn ComputeProject,
+    provider: &str,
+    id: Uuid,
+) -> Option<String> {
+    // Give the guest exit report and provider state transition time to arrive before deletion.
+    let observation = tokio::time::timeout(Duration::from_secs(5), async {
+        sleep(Duration::from_secs(2)).await;
+        project.get_instance(id).await
+    })
+    .await;
+    let (evidence, terminal) = match observation {
+        Ok(Ok(Some(instance))) => (
+            instance
+                .diagnostic
+                .unwrap_or_else(|| match instance.status {
+                    Status::Ready => format!(
+                        "{provider} still reported the VM running after the connection dropped"
+                    ),
+                    status => format!("{provider} reported VM status {status:?}"),
+                }),
+            matches!(
+                instance.status,
+                Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed
+            ),
+        ),
+        Ok(Ok(None)) => (
+            format!("{provider} could no longer find the VM before cleanup"),
+            false,
+        ),
+        Ok(Err(error)) => (
+            format!("{provider} VM status check failed · {error}"),
+            false,
+        ),
+        Err(_) => (
+            format!("{provider} VM status check timed out before cleanup"),
+            false,
+        ),
+    };
+    record_spot(app.store.worker_log(id, "provider", &evidence, None, None));
+    terminal.then_some(evidence)
 }
 
 fn state(app: &Shared, name: &str, detail: Option<String>) {

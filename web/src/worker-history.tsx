@@ -137,7 +137,13 @@ export function WorkerHistory() {
           </a>
         </td>
         <td>{worker.offer.region}</td>
-        <td><WorkerStatus state={worker.state} /></td>
+        <td>
+          <WorkerStatus state={worker.state} />
+          {worker.state === "failed" && worker.outcome && <p
+            className="mt-1 max-w-xs truncate text-xs text-slate-700" title={worker.outcome}>
+            {worker.outcome}
+          </p>}
+        </td>
         <td className="whitespace-nowrap">{formatPrice(worker.offer.gpu_hour_microusd)} / hr</td>
         <td className="whitespace-nowrap text-slate-600">{timestamp(worker.started_at)}</td>
       </tr>)}
@@ -295,6 +301,7 @@ export function WorkerDetails({ id }: { id: string }) {
       <PageHeading title={worker.offer.gpu || worker.offer.platform}
         description={<>{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></>}
         action={<WorkerStatus state={worker.state} />} />
+      {worker.outcome && <WorkerOutcome data={data} />}
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-5">
         <div className="min-w-0 space-y-4">
           <WorkerTimeline phases={data.phases ?? []} />
@@ -306,7 +313,6 @@ export function WorkerDetails({ id }: { id: string }) {
               ["Launch requested", timestamp(worker.started_at)],
               ["Time to ready", worker.ready_ms === null ? "—" : elapsed(worker.ready_ms)],
               ["Resources released", timestamp(worker.ended_at)],
-              ...(worker.outcome ? [["Outcome", worker.outcome] as const] : []),
             ]} />
           </Card>
           <Card title="Placement">
@@ -324,4 +330,51 @@ export function WorkerDetails({ id }: { id: string }) {
       </div>
     </>}
   </Page>;
+}
+
+function WorkerOutcome({ data }: { data: WorkerDetail }) {
+  const { worker, entries } = data;
+  const latest = [...entries].reverse();
+  const phases = data.phases ?? [];
+  const notice = entries.find(entry => entry.level === "shutdown" || entry.message === "Worker received a shutdown notice");
+  const handoff = phases.find(phase => phase.key === "drain");
+  const gpu = phases.find(phase => phase.key === "gpu_export");
+  const connection = latest.find(entry => entry.level === "connection");
+  const provider = latest.find(entry => entry.level === "provider");
+  const service = latest.find(entry => entry.level === "service");
+  const outcomeEntry = latest.find(entry => entry.message === worker.outcome);
+  const failed = worker.state === "failed" || outcomeEntry?.level === "error";
+  const legacyDisconnect = worker.outcome === "worker connection lost";
+  const cause = legacyDisconnect ? "Worker connection lost · cause unknown" : worker.outcome;
+  const showHandoff = failed || !!notice || !!handoff || !!gpu;
+  const observedAt = outcomeEntry?.at ?? null;
+  return <Card title="Worker outcome" titleId="worker-outcome-title"
+    action={observedAt !== null ? <time dateTime={new Date(observedAt * 1000).toISOString()}
+      className="text-xs tabular-nums text-slate-600">{timestamp(observedAt)}</time> : undefined}>
+    <p className={"whitespace-pre-wrap break-words rounded-lg px-3.5 py-3 text-sm font-semibold " +
+      (failed ? "bg-rose-50 text-rose-950" : "bg-slate-50 text-slate-900")}>{cause}</p>
+    <dl className="mt-3 grid gap-x-6 gap-y-3 sm:grid-cols-2">
+      {connection && <OutcomeEvidence label="Gateway connection" message={connection.message} at={connection.at} />}
+      {provider && <OutcomeEvidence label="Provider status" message={provider.message} at={provider.at} />}
+      {service && <OutcomeEvidence label="Guest service exit" message={service.message} at={service.at} />}
+      {showHandoff && <>
+        <OutcomeEvidence label="Shutdown signal" message={notice?.message ??
+          (handoff ? "Worker reported a shutdown notice" : "No shutdown notice recorded")} at={notice?.at} />
+        <OutcomeEvidence label="GPU checkpoint" message={gpu
+          ? phaseStyles[gpu.status].label + (gpu.detail ? " · " + gpu.detail.split("\n")[0] : "")
+          : "No GPU checkpoint recorded"} />
+      </>}
+      {legacyDisconnect && !provider && <OutcomeEvidence label="Provider status" message="No provider stop reason was recorded before cleanup" />}
+    </dl>
+  </Card>;
+}
+
+function OutcomeEvidence({ label, message, at }: { label: string; message: string; at?: number }) {
+  return <div className="min-w-0 rounded-lg border border-slate-200 px-3.5 py-2.5">
+    <dt className="text-xs font-semibold text-slate-900">{label}</dt>
+    <dd className="mt-1 break-words text-sm leading-snug text-slate-700">{message}</dd>
+    {at !== undefined && <dd className="mt-1.5 text-xs tabular-nums text-slate-600">
+      <time dateTime={new Date(at * 1000).toISOString()}>{timestamp(at)}</time>
+    </dd>}
+  </div>;
 }

@@ -163,6 +163,13 @@ pub struct WorkerResources {
     pub vram_total_bytes: Option<u64>,
 }
 
+#[derive(Deserialize, Serialize)]
+pub struct GuestExit {
+    pub result: String,
+    pub code: String,
+    pub status: String,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {

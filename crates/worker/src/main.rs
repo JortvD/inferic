@@ -11,8 +11,9 @@ mod telemetry;
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
-    CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, PendingFrame, Report,
-    WORKER_COMMAND_LIMIT, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+    CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, GuestExit,
+    PendingFrame, Report, WORKER_COMMAND_LIMIT, WORKER_CONFIG_PATH, WorkerConfig as Config,
+    WorkerMode,
 };
 use serde_json::Value;
 use std::{
@@ -37,6 +38,24 @@ use uuid::Uuid;
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
     let config: Config = serde_json::from_slice(&tokio::fs::read(WORKER_CONFIG_PATH).await?)?;
+    if let [command, result, code, status] = std::env::args().skip(1).collect::<Vec<_>>().as_slice()
+        && command == "report-exit"
+    {
+        reqwest::Client::builder()
+            .timeout(Duration::from_secs(2))
+            .build()?
+            .post(format!("{}/worker/{}/exit", config.origin, config.id))
+            .bearer_auth(config.token)
+            .json(&GuestExit {
+                result: result.clone(),
+                code: code.clone(),
+                status: status.clone(),
+            })
+            .send()
+            .await?
+            .error_for_status()?;
+        return Ok(());
+    }
     tracing::info!(worker_id = %config.id, model = %config.model, "connecting worker to gateway");
     let address = format!(
         "{}/worker/{}/connect",
@@ -77,7 +96,9 @@ async fn main() -> Result<()> {
                     retryable: false,
                 })
                 .await;
+            return Err(error);
         }
+        Ok(())
     };
     let network = async {
         let mut ping = tokio::time::interval(Duration::from_secs(15));
@@ -102,6 +123,7 @@ async fn main() -> Result<()> {
                     if !inference {
                         break;
                     }
+                    tracing::info!("received SIGTERM; starting shutdown handoff");
                     let _ = notice.send(Some(Instant::now()));
                     writer.send(Message::Text(serde_json::to_string(&Report::Preempting)?.into())).await?;
                 }
@@ -114,15 +136,22 @@ async fn main() -> Result<()> {
                     match message.transpose()? {
                         Some(Message::Text(message)) => commands.send(serde_json::from_str(&message)?).await?,
                         Some(Message::Ping(_)) => writer.flush().await?,
+                        Some(Message::Close(_)) | None if inference => {
+                            anyhow::bail!("gateway WebSocket closed before worker handoff");
+                        }
                         Some(Message::Close(_)) | None => break,
                         _ => {}
                     }
                 }
                 report = outgoing.recv() => {
                     let Some(report) = report else { break; };
-                    let finished = matches!(report, Report::Failed { id: None, .. } | Report::Handoff { .. });
+                    let runner_failed_report = matches!(report, Report::Failed { id: None, .. });
+                    let handed_off = matches!(report, Report::Handoff { .. });
                     writer.send(Message::Text(serde_json::to_string(&report)?.into())).await?;
-                    if finished { break; }
+                    if runner_failed_report {
+                        anyhow::bail!("worker stopped after reporting a fatal service error");
+                    }
+                    if handed_off { break; }
                 }
             }
         }
@@ -130,7 +159,13 @@ async fn main() -> Result<()> {
     };
     tokio::pin!(runner);
     tokio::pin!(network);
-    tokio::select! { result = &mut network => result, _ = &mut runner => network.await }
+    tokio::select! {
+        result = &mut network => result,
+        result = &mut runner => {
+            let network = network.await;
+            result.and(network)
+        }
+    }
 }
 
 async fn service(
@@ -158,7 +193,7 @@ async fn service(
         anyhow::bail!("gateway did not send the artifact manifest");
     };
     let cache = gpu_checkpoint::prepare(root).await?;
-    let (_docker, gpu_checkpoint) =
+    let (docker, gpu_checkpoint) =
         engine::start(&config, &storage, reports, root, manifest, &urls).await?;
     tracing::info!(context = config.context, "worker is ready for inference");
     reports
@@ -182,9 +217,12 @@ async fn service(
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
+    let engine_exit = engine::wait_for_exit(&docker);
+    tokio::pin!(engine_exit);
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
         let command = tokio::select! {
+            error = &mut engine_exit => return Err(error),
             command = commands.recv() => match command {
                 Some(command) => command,
                 None => return Ok(()),
@@ -214,6 +252,13 @@ async fn service(
                 }
             }, if export_task.is_none() => {
                 if tasks.0.is_empty() || inference.cache.is_none() {
+                    let reason = if tasks.0.is_empty() {
+                        "No inference requests were active at handoff."
+                    } else {
+                        "GPU checkpoint export is unavailable for this inference runtime."
+                    };
+                    Phase::start(&inference.reports, "gpu_export", "Save GPU checkpoint", None, None)
+                        .await.skipped(reason.into()).await;
                     reports.send(Report::Handoff { gpu: None }).await?;
                     return Ok(());
                 }

@@ -17,8 +17,8 @@ use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
 use inferic_protocol::{
-    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, PendingFrame,
-    Report, WORKER_MESSAGE_LIMIT,
+    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
+    PendingFrame, Report, WORKER_MESSAGE_LIMIT,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -67,11 +67,11 @@ impl SlotReports {
         }
     }
 
-    fn disconnected(&self) {
+    fn disconnected(&self, reason: String) {
         match self {
             Self::Staging(reports) => reports.send(installer::StagingEvent::Disconnected),
             Self::Inference(reports) => {
-                let _ = reports.send(SlotEvent::Disconnected);
+                let _ = reports.send(SlotEvent::Disconnected(reason));
             }
         }
     }
@@ -79,8 +79,9 @@ impl SlotReports {
 
 pub(crate) enum SlotEvent {
     Connected(Arc<Worker>),
-    Disconnected,
+    Disconnected(String),
     Preempting,
+    Handoff(bool),
     Failed(String),
 }
 
@@ -353,6 +354,43 @@ pub(crate) async fn connect(
         .on_upgrade(move |socket| worker_socket(app, id, socket)))
 }
 
+pub(crate) async fn guest_exit(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(exit): Json<GuestExit>,
+) -> Result<StatusCode, ApiError> {
+    let staging = authorize_worker(&app, id, &headers)?;
+    if [&exit.result, &exit.code, &exit.status]
+        .iter()
+        .any(|value| {
+            value.is_empty()
+                || value.len() > 32
+                || !value
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        })
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid systemd exit status",
+        ));
+    }
+    if !staging {
+        record_spot(app.store.worker_log(
+            id,
+            "service",
+            &format!(
+                "systemd result {} · {} {}",
+                exit.result, exit.code, exit.status
+            ),
+            None,
+            None,
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
     let (events, staging) = {
         let mut slot = app.slot.lock().unwrap();
@@ -404,24 +442,33 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             let message = tokio::select! {
                 _ = ping.tick() => Message::Ping(Default::default()),
                 command = commands.recv() => {
-                    let Some(command) = command else { break; };
-                    let Ok(encoded) = serde_json::to_string(&command) else { break; };
+                    let Some(command) = command else { return None; };
+                    let Ok(encoded) = serde_json::to_string(&command) else {
+                        return Some("Gateway could not encode a worker command".into());
+                    };
                     Message::Text(encoded.into())
                 }
             };
             if sink.send(message).await.is_err() {
-                break;
+                return Some("Gateway could not write to the worker WebSocket".into());
             }
         }
     };
     let reader = async {
-        while let Ok(Some(Ok(message))) =
-            tokio::time::timeout(Duration::from_secs(35), source.next()).await
-        {
+        loop {
+            let message = match tokio::time::timeout(Duration::from_secs(35), source.next()).await {
+                Ok(Some(Ok(message))) => message,
+                Ok(Some(Err(error))) => {
+                    tracing::warn!(worker = %id, %error, "worker WebSocket read failed");
+                    return Some("Gateway could not read from the worker WebSocket".into());
+                }
+                Ok(None) => return Some("Worker WebSocket ended without a close frame".into()),
+                Err(_) => return Some("Worker WebSocket sent no frames for 35 seconds".into()),
+            };
             match message {
                 Message::Text(message) => {
                     let Ok(report) = serde_json::from_str::<Report>(&message) else {
-                        break;
+                        return Some("Worker sent an invalid WebSocket report".into());
                     };
                     match report {
                         Report::Resources { sample } if !staging => {
@@ -437,7 +484,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                     "worker context window differs from the configured profile"
                                         .into(),
                                 );
-                                break;
+                                return None;
                             }
                         }
                         Report::Phase {
@@ -476,13 +523,15 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             SlotReports::Staging(reports) => {
                                 reports.send(installer::StagingEvent::Published)
                             }
-                            SlotReports::Inference(_) => break,
+                            SlotReports::Inference(_) => {
+                                return Some("Inference worker sent a staging report".into());
+                            }
                         },
                         Report::Failed {
                             id: None, message, ..
                         } => {
                             events.failed(message);
-                            break;
+                            return None;
                         }
                         Report::Failed {
                             id: Some(id),
@@ -518,7 +567,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             }
                         }
                         Report::Handoff { gpu } if !staging => {
-                            if let Some(gpu) = gpu.filter(|snapshot| snapshot.worker == id) {
+                            let gpu = gpu.filter(|snapshot| snapshot.worker == id);
+                            let saved = gpu.is_some();
+                            if let Some(gpu) = gpu {
                                 let active: Vec<_> =
                                     worker.pending.lock().unwrap().keys().copied().collect();
                                 let gpu = Arc::new(gpu);
@@ -544,19 +595,36 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                     }
                                 }
                             }
-                            break;
+                            if let SlotReports::Inference(reports) = &events {
+                                let _ = reports.send(SlotEvent::Handoff(saved));
+                            }
+                            return None;
                         }
-                        _ => break,
+                        _ => return Some("Worker sent a report unexpected for its mode".into()),
                     }
                 }
-                Message::Close(_) => break,
+                Message::Close(frame) => {
+                    return Some(match frame {
+                        Some(frame) => format!("Worker WebSocket closed with code {}", frame.code),
+                        None => "Worker WebSocket closed without a status code".into(),
+                    });
+                }
                 _ => {}
             }
         }
     };
-    tokio::select! { _ = writer => {}, _ = reader => {}, _ = events.closed() => {} }
+    let disconnect = tokio::select! {
+        reason = writer => reason,
+        reason = reader => reason,
+        _ = events.closed() => None,
+    };
     app.metrics.worker_disconnected(id);
-    worker.pending.lock().unwrap().clear();
+    let pending = {
+        let mut pending = worker.pending.lock().unwrap();
+        let count = pending.len();
+        pending.clear();
+        count
+    };
     {
         let mut registry = app.checkpoint_keys.lock().unwrap();
         if !registry.values().any(|state| state.snapshots.contains(&id))
@@ -573,7 +641,18 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             false
         }
     });
-    events.disconnected();
+    if let Some(reason) = disconnect {
+        if !staging {
+            record_spot(app.store.worker_log(
+                id,
+                "connection",
+                &format!("{reason} · {pending} requests assigned at disconnect"),
+                None,
+                None,
+            ));
+        }
+        events.disconnected(reason);
+    }
 }
 
 pub(crate) async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {

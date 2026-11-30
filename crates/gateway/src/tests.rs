@@ -808,7 +808,7 @@ impl LoopbackWorker {
         self.socket.close(None).await.unwrap();
         assert!(matches!(
             self.events.recv().await,
-            Some(SlotEvent::Disconnected)
+            Some(SlotEvent::Disconnected(_))
         ));
     }
 }
@@ -1073,6 +1073,33 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         .worker_phase(id, phase("runtime", Done, transfer(100)))
         .unwrap();
     app.store.worker_ready(id, 4300).unwrap();
+    let (reports, _events) = mpsc::unbounded_channel();
+    *app.slot.lock().unwrap() = Some(Slot {
+        record,
+        token: "worker-fixture".into(),
+        reports: SlotReports::Inference(reports),
+        connected: true,
+    });
+    let exit_report = |token: &str, status: &str| {
+        Request::post(format!("/worker/{id}/exit"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"result":"oom-kill", "code":"killed", "status": status}).to_string(),
+            ))
+            .unwrap()
+    };
+    for (token, status, expected) in [
+        ("other-worker", "KILL", StatusCode::UNAUTHORIZED),
+        ("worker-fixture", "invalid status", StatusCode::BAD_REQUEST),
+        ("worker-fixture", "KILL", StatusCode::NO_CONTENT),
+    ] {
+        let response = public_router(app.clone())
+            .oneshot(exit_report(token, status))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
     app.store
         .worker_releasing(id, "Nebius stopped the instance", true)
         .unwrap();
@@ -1123,8 +1150,18 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     assert_eq!(phases[2]["status"], "failed");
     assert_eq!(phases[2]["transfer"]["bytes"], 75);
     assert_eq!(phases[3]["status"], "done");
+    assert_eq!(phases[4]["status"], "interrupted");
     assert_eq!(phases[5]["status"], "done");
     let entries = body["entries"].as_array().unwrap();
+    let service: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["level"] == "service")
+        .collect();
+    assert_eq!(service.len(), 1);
+    assert_eq!(
+        service[0]["message"],
+        "systemd result oom-kill · killed KILL"
+    );
     assert_eq!(
         entries.last().unwrap()["message"],
         "Nebius resources released"

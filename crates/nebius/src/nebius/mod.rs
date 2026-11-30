@@ -1,16 +1,14 @@
 mod auth;
 mod diagnostics;
 mod install;
+mod inventory;
+pub use inventory::WORKER_PLATFORMS;
 pub mod market;
 mod wire;
 pub use diagnostics::Diagnostic;
 use diagnostics::{CREATE_POLICY, CREATE_VM, safe_reference};
 
-use std::{
-    collections::{HashMap, HashSet},
-    sync::Arc,
-    time::Duration,
-};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 
 use prost::Message;
 use tonic::codegen::http::uri::PathAndQuery;
@@ -23,10 +21,12 @@ use tonic::{
 use tonic_prost::ProstCodec;
 use uuid::Uuid;
 
-use crate::provider::{
-    Error, Instance, InstanceRequest, Launch, Offer, Provider, Request, Settings, Status,
-};
+use crate::{Error, Settings};
 pub use auth::{Credentials, generate_key_pair, id_has_prefix};
+use inferic_provider::{
+    ComputeProject, Instance, InstanceRequest, Inventory, Launch, Offer, Placement, Provider,
+    Request, Status,
+};
 use wire::*;
 
 const COMPUTE: &str = "https://compute.api.nebius.cloud";
@@ -99,31 +99,6 @@ impl Nebius {
 
     pub fn project_id(&self) -> &str {
         &self.settings.project_id
-    }
-
-    pub fn preferred_gpu(&self) -> Option<crate::provider::GpuPreference> {
-        self.settings.preferred_gpu
-    }
-
-    pub fn max_gpu_hour_cents(&self) -> u32 {
-        self.settings.max_gpu_hour_cents
-    }
-
-    pub async fn subnet_in_project(&self, subnet_id: &str) -> Result<bool, Error> {
-        let subnet: Resource<Empty> = self
-            .rpc(
-                &channel(VPC)?,
-                "/nebius.vpc.v1.SubnetService/Get",
-                Id {
-                    id: subnet_id.to_owned(),
-                },
-                true,
-                None,
-            )
-            .await?;
-        Ok(subnet
-            .metadata
-            .is_some_and(|metadata| metadata.parent_id == self.settings.project_id))
     }
 
     pub async fn subnets(&self) -> Result<Vec<NebiusSubnet>, Error> {
@@ -387,44 +362,13 @@ impl Nebius {
         Ok(projects)
     }
 
-    pub async fn connection(&self) -> Result<(Vec<NebiusProject>, Vec<Offer>), Error> {
-        let projects = self.projects().await?;
-        let prices = market::current().await?;
-        let mut offers = Vec::new();
-        for project in projects.iter().filter(|project| project.enabled) {
-            match self
-                .project_offers(&project.id, &project.region, &prices)
-                .await
-            {
-                Ok(items) => offers.extend(items),
-                Err(error)
-                    if project.id != self.settings.project_id
-                        && matches!(error, Error::Access | Error::Missing) => {}
-                Err(Error::Nebius(error))
-                    if project.id != self.settings.project_id
-                        && matches!(error.code(), Code::PermissionDenied | Code::NotFound) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        offers.sort_by_key(|offer| {
-            offer
-                .gpu_hour_microusd
-                .saturating_mul(u64::from(offer.count))
-        });
-        Ok((projects, offers))
-    }
-
     /// Check the exact project, GPU and preset used by the launch.
     pub async fn validate_launch_offer(
         &self,
         launch: &Launch,
         minimum_vram_gb: u32,
     ) -> Result<Offer, Error> {
-        if launch
-            .project_id
-            .as_deref()
-            .is_some_and(|project| project != self.project_id())
-        {
+        if launch.project_id != self.project_id() {
             return Err(Error::Invalid);
         }
         if self
@@ -516,7 +460,7 @@ impl Nebius {
                     vram_gb_per_gpu: spec.gpu_memory_gigabytes as u32,
                     gpu_hour_microusd: *price,
                 };
-                if offer.allowed_by(&self.settings) {
+                if self.settings.allows(&offer) {
                     results.push(offer);
                 }
             }
@@ -711,18 +655,6 @@ impl Nebius {
             .collect())
     }
 
-    pub async fn historical_stop(
-        &self,
-        id: &str,
-        since: i64,
-    ) -> Result<Option<(i64, String)>, Error> {
-        if !id_has_prefix(id, "computeinstance-") {
-            return Err(Error::Invalid);
-        }
-        let operations = self.resource_operations(id).await?;
-        Ok(lifecycle_evidence(&operations).filter(|(at, _)| *at >= since))
-    }
-
     async fn maintenance_reason(&self, instance_id: &str, event_id: &str) -> Option<&'static str> {
         if !id_has_prefix(event_id, "computemaintenance-") {
             return None;
@@ -806,12 +738,7 @@ impl Nebius {
     }
 
     async fn create(&self, request: &InstanceRequest) -> Result<Instance, Error> {
-        if request
-            .launch
-            .project_id
-            .as_deref()
-            .is_some_and(|project| project != self.project_id())
-        {
+        if request.launch.project_id != self.project_id() {
             return Err(Error::Invalid);
         }
         let id = request.id;
@@ -991,43 +918,6 @@ impl Nebius {
                 .await;
         }
         Ok(true)
-    }
-
-    async fn tagged(&self) -> Result<Vec<Uuid>, Error> {
-        let vms: Vec<Vm> = self
-            .list(
-                &self.compute,
-                "/nebius.compute.v1.InstanceService/List",
-                &self.settings.project_id,
-            )
-            .await?;
-        let disks: Vec<Resource<DiskSpec>> = self
-            .list(
-                &self.compute,
-                "/nebius.compute.v1.DiskService/List",
-                &self.settings.project_id,
-            )
-            .await?;
-        let policies: Vec<Resource<PricingSpec>> = self
-            .list(
-                &self.pricing,
-                "/nebius.billing.v1.PricingPolicyService/List",
-                &self.settings.project_id,
-            )
-            .await?;
-        Ok(vms
-            .into_iter()
-            .filter_map(|resource| resource.metadata)
-            .chain(disks.into_iter().filter_map(|resource| resource.metadata))
-            .chain(
-                policies
-                    .into_iter()
-                    .filter_map(|resource| resource.metadata),
-            )
-            .filter_map(|metadata| self.own_id(&metadata))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect())
     }
 }
 
@@ -1218,20 +1108,72 @@ fn price_microusd(price: &str) -> Option<u64> {
 }
 
 impl Provider for Nebius {
-    fn list_offers(&self) -> Request<'_, Vec<Offer>> {
-        Box::pin(async { self.connection().await.map(|(_, offers)| offers) })
+    fn name(&self) -> &'static str {
+        "Nebius"
     }
-    fn create_instance<'a>(&'a self, request: &'a InstanceRequest) -> Request<'a, Instance> {
-        Box::pin(self.create(request))
+
+    fn inventory(&self, minimum_vram_gb: u32) -> Request<'_, Inventory> {
+        Box::pin(self.scan_inventory(minimum_vram_gb))
     }
+
+    fn project(&self, id: &str) -> anyhow::Result<Box<dyn ComputeProject>> {
+        Ok(Box::new(self.clone().with_project(id)?))
+    }
+}
+
+impl ComputeProject for Nebius {
+    fn plan_worker<'a>(&'a self, placement: &'a Placement) -> Request<'a, Option<Launch>> {
+        Box::pin(async move {
+            let offer = &placement.offer;
+            anyhow::ensure!(offer.project_id == self.project_id(), Error::Invalid);
+            let image = self.runtime_image(&offer.region, &offer.platform).await?;
+            Ok(image.map(|image_id| Launch {
+                project_id: offer.project_id.clone(),
+                platform: offer.platform.clone(),
+                preset: offer.preset.clone(),
+                subnet_id: placement.subnet_id.clone(),
+                image_id,
+            }))
+        })
+    }
+
+    fn plan_staging(&self) -> Request<'_, Launch> {
+        Box::pin(async {
+            use anyhow::Context;
+            let subnet = self
+                .subnets()
+                .await?
+                .into_iter()
+                .next()
+                .context("bucket project has no subnet for the staging VM")?;
+            Ok(self.cpu_launch(subnet.id).await?)
+        })
+    }
+
+    fn prepare_artifact_bucket<'a>(&'a self, name: &'a str) -> Request<'a, ()> {
+        Box::pin(async move { Ok(self.ensure_bucket(name).await?) })
+    }
+
+    fn start_staging<'a>(&'a self, request: &'a InstanceRequest) -> Request<'a, ()> {
+        Box::pin(async move {
+            anyhow::ensure!(
+                request.launch.project_id == self.project_id(),
+                Error::Invalid
+            );
+            Ok(self.create_cpu(request).await?)
+        })
+    }
+
+    fn start_worker<'a>(&'a self, request: &'a InstanceRequest) -> Request<'a, Instance> {
+        Box::pin(async move { Ok(self.create(request).await?) })
+    }
+
     fn get_instance(&self, id: Uuid) -> Request<'_, Option<Instance>> {
-        Box::pin(self.vm(id))
+        Box::pin(async move { Ok(self.vm(id).await?) })
     }
+
     fn terminate_instance(&self, id: Uuid) -> Request<'_, bool> {
-        Box::pin(self.terminate(id))
-    }
-    fn list_tagged_instances(&self) -> Request<'_, Vec<Uuid>> {
-        Box::pin(self.tagged())
+        Box::pin(async move { Ok(self.terminate(id).await?) })
     }
 }
 

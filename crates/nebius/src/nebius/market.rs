@@ -3,7 +3,7 @@ use tonic::{Request, client::Grpc, codec::CompressionEncoding, codegen::http::ur
 use tonic_prost::ProstCodec;
 
 use super::{PRICING, channel, price_microusd, wire::*};
-use crate::provider::Error;
+use crate::Error;
 
 #[derive(Debug)]
 pub struct Price {

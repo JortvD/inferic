@@ -1,6 +1,6 @@
 use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud, protocol::StageStep};
 use anyhow::{Context, Result, anyhow, ensure};
-use inferic_nebius::provider::{InstanceRequest, Launch, Offer, Provider, Status};
+use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -32,7 +32,7 @@ pub async fn install(app: Shared, input: cloud::Install) -> Result<()> {
     }
     crate::require_worker_binary().await?;
     let cloud = Arc::new(cloud::Cloud::connect(app.owner, input.clone()).await?);
-    let (_, projects) = cloud.offers().await?;
+    let projects = cloud.inventory().await?.projects;
     app.store.seal(&app.encryption_key, "provider", &input)?;
     app.status.lock().unwrap().projects = projects;
     *app.installed.lock().await = Some(cloud);
@@ -59,8 +59,8 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
     if let Some(config) = pending_startup.take() {
         state(app, "connecting", None);
         let cloud = Arc::new(cloud::Cloud::connect(app.owner, config).await?);
-        if let Ok((_, projects)) = cloud.offers().await {
-            app.status.lock().unwrap().projects = projects;
+        if let Ok(inventory) = cloud.inventory().await {
+            app.status.lock().unwrap().projects = inventory.projects;
         }
         *app.installed.lock().await = Some(cloud);
         if app.manifest.lock().unwrap().is_none() {
@@ -119,9 +119,9 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
     }
     crate::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
-    let (offers, statuses) = cloud.offers().await?;
-    app.status.lock().unwrap().projects = statuses;
-    if offers.is_empty() {
+    let inventory = cloud.inventory().await?;
+    app.status.lock().unwrap().projects = inventory.projects;
+    if inventory.placements.is_empty() {
         state(
             app,
             "waiting_for_capacity",
@@ -129,37 +129,38 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         );
     }
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
-    for (offer, subnet_id) in offers {
+    for candidate in inventory.placements {
         if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
             break;
         }
-        let provider = cloud.provider.clone().with_project(&offer.project_id)?;
+        let offer = &candidate.offer;
+        let project = cloud.provider.project(&offer.project_id)?;
         let placement = format!("{} · {}", offer.project_id, offer.gpu);
-        let image_id = match provider.runtime_image(&offer.region, &offer.platform).await {
-            Ok(Some(image)) => image,
+        let launch = match project.plan_worker(&candidate).await {
+            Ok(Some(launch)) => launch,
             result => {
                 record_attempt(
                     app,
                     &placement,
                     match result {
-                        Err(ref error) => error.to_string(),
+                        Err(ref error) => format!("{error:#}"),
                         _ => "no compatible CUDA image".into(),
                     },
                 );
                 continue;
             }
         };
-        let launch = Launch {
-            project_id: Some(offer.project_id.clone()),
-            platform: offer.platform.clone(),
-            preset: offer.preset.clone(),
-            subnet_id,
-            image_id,
-        };
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
-        let (record, request, events) = open_slot(app, &offer.project_id, Some(&offer), launch)?;
-        let result = run_gpu(app, &provider, request, events).await;
+        let (record, request, events) = open_slot(app, &offer.project_id, Some(offer), launch)?;
+        let result = run_gpu(
+            app,
+            project.as_ref(),
+            cloud.provider.name(),
+            request,
+            events,
+        )
+        .await;
         let served = app.status.lock().unwrap().state == "ready";
         let outcome = match &result {
             Ok(reason) => (*reason).to_owned(),
@@ -243,10 +244,10 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
         ));
     }
     state(app, "cleaning_up", None);
-    let provider = cloud.provider.clone().with_project(&record.project)?;
+    let project = cloud.provider.project(&record.project)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        match provider.terminate_instance(record.id).await {
+        match project.terminate_instance(record.id).await {
             Ok(true) => {
                 if record.staging {
                     app.store.clear("slot")?;
@@ -257,7 +258,7 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
             }
             Ok(false) => {}
             Err(error) if Instant::now() < deadline => {
-                tracing::warn!(project = record.project, %error, "Nebius cleanup will retry");
+                tracing::warn!(project = record.project, %error, "provider cleanup will retry");
             }
             Err(error) => {
                 if !record.staging {
@@ -277,12 +278,12 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
                 crate::record_spot(app.store.worker_log(
                     record.id,
                     "warning",
-                    "Nebius cleanup is still pending",
+                    "provider cleanup is still pending",
                     None,
                     None,
                 ));
             }
-            return Err(anyhow!("Nebius cleanup is still pending"));
+            return Err(anyhow!("provider cleanup is still pending"));
         }
         sleep(Duration::from_secs(3)).await;
     }
@@ -296,9 +297,9 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
     }
     state(app, "staging", None);
     crate::require_worker_binary().await?;
-    let provider = cloud.provider.clone().with_project(&cloud.bucket_project)?;
-    provider
-        .ensure_bucket(&cloud.bucket.name)
+    let project = cloud.provider.project(&cloud.bucket_project)?;
+    project
+        .prepare_artifact_bucket(&cloud.bucket.name)
         .await
         .with_context(|| {
             format!(
@@ -321,23 +322,24 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
         .lock()
         .unwrap()
         .staging_step(StageStep::StartVm, None);
-    let subnet = provider
-        .subnets()
-        .await?
-        .into_iter()
-        .next()
-        .context("bucket project has no subnet for the staging VM")?;
-    let launch = provider
-        .cpu_launch(subnet.id)
+    let launch = project
+        .plan_staging()
         .await
         .context("find a CPU preset for staging")?;
     let (record, request, mut events) = open_slot(app, &cloud.bucket_project, None, launch)?;
     let result = async {
-        provider
-            .create_cpu(&request)
+        project
+            .start_staging(&request)
             .await
             .context("start the staging VM")?;
-        wait_for_staging_worker(app, &provider, record.id, &mut events).await?;
+        wait_for_staging_worker(
+            app,
+            project.as_ref(),
+            cloud.provider.name(),
+            record.id,
+            &mut events,
+        )
+        .await?;
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
             match tokio::time::timeout_at(deadline, events.recv())
@@ -395,7 +397,8 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
 
 async fn wait_for_staging_worker(
     app: &Shared,
-    provider: &crate::nebius::Nebius,
+    project: &dyn ComputeProject,
+    provider_name: &str,
     id: Uuid,
     events: &mut mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<()> {
@@ -409,13 +412,13 @@ async fn wait_for_staging_worker(
                     _ => return Err(anyhow!("staging worker connection closed before bootstrap finished")),
                 },
                 _ = poll.tick() => {
-                    if let Ok(Some(instance)) = provider.get_instance(id).await
+                    if let Ok(Some(instance)) = project.get_instance(id).await
                         && matches!(instance.status, Status::ProvisioningFailed | Status::RuntimeError | Status::Stopped)
                     {
                         return Err(anyhow!(
-                            "Nebius staging VM {} stopped during provisioning. {}",
+                            "{provider_name} staging VM {} stopped during provisioning. {}",
                             instance.id,
-                            instance.diagnostic.as_deref().unwrap_or("Check the instance in Nebius Compute for its final status.")
+                            instance.diagnostic.as_deref().unwrap_or("Check the instance in the provider console for its final status.")
                         ));
                     }
                 }
@@ -425,7 +428,7 @@ async fn wait_for_staging_worker(
     match tokio::time::timeout(Duration::from_secs(240), wait).await {
         Ok(result) => result,
         Err(_) => {
-            let instance = provider.get_instance(id).await.ok().flatten();
+            let instance = project.get_instance(id).await.ok().flatten();
             let label = instance
                 .as_ref()
                 .map_or("".into(), |vm| format!(" {}", vm.id));
@@ -441,7 +444,7 @@ async fn wait_for_staging_worker(
                 "The gateway received no authorized worker download. Check the VM serial log for cloud-init errors and verify the subnet has outbound HTTPS."
             };
             Err(anyhow!(
-                "Nebius staging VM{label} did not connect to {} within 4 minutes. {detail}",
+                "{provider_name} staging VM{label} did not connect to {} within 4 minutes. {detail}",
                 app.origin
             ))
         }
@@ -490,23 +493,24 @@ fn save_manifest(app: &Shared, manifest: Value) -> Result<()> {
 
 async fn run_gpu(
     app: &Shared,
-    provider: &crate::nebius::Nebius,
+    project: &dyn ComputeProject,
+    provider_name: &str,
     request: InstanceRequest,
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<&'static str> {
     let began = Instant::now();
     let allocation_deadline = began + Duration::from_secs(60);
     let boot_deadline = began + Duration::from_secs(540);
-    let instance = tokio::time::timeout_at(allocation_deadline, provider.create_instance(&request))
+    let instance = tokio::time::timeout_at(allocation_deadline, project.start_worker(&request))
         .await
-        .context("Nebius did not allocate within 60 seconds")??;
+        .context("{provider_name} did not allocate within 60 seconds")??;
     crate::record_spot(app.store.worker_allocated_id(request.id, &instance.id));
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
         instance
             .diagnostic
-            .unwrap_or_else(|| "Nebius rejected the launch".into())
+            .unwrap_or_else(|| format!("{provider_name} rejected the launch"))
     );
     let mut allocated = false;
     let mut ready = false;
@@ -528,7 +532,7 @@ async fn run_gpu(
                 Some(SlotEvent::Staged | SlotEvent::StagingWorkerConnected) => return Err(anyhow!("unexpected artifact staging report")),
             },
             _ = poll.tick() => {
-                if let Ok(Some(instance)) = provider.get_instance(request.id).await {
+                if let Ok(Some(instance)) = project.get_instance(request.id).await {
                     match instance.status {
                         Status::Ready if !allocated => {
                             allocated = true;
@@ -538,7 +542,7 @@ async fn run_gpu(
                             state(app, "booting", None);
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
-                            return Err(anyhow!(instance.diagnostic.unwrap_or_else(|| "Nebius worker stopped".into())));
+                            return Err(anyhow!(instance.diagnostic.unwrap_or_else(|| format!("{provider_name} worker stopped"))));
                         }
                         _ => {}
                     }
@@ -549,7 +553,7 @@ async fn run_gpu(
         }
         ensure!(
             allocated || Instant::now() < allocation_deadline,
-            "Nebius did not allocate within 60 seconds"
+            "{provider_name} did not allocate within 60 seconds"
         );
         ensure!(
             ready || Instant::now() < boot_deadline,

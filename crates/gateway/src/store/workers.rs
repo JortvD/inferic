@@ -1,6 +1,6 @@
 use super::{Store, now};
 use anyhow::Result;
-use inferic_nebius::provider::Offer;
+use inferic_provider::Offer;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use uuid::Uuid;

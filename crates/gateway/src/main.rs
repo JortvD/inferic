@@ -19,7 +19,6 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_installer::{self as cloud, signing};
-use inferic_nebius::nebius;
 use inferic_protocol as protocol;
 use protocol::{Command, Report, StageStep, Transfer};
 use serde::{Deserialize, Serialize};
@@ -101,7 +100,7 @@ enum WorkerEvent {
 struct Dashboard {
     state: String,
     detail: Option<String>,
-    projects: Vec<cloud::ProjectOffer>,
+    projects: Vec<inferic_provider::ProjectStatus>,
     placement: Option<Value>,
     attempts: Vec<String>,
     phases: Vec<Value>,

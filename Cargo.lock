@@ -1061,8 +1061,8 @@ dependencies = [
  "futures",
  "inferic-artifacts",
  "inferic-installer",
- "inferic-nebius",
  "inferic-protocol",
+ "inferic-provider",
  "reqwest",
  "rusqlite",
  "serde",
@@ -1084,11 +1084,11 @@ name = "inferic-installer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "futures",
  "hex",
  "hmac",
  "inferic-artifacts",
  "inferic-nebius",
+ "inferic-provider",
  "reqwest",
  "serde",
  "serde_json",
@@ -1103,6 +1103,9 @@ dependencies = [
 name = "inferic-nebius"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "futures",
+ "inferic-provider",
  "jsonwebtoken",
  "prost",
  "reqwest",
@@ -1126,6 +1129,15 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "inferic-provider"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
  "uuid",
 ]
 

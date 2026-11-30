@@ -1,14 +1,15 @@
 pub mod signing;
 
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, stream};
 use inferic_artifacts as artifacts;
 use inferic_nebius::{
+    Settings,
     nebius::{self, Nebius, NebiusProject},
-    provider::{Offer, Settings},
 };
+use inferic_provider::{Inventory, Placement, Provider};
 use serde::{Deserialize, Serialize};
 use signing::Bucket;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -23,28 +24,13 @@ pub struct Install {
 }
 
 pub struct Cloud {
-    pub provider: Nebius,
+    pub provider: Arc<dyn Provider>,
     pub bucket: Bucket,
     pub bucket_project: String,
     pub s3_access_key: String,
     pub s3_secret_key: zeroize::Zeroizing<String>,
 }
 
-#[derive(Clone, Serialize)]
-pub struct ProjectOffer {
-    pub project: String,
-    pub region: String,
-    pub quote: Option<u64>,
-    pub gpu: Option<String>,
-    pub diagnostic: Option<String>,
-}
-
-pub const PLATFORMS: &[&str] = &[
-    "gpu-h200-sxm",
-    "gpu-h100-sxm",
-    "gpu-rtx6000",
-    "gpu-rtx6000-a",
-];
 pub const MINIMUM_VRAM_GB: u32 = 80;
 pub const BOOT_DISK_GIB: i64 = 256;
 pub const CONTEXT_LIMIT: u32 = 65_536;
@@ -72,13 +58,12 @@ fn client(owner: Uuid, anchor: String, cap: u32, credentials: &str) -> Result<Ne
         Settings {
             project_id: anchor,
             allowed_regions: Vec::new(),
-            allowed_platforms: PLATFORMS
+            allowed_platforms: nebius::WORKER_PLATFORMS
                 .iter()
                 .map(|platform| (*platform).into())
                 .collect(),
             excluded_projects: Vec::new(),
             max_gpu_hour_cents: cap,
-            preferred_gpu: None,
         },
         credentials,
     )?)
@@ -139,7 +124,7 @@ impl Cloud {
             "invalid bucket region"
         );
         Ok(Self {
-            provider,
+            provider: Arc::new(provider),
             bucket: Bucket {
                 name: format!("inferic-{}", owner.simple()),
                 region,
@@ -150,98 +135,11 @@ impl Cloud {
         })
     }
 
-    pub async fn offers(&self) -> Result<(Vec<(Offer, String)>, Vec<ProjectOffer>)> {
-        let (projects, prices) =
-            tokio::try_join!(self.provider.projects(), nebius::market::current())?;
-        let cap = u64::from(self.provider.max_gpu_hour_cents()) * 10_000;
-        let mut checks = stream::iter(projects)
-            .map(|project| {
-                let prices = &prices;
-                async move {
-                    let quote = prices
-                        .iter()
-                        .filter(|price| {
-                            price.region == project.region
-                                && PLATFORMS.contains(&price.platform.as_str())
-                                && price.microusd > 0
-                        })
-                        .min_by_key(|price| (price.microusd, price.platform.as_str()));
-                    let mut status = ProjectOffer {
-                        project: project.id.clone(),
-                        region: project.region.clone(),
-                        quote: quote.map(|price| price.microusd),
-                        gpu: quote.map(|price| price.gpu.clone()),
-                        diagnostic: None,
-                    };
-                    let result = async {
-                        let quote = quote.context("no current quote for a supported spot GPU")?;
-                        ensure!(
-                            quote.microusd <= cap,
-                            "all supported spot quotes exceed the hourly cap"
-                        );
-                        let scoped = self.provider.clone().with_project(&project.id)?;
-                        let (offers, subnets) = tokio::try_join!(
-                            scoped.project_offers(&project.id, &project.region, prices),
-                            scoped.subnets()
-                        )?;
-                        let subnet = subnets.first().context("no usable subnet")?.id.clone();
-                        let mut offers = offers
-                            .into_iter()
-                            .filter(eligible_offer)
-                            .map(|offer| (offer, subnet.clone()))
-                            .collect::<Vec<_>>();
-                        ensure!(
-                            !offers.is_empty(),
-                            "no compatible single-GPU spot preset under the hourly cap"
-                        );
-                        rank(&mut offers);
-                        Ok::<_, anyhow::Error>(offers)
-                    }
-                    .await;
-                    let offers = match result {
-                        Ok(offers) => {
-                            let (best, _) = &offers[0];
-                            status.quote = Some(best.gpu_hour_microusd);
-                            status.gpu = Some(best.gpu.clone());
-                            offers
-                        }
-                        Err(error) => {
-                            status.diagnostic = Some(error.to_string());
-                            Vec::new()
-                        }
-                    };
-                    (status, offers)
-                }
-            })
-            .buffer_unordered(8);
-        let mut eligible = Vec::new();
-        let mut statuses = Vec::new();
-        while let Some((status, offers)) = checks.next().await {
-            statuses.push(status);
-            eligible.extend(offers);
-        }
-        statuses.sort_unstable_by(|a, b| a.project.cmp(&b.project));
-        rank(&mut eligible);
-        Ok((eligible, statuses))
+    pub async fn inventory(&self) -> Result<Inventory> {
+        let mut inventory = self.provider.inventory(MINIMUM_VRAM_GB).await?;
+        Placement::rank(&mut inventory.placements);
+        Ok(inventory)
     }
-}
-
-pub fn eligible_offer(offer: &Offer) -> bool {
-    PLATFORMS.contains(&offer.platform.as_str())
-        && offer.count == 1
-        && offer.vram_gb_per_gpu >= MINIMUM_VRAM_GB
-        && offer.gpu_hour_microusd > 0
-}
-
-pub fn rank(offers: &mut [(Offer, String)]) {
-    offers.sort_by(|(a, _), (b, _)| {
-        (a.gpu_hour_microusd, &a.project_id, &a.platform, &a.preset).cmp(&(
-            b.gpu_hour_microusd,
-            &b.project_id,
-            &b.platform,
-            &b.preset,
-        ))
-    });
 }
 
 pub fn user_data(origin: &str, id: Uuid, token: &str, mode: &str) -> String {

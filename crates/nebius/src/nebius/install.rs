@@ -120,7 +120,7 @@ impl Nebius {
                         && id_has_prefix(&metadata.id, "computeimage-")
                     {
                         return Ok(Launch {
-                            project_id: Some(self.project_id().into()),
+                            project_id: self.project_id().into(),
                             platform: platform.clone(),
                             preset: preset.clone(),
                             subnet_id: subnet,

@@ -194,10 +194,6 @@ impl Diagnostic {
                         | Code::Unimplemented
                 ))
     }
-
-    pub(super) fn code(&self) -> Code {
-        self.code
-    }
 }
 
 impl fmt::Display for Diagnostic {

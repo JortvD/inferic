@@ -5,11 +5,11 @@ edition.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-futures.workspace = true
 hex.workspace = true
 hmac.workspace = true
 inferic-artifacts.workspace = true
 inferic-nebius.workspace = true
+inferic-provider.workspace = true
 
 serde.workspace = true
 serde_json.workspace = true

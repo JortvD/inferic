@@ -4,7 +4,7 @@ use time::OffsetDateTime;
 use tokio::sync::Mutex;
 use zeroize::Zeroizing;
 
-use crate::provider::Error;
+use crate::Error;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]

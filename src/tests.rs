@@ -703,3 +703,144 @@ async fn invalid_request_gets_openai_shaped_error() {
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"]["type"], "inferic_error");
 }
+
+#[tokio::test]
+async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
+    use inferic::provider::Offer;
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let id = Uuid::new_v4();
+    let record = SlotRecord {
+        id,
+        project: "project-example".into(),
+        staging: false,
+    };
+    let offer = Offer {
+        project_id: record.project.clone(),
+        region: "eu-north1".into(),
+        platform: "gpu-h100-sxm".into(),
+        preset: "1gpu-16vcpu-200gb".into(),
+        gpu: "NVIDIA H100".into(),
+        count: 1,
+        vram_gb_per_gpu: 80,
+        gpu_hour_microusd: 562_000,
+    };
+    app.store.start_spot_worker(id, &record, &offer).unwrap();
+    let stored_slot: SlotRecord = app.store.get("slot").unwrap().unwrap();
+    assert_eq!(stored_slot.id, id);
+    app.store
+        .worker_allocated_id(id, "computeinstance-test")
+        .unwrap();
+    app.store.worker_booting(id, 1500).unwrap();
+    app.store
+        .worker_log(id, "phase", "download artifacts", Some(2500), Some(10_000))
+        .unwrap();
+    app.store.worker_ready(id, 4300).unwrap();
+    app.store
+        .worker_releasing(id, "Nebius stopped the instance", true)
+        .unwrap();
+
+    let db = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    db.worker_releasing(id, "Gateway restarted while the worker was active", false)
+        .unwrap();
+    db.finish_spot_worker(id).unwrap();
+    db.finish_spot_worker(id).unwrap();
+    assert!(db.get::<SlotRecord>("slot").unwrap().is_none());
+
+    let request = |path: &str| {
+        Request::get(path)
+            .header("host", "127.0.0.1:8781")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let detail_path = format!("/api/workers/{id}");
+    assert_eq!(
+        public_router(app.clone())
+            .oneshot(request(&detail_path))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let admin = admin_router(app);
+    let response = admin.clone().oneshot(request(&detail_path)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["worker"]["state"], "failed");
+    assert_eq!(body["worker"]["outcome"], "Nebius stopped the instance");
+    assert_eq!(body["worker"]["instance_id"], "computeinstance-test");
+    assert_eq!(body["worker"]["ready_ms"], 4300);
+    assert_eq!(body["entries"][3]["bytes"], 10_000);
+    let entries = body["entries"].as_array().unwrap();
+    assert_eq!(
+        entries.last().unwrap()["message"],
+        "Nebius resources released"
+    );
+    assert_eq!(
+        entries
+            .iter()
+            .filter(|entry| entry["message"] == "Nebius resources released")
+            .count(),
+        1
+    );
+
+    let response = admin
+        .clone()
+        .oneshot(request("/api/workers"))
+        .await
+        .unwrap();
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(body["workers"][0]["id"], id.to_string());
+    assert_eq!(body["workers"][0]["offer"]["gpu_hour_microusd"], 562_000);
+    assert_eq!(
+        admin
+            .oneshot(request(&format!("/api/workers/{}", Uuid::new_v4())))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[test]
+fn spot_worker_history_paginates_without_repeating_rows() {
+    use inferic::provider::Offer;
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let offer = Offer {
+        project_id: "project-demo".into(),
+        region: "eu-west1".into(),
+        platform: "gpu-h200-sxm".into(),
+        preset: "1gpu".into(),
+        gpu: "H200".into(),
+        count: 1,
+        vram_gb_per_gpu: 141,
+        gpu_hour_microusd: 500_000,
+    };
+    let ids: Vec<_> = (0..21)
+        .map(|_| {
+            let id = Uuid::new_v4();
+            let slot = SlotRecord {
+                id,
+                project: offer.project_id.clone(),
+                staging: false,
+            };
+            app.store.start_spot_worker(id, &slot, &offer).unwrap();
+            app.store
+                .worker_releasing(id, "Idle timeout", false)
+                .unwrap();
+            app.store.finish_spot_worker(id).unwrap();
+            id.to_string()
+        })
+        .collect();
+    let first = serde_json::to_value(app.store.workers(None).unwrap()).unwrap();
+    assert_eq!(first["workers"].as_array().unwrap().len(), 20);
+    assert_eq!(first["workers"][0]["id"], ids[20]);
+    let next =
+        serde_json::to_value(app.store.workers(first["next_before"].as_i64()).unwrap()).unwrap();
+    assert_eq!(next["workers"].as_array().unwrap().len(), 1);
+    assert_eq!(next["workers"][0]["id"], ids[0]);
+    assert!(next["next_before"].is_null());
+}

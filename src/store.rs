@@ -1,3 +1,6 @@
+mod workers;
+pub use workers::{WorkerDetail, WorkerPage};
+
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
     aead::{Aead, OsRng, rand_core::RngCore},
@@ -41,6 +44,7 @@ impl Store {
               recovery_ms INTEGER, recoveries INTEGER NOT NULL DEFAULT 0, outcome TEXT
             );
         ")?;
+        db.execute_batch(workers::SCHEMA)?;
         db.execute(
             "UPDATE requests SET ended=? WHERE ended IS NULL",
             [now() as i64],

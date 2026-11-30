@@ -1,6 +1,6 @@
 use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud, protocol::StageStep};
 use anyhow::{Context, Result, anyhow, ensure};
-use inferic::provider::{InstanceRequest, Launch, Provider, Status};
+use inferic::provider::{InstanceRequest, Launch, Offer, Provider, Status};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -159,12 +159,20 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         };
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
-        let (record, request, events) = open_slot(app, &offer.project_id, false, launch)?;
+        let (record, request, events) = open_slot(app, &offer.project_id, Some(&offer), launch)?;
         let result = run_gpu(app, &provider, request, events).await;
         let served = app.status.lock().unwrap().state == "ready";
+        let outcome = match &result {
+            Ok(reason) => (*reason).to_owned(),
+            Err(error) => format!("{error:#}"),
+        };
+        crate::record_spot(
+            app.store
+                .worker_releasing(record.id, &outcome, result.is_err()),
+        );
         cleanup(app, &cloud, &record).await?;
         match result {
-            Ok(()) => break,
+            Ok(_) => break,
             Err(error) => record_attempt(app, &placement, error.to_string()),
         }
         if served {
@@ -177,13 +185,14 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
 fn open_slot(
     app: &Shared,
     project: &str,
-    staging: bool,
+    offer: Option<&Offer>,
     launch: Launch,
 ) -> Result<(
     SlotRecord,
     InstanceRequest,
     mpsc::UnboundedReceiver<SlotEvent>,
 )> {
+    let staging = offer.is_none();
     let id = Uuid::new_v4();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let record = SlotRecord {
@@ -191,7 +200,11 @@ fn open_slot(
         project: project.into(),
         staging,
     };
-    app.store.put("slot", &record)?;
+    if let Some(offer) = offer {
+        app.store.start_spot_worker(id, &record, offer)?;
+    } else {
+        app.store.put("slot", &record)?;
+    }
     let (reports, events) = mpsc::unbounded_channel();
     let cloud_init = cloud::user_data(
         &app.origin,
@@ -222,22 +235,55 @@ fn open_slot(
 async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Result<()> {
     app.ready.send_replace(None);
     app.slot.lock().unwrap().take();
+    if !record.staging {
+        crate::record_spot(app.store.worker_releasing(
+            record.id,
+            "Gateway restarted while the worker was active",
+            false,
+        ));
+    }
     state(app, "cleaning_up", None);
     let provider = cloud.provider.clone().with_project(&record.project)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         match provider.terminate_instance(record.id).await {
             Ok(true) => {
-                app.store.clear("slot")?;
+                if record.staging {
+                    app.store.clear("slot")?;
+                } else {
+                    app.store.finish_spot_worker(record.id)?;
+                }
                 return Ok(());
             }
             Ok(false) => {}
             Err(error) if Instant::now() < deadline => {
                 tracing::warn!(project = record.project, %error, "Nebius cleanup will retry");
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                if !record.staging {
+                    crate::record_spot(app.store.worker_log(
+                        record.id,
+                        "warning",
+                        &error.to_string(),
+                        None,
+                        None,
+                    ));
+                }
+                return Err(error.into());
+            }
         }
-        ensure!(Instant::now() < deadline, "Nebius cleanup is still pending");
+        if Instant::now() >= deadline {
+            if !record.staging {
+                crate::record_spot(app.store.worker_log(
+                    record.id,
+                    "warning",
+                    "Nebius cleanup is still pending",
+                    None,
+                    None,
+                ));
+            }
+            return Err(anyhow!("Nebius cleanup is still pending"));
+        }
         sleep(Duration::from_secs(3)).await;
     }
 }
@@ -280,7 +326,7 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
         .cpu_launch(subnet.id)
         .await
         .context("find a CPU preset for staging")?;
-    let (record, request, mut events) = open_slot(app, &cloud.bucket_project, true, launch)?;
+    let (record, request, mut events) = open_slot(app, &cloud.bucket_project, None, launch)?;
     let result = async {
         provider
             .create_cpu(&request)
@@ -378,13 +424,14 @@ async fn run_gpu(
     provider: &crate::nebius::Nebius,
     request: InstanceRequest,
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
-) -> Result<()> {
+) -> Result<&'static str> {
     let began = Instant::now();
     let allocation_deadline = began + Duration::from_secs(60);
     let boot_deadline = began + Duration::from_secs(540);
     let instance = tokio::time::timeout_at(allocation_deadline, provider.create_instance(&request))
         .await
         .context("Nebius did not allocate within 60 seconds")??;
+    crate::record_spot(app.store.worker_allocated_id(request.id, &instance.id));
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
@@ -404,6 +451,7 @@ async fn run_gpu(
                     ready = true;
                     idle_since = Instant::now();
                     app.ready.send_replace(Some(worker));
+                    crate::record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
                     state(app, "ready", None);
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
@@ -415,7 +463,9 @@ async fn run_gpu(
                     match instance.status {
                         Status::Ready if !allocated => {
                             allocated = true;
-                            app.status.lock().unwrap().phases.push(json!({"phase":"allocated","elapsed_ms":began.elapsed().as_millis()}));
+                            let elapsed_ms = began.elapsed().as_millis() as u64;
+                            app.status.lock().unwrap().phases.push(json!({"phase":"allocated","elapsed_ms":elapsed_ms}));
+                            crate::record_spot(app.store.worker_booting(request.id, elapsed_ms));
                             state(app, "booting", None);
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
@@ -439,11 +489,12 @@ async fn run_gpu(
         let demand = app.demand.load(Ordering::Acquire);
         if demand > 0 {
             idle_since = Instant::now();
-        } else if app.paused.load(Ordering::Acquire)
-            || !ready
-            || idle_since.elapsed() >= Duration::from_secs(*app.idle_secs.lock().unwrap())
-        {
-            return Ok(());
+        } else if app.paused.load(Ordering::Acquire) {
+            return Ok("Worker stopped by the operator");
+        } else if !ready {
+            return Ok("Requests ended before the worker was ready");
+        } else if idle_since.elapsed() >= Duration::from_secs(*app.idle_secs.lock().unwrap()) {
+            return Ok("Worker reached the idle timeout");
         }
     }
 }

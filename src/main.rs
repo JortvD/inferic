@@ -10,7 +10,7 @@ use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State, WebSocketUpgrade,
+        DefaultBodyLimit, Path, Query, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, StatusCode},
@@ -226,6 +226,10 @@ fn admin_router(app: Shared) -> Router {
         .route("/api/install/retry", post(retry_staging))
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/settings", post(settings))
+        .route("/api/workers", get(workers))
+        .route("/api/workers/{id}", get(worker_history))
+        .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
+        .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))
         .fallback_service(
             ServeDir::new(&web).not_found_service(ServeFile::new(format!("{web}/index.html"))),
         )
@@ -250,6 +254,35 @@ fn auth(headers: &HeaderMap, token: &str) -> bool {
         .and_then(|header| header.to_str().ok())
         .and_then(|header| header.strip_prefix("Bearer "))
         .is_some_and(|value| bool::from(value.as_bytes().ct_eq(token.as_bytes())))
+}
+
+#[derive(Deserialize)]
+struct WorkerHistoryQuery {
+    before: Option<i64>,
+}
+
+async fn workers(
+    State(app): State<Shared>,
+    Query(query): Query<WorkerHistoryQuery>,
+) -> Result<Json<store::WorkerPage>, ApiError> {
+    app.store.workers(query.before).map(Json).map_err(internal)
+}
+
+async fn worker_history(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<store::WorkerDetail>, ApiError> {
+    app.store
+        .worker(id)
+        .map_err(internal)?
+        .map(Json)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))
+}
+
+fn record_spot(result: Result<()>) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not record spot worker history");
+    }
 }
 
 async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
@@ -525,6 +558,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         pending: Mutex::new(HashMap::new()),
     });
     if !staging {
+        record_spot(app.store.worker_log(
+            id,
+            "info",
+            "Worker connected to the gateway",
+            None,
+            None,
+        ));
         let manifest = app.manifest.lock().unwrap().clone().unwrap_or_default();
         let _ = worker.send.send(Command::Artifacts { manifest });
     }
@@ -571,6 +611,15 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             elapsed_ms,
                             bytes,
                         } => {
+                            if !staging {
+                                record_spot(app.store.worker_log(
+                                    id,
+                                    "phase",
+                                    &phase.replace('_', " "),
+                                    Some(elapsed_ms),
+                                    bytes,
+                                ));
+                            }
                             let mut status = app.status.lock().unwrap();
                             if status.phases.len() == 64 {
                                 status.phases.remove(0);

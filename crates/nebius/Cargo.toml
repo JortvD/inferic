@@ -1,0 +1,21 @@
+[package]
+name = "inferic-nebius"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+jsonwebtoken.workspace = true
+prost.workspace = true
+reqwest.workspace = true
+rsa.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tonic.workspace = true
+tonic-prost.workspace = true
+utoipa.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

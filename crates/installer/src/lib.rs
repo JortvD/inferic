@@ -1,11 +1,14 @@
-use crate::artifacts::Bucket;
+pub mod signing;
+
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream};
-use inferic::{
+use inferic_artifacts as artifacts;
+use inferic_nebius::{
     nebius::{self, Nebius, NebiusProject},
     provider::{Offer, Settings},
 };
 use serde::{Deserialize, Serialize};
+use signing::Bucket;
 use uuid::Uuid;
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -254,13 +257,13 @@ cat > /opt/inferic/config.json <<'INFERIC_CONFIG'
 {}
 INFERIC_CONFIG
 status=0
-/opt/inferic/inferic worker || status=$?
+/opt/inferic/inferic || status=$?
 shutdown -h now
 exit "$status"
 "#,
         serde_json::json!({
-            "origin": origin, "id": id, "token": token, "mode": mode, "release": crate::artifacts::RELEASE,
-            "image": crate::artifacts::IMAGE, "model": crate::artifacts::MODEL, "revision": crate::artifacts::REVISION,
+            "origin": origin, "id": id, "token": token, "mode": mode, "release": artifacts::RELEASE,
+            "image": artifacts::IMAGE, "model": artifacts::MODEL, "revision": artifacts::REVISION,
             "context": CONTEXT_LIMIT,
         })
     );
@@ -293,7 +296,7 @@ mod tests {
         )
         .unwrap();
         assert!(script.starts_with("#!/bin/bash\n"));
-        assert!(script.contains("/opt/inferic/inferic worker"));
+        assert!(script.contains("/opt/inferic/inferic"));
         assert!(script.contains("Authorization: Bearer test-token"));
     }
 }

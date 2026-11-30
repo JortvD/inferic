@@ -1,11 +1,8 @@
-mod artifacts;
-mod cloud;
 mod gateway;
+mod journal;
 mod metrics;
-mod protocol;
 mod runtime;
 mod store;
-mod worker;
 
 use anyhow::{Context, Result, ensure};
 use axum::{
@@ -20,7 +17,10 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
-use inferic::nebius;
+use inferic_artifacts as artifacts;
+use inferic_installer::{self as cloud, signing};
+use inferic_nebius::nebius;
+use inferic_protocol as protocol;
 use protocol::{Command, Report, StageStep, Transfer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -134,9 +134,6 @@ impl Dashboard {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
-    if std::env::args().nth(1).as_deref() == Some("worker") {
-        return worker::run().await;
-    }
     let origin = env("INFERIC_ORIGIN", "https://inferic.jortvd.com");
     let origin = origin.trim_end_matches('/').to_owned();
     let authority = origin
@@ -163,7 +160,7 @@ async fn main() -> Result<()> {
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(300);
     let paused = store.get("paused")?.unwrap_or(false);
-    let manifest = artifacts::cached_manifest(&store)?;
+    let manifest = store::cached_manifest(&store)?;
     let install = store.unseal::<cloud::Install>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,
@@ -673,7 +670,7 @@ async fn sign_artifact(
     State(app): State<Shared>,
     Path(id): Path<Uuid>,
     headers: HeaderMap,
-    Json(request): Json<artifacts::SignRequest>,
+    Json(request): Json<signing::SignRequest>,
 ) -> Result<Response, ApiError> {
     let staging = authorize_worker(&app, id, &headers)?;
     let cloud = app
@@ -682,7 +679,7 @@ async fn sign_artifact(
         .await
         .clone()
         .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Nebius is unavailable"))?;
-    let url = artifacts::sign(
+    let url = signing::sign(
         &cloud.bucket,
         &cloud.s3_access_key,
         &cloud.s3_secret_key,
@@ -744,7 +741,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             Some(cloud) => serde_json::from_value(manifest.clone())
                 .map_err(anyhow::Error::from)
                 .and_then(|parsed| {
-                    artifacts::download_urls(
+                    signing::download_urls(
                         &cloud.bucket,
                         &cloud.s3_access_key,
                         &cloud.s3_secret_key,

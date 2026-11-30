@@ -1,6 +1,6 @@
 use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud, protocol::StageStep};
 use anyhow::{Context, Result, anyhow, ensure};
-use inferic::provider::{InstanceRequest, Launch, Offer, Provider, Status};
+use inferic_nebius::provider::{InstanceRequest, Launch, Offer, Provider, Status};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -449,11 +449,11 @@ async fn wait_for_staging_worker(
 }
 
 async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {
-    let url = artifacts::sign(
+    let url = cloud::signing::sign(
         &cloud.bucket,
         &cloud.s3_access_key,
         &cloud.s3_secret_key,
-        &artifacts::SignRequest {
+        &cloud::signing::SignRequest {
             method: "GET".into(),
             key: format!("{}/manifest.json", artifacts::RELEASE),
             query: Default::default(),

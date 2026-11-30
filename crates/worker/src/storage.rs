@@ -1,6 +1,6 @@
-use crate::artifacts::{Artifact, Manifest, PART_BYTES, StorageError};
 use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
+use inferic_artifacts::{Artifact, Manifest, PART_BYTES, StorageError};
 use reqwest::{Client, Method, Response, StatusCode, header};
 use serde::Deserialize;
 use serde_json::json;

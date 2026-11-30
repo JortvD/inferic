@@ -1,6 +1,6 @@
 use super::{Store, now};
 use anyhow::Result;
-use inferic::provider::Offer;
+use inferic_nebius::provider::Offer;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use uuid::Uuid;
@@ -86,8 +86,8 @@ impl Store {
             params![
                 id,
                 serde_json::to_string(offer)?,
-                crate::artifacts::MODEL,
-                crate::artifacts::REVISION,
+                inferic_artifacts::MODEL,
+                inferic_artifacts::REVISION,
                 now() as i64
             ],
         )?;

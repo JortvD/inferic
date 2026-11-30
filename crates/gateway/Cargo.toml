@@ -1,0 +1,36 @@
+[package]
+name = "inferic-gateway"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "inferic"
+path = "src/main.rs"
+
+[dependencies]
+aes-gcm.workspace = true
+anyhow.workspace = true
+axum.workspace = true
+base64.workspace = true
+futures.workspace = true
+inferic-artifacts.workspace = true
+inferic-installer.workspace = true
+inferic-nebius.workspace = true
+inferic-protocol.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tower-http.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+tokio-tungstenite.workspace = true
+tower = { version = "0.5.3", features = ["util"] }

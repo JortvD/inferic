@@ -2,12 +2,10 @@ use super::{
     Config,
     storage::{self, Storage, checked, retry},
 };
-use crate::{
-    artifacts::{Artifact, Manifest, RUNTIME_PATH},
-    protocol::{Report, StageStep, Transfer},
-};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
+use inferic_artifacts::{Artifact, Manifest, RUNTIME_PATH, valid_path};
+use inferic_protocol::{Report, StageStep, Transfer};
 use reqwest::Client;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -29,7 +27,7 @@ const ENGINE_NAME: &str = "inferic-engine";
 const FAST_COMPILATION: &str = r#"{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
 const COMPILED: &str =
     r#"{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
-const PATCH: &str = include_str!("../../worker/vllm-checkpoints.patch");
+const PATCH: &str = include_str!("../vllm-checkpoints.patch");
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
 pub fn responses_url() -> String {
@@ -238,10 +236,7 @@ async fn stage_model(
             let mut url = base.clone();
             let client = &client;
             async move {
-                ensure!(
-                    crate::artifacts::valid_path(&entry.rfilename),
-                    "invalid model snapshot path"
-                );
+                ensure!(valid_path(&entry.rfilename), "invalid model snapshot path");
                 let mut segments = url
                     .path_segments_mut()
                     .map_err(|_| anyhow::anyhow!("invalid checkpoint URL"))?;

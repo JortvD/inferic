@@ -1040,41 +1040,116 @@ dependencies = [
 ]
 
 [[package]]
-name = "inferic"
+name = "inferic-artifacts"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "inferic-gateway"
 version = "0.1.0"
 dependencies = [
  "aes-gcm",
  "anyhow",
  "axum",
  "base64 0.22.1",
- "flate2",
  "futures",
- "hex",
- "hmac",
- "jsonwebtoken",
- "prost",
- "quick-xml",
+ "inferic-artifacts",
+ "inferic-installer",
+ "inferic-nebius",
+ "inferic-protocol",
  "reqwest",
- "rsa",
  "rusqlite",
  "serde",
  "serde_json",
- "sha2",
  "subtle",
- "thiserror",
- "time",
  "tokio",
  "tokio-stream",
  "tokio-tungstenite",
- "tonic",
- "tonic-prost",
  "tower",
  "tower-http",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "inferic-installer"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "futures",
+ "hex",
+ "hmac",
+ "inferic-artifacts",
+ "inferic-nebius",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "time",
+ "tokio",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
+name = "inferic-nebius"
+version = "0.1.0"
+dependencies = [
+ "jsonwebtoken",
+ "prost",
+ "reqwest",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "time",
+ "tokio",
+ "tonic",
+ "tonic-prost",
  "utoipa",
  "uuid",
  "zeroize",
+]
+
+[[package]]
+name = "inferic-protocol"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "uuid",
+]
+
+[[package]]
+name = "inferic-worker"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "flate2",
+ "futures",
+ "hex",
+ "inferic-artifacts",
+ "inferic-protocol",
+ "quick-xml",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-tungstenite",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
 ]
 
 [[package]]

@@ -1,6 +1,6 @@
 use crate::{
-    ApiError, Shared, Worker, WorkerEvent, api_error, auth, internal,
-    protocol::{Command, Journal},
+    ApiError, Shared, Worker, WorkerEvent, api_error, auth, internal, journal::Journal,
+    protocol::Command,
 };
 use axum::{
     Json,

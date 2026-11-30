@@ -6,24 +6,26 @@ RUN npm ci
 COPY web/ ./
 RUN npm run build
 
-FROM rust:1-bookworm AS server
+FROM rust:1-bookworm AS rust-source
 WORKDIR /app
 COPY Cargo.toml Cargo.lock ./
-COPY src/ src/
-COPY worker/ worker/
-RUN cargo build --locked --release
+COPY crates/ crates/
 
-FROM server AS amd64-worker
+FROM rust-source AS server
+RUN cargo build --locked --release -p inferic-gateway
+
+FROM rust-source AS amd64-worker
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
-      cp target/release/inferic /inferic-linux-amd64; \
+      cargo build --locked --release -p inferic-worker \
+      && cp target/release/inferic-worker /inferic-linux-amd64; \
     else \
       apt-get update && apt-get install -y --no-install-recommends gcc-x86-64-linux-gnu libc6-dev-amd64-cross \
       && rustup target add x86_64-unknown-linux-gnu \
       && CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
          CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
          AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar \
-         cargo build --locked --release --target x86_64-unknown-linux-gnu \
-      && cp target/x86_64-unknown-linux-gnu/release/inferic /inferic-linux-amd64; \
+         cargo build --locked --release -p inferic-worker --target x86_64-unknown-linux-gnu \
+      && cp target/x86_64-unknown-linux-gnu/release/inferic-worker /inferic-linux-amd64; \
     fi \
     && test "$(od -An -tx1 -j18 -N2 /inferic-linux-amd64 | tr -d ' \n')" = "3e00" \
     && gzip -n -1 -c /inferic-linux-amd64 > /inferic-linux-amd64.gz

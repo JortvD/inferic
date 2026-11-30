@@ -338,7 +338,7 @@ async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
 
 #[test]
 fn ranks_compatible_gpu_types_and_regions_below_the_cap() {
-    use inferic::provider::{Offer, Settings};
+    use inferic_nebius::provider::{Offer, Settings};
     let settings = Settings {
         project_id: "project-anchor".into(),
         allowed_regions: Vec::new(),
@@ -443,19 +443,16 @@ fn previous_flash_next_manifest_requires_restaging() {
         "image": artifacts::IMAGE, "files": files,
     });
     app.store.put("manifest", &manifest).unwrap();
-    assert!(artifacts::cached_manifest(&app.store).unwrap().is_none());
+    assert!(store::cached_manifest(&app.store).unwrap().is_none());
     manifest["release"] = json!(artifacts::RELEASE);
     manifest["revision"] = json!(artifacts::REVISION);
     app.store.put("manifest", &manifest).unwrap();
-    assert_eq!(
-        artifacts::cached_manifest(&app.store).unwrap(),
-        Some(manifest)
-    );
+    assert_eq!(store::cached_manifest(&app.store).unwrap(), Some(manifest));
 }
 
 #[test]
 fn inference_urls_cannot_grant_write_access() {
-    let bucket = artifacts::Bucket {
+    let bucket = signing::Bucket {
         name: "inferic-fixture".into(),
         region: "eu-west1".into(),
     };
@@ -464,20 +461,20 @@ fn inference_urls_cannot_grant_write_access() {
         artifacts::RELEASE,
         "a".repeat(64)
     );
-    let mut request = artifacts::SignRequest {
+    let mut request = signing::SignRequest {
         method: "GET".into(),
         key: good,
         query: Default::default(),
     };
-    let url = artifacts::sign(&bucket, "test", "secret", &request, false).unwrap();
+    let url = signing::sign(&bucket, "test", "secret", &request, false).unwrap();
     assert!(url.starts_with("https://storage.eu-west1.nebius.cloud/inferic-fixture/"));
     assert!(url.contains("X-Amz-Expires=900"));
     assert!(!url.contains("secret"));
     request.method = "PUT".into();
-    assert!(artifacts::sign(&bucket, "test", "secret", &request, false).is_err());
-    assert!(artifacts::sign(&bucket, "test", "secret", &request, true).is_ok());
+    assert!(signing::sign(&bucket, "test", "secret", &request, false).is_err());
+    assert!(signing::sign(&bucket, "test", "secret", &request, true).is_ok());
     request.key = format!("{}/{}/../manifest.json", artifacts::RELEASE, "a".repeat(64));
-    assert!(artifacts::sign(&bucket, "test", "secret", &request, true).is_err());
+    assert!(signing::sign(&bucket, "test", "secret", &request, true).is_err());
 }
 
 type FixtureSocket =
@@ -580,13 +577,16 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
     let mut first = LoopbackWorker::attach(&app, address).await;
     let catalog = dir.0.join("inferic.models.json");
     let png = dir.0.join("image.png");
-    tokio::fs::write(&catalog, include_str!("../deploy/inferic.models.json"))
+    tokio::fs::write(
+        &catalog,
+        include_str!("../../../deploy/inferic.models.json"),
+    )
+    .await
+    .unwrap();
+    tokio::fs::write(&png, STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC").unwrap())
         .await
         .unwrap();
-    tokio::fs::write(&png, STANDARD.decode(crate::worker::fixture_png()).unwrap())
-        .await
-        .unwrap();
-    let profile = include_str!("../deploy/inferic.config.toml")
+    let profile = include_str!("../../../deploy/inferic.config.toml")
         .replace(
             "/absolute/path/to/inferic.models.json",
             catalog.to_str().unwrap(),
@@ -773,7 +773,7 @@ async fn invalid_request_gets_openai_shaped_error() {
 
 #[tokio::test]
 async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
-    use inferic::provider::Offer;
+    use inferic_nebius::provider::Offer;
     let dir = TestDir::new();
     let app = app(&dir);
     let id = Uuid::new_v4();
@@ -873,7 +873,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
 
 #[test]
 fn spot_worker_history_paginates_without_repeating_rows() {
-    use inferic::provider::Offer;
+    use inferic_nebius::provider::Offer;
     let dir = TestDir::new();
     let app = app(&dir);
     let offer = Offer {

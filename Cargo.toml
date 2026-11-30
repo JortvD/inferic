@@ -1,9 +1,23 @@
-[package]
-name = "inferic"
+[workspace]
+resolver = "3"
+members = [
+    "crates/artifacts",
+    "crates/protocol",
+    "crates/nebius",
+    "crates/installer",
+    "crates/worker",
+    "crates/gateway",
+]
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+inferic-artifacts = { path = "crates/artifacts" }
+inferic-installer = { path = "crates/installer" }
+inferic-nebius = { path = "crates/nebius" }
+inferic-protocol = { path = "crates/protocol" }
 aes-gcm = "0.10.3"
 anyhow = "1.0.105"
 axum = { version = "0.8.9", features = ["ws"] }
@@ -14,6 +28,7 @@ hex = "0.4.3"
 hmac = "0.12.1"
 jsonwebtoken = { version = "10.4", default-features = false, features = ["rust_crypto", "use_pem"] }
 prost = "0.14.6"
+quick-xml = { version = "0.42", features = ["serialize"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "form", "stream"] }
 rsa = "0.9.10"
 rusqlite = { version = "0.43", features = ["bundled"] }
@@ -25,6 +40,7 @@ thiserror = "2"
 time = "0.3"
 tokio = { version = "1", features = ["full"] }
 tokio-stream = "0.1.19"
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
 tonic = { version = "0.14.9", features = ["tls-aws-lc", "tls-webpki-roots", "gzip"] }
 tonic-prost = "0.14.9"
 tower-http = { version = "0.6.11", features = ["fs"] }
@@ -33,10 +49,3 @@ tracing-subscriber = "0.3"
 utoipa = "5"
 uuid = { version = "1", features = ["v4", "serde"] }
 zeroize = "1"
-
-tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
-quick-xml = { version = "0.42", features = ["serialize"] }
-
-[dev-dependencies]
-tokio = { version = "1", features = ["test-util"] }
-tower = { version = "0.5.3", features = ["util"] }

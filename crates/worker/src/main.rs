@@ -1,12 +1,10 @@
 mod model;
 mod storage;
 
-use crate::{
-    artifacts::Manifest,
-    protocol::{Chunk, Command, Frame, Report},
-};
 use anyhow::{Context, Result, ensure};
 use futures::{SinkExt, StreamExt};
+use inferic_artifacts::Manifest;
+use inferic_protocol::{Chunk, Command, Frame, Report};
 use serde::Deserialize;
 use serde_json::Value;
 use std::{collections::HashMap, path::Path, time::Duration};
@@ -30,7 +28,9 @@ struct Config {
     context: u32,
 }
 
-pub async fn run() -> Result<()> {
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt().init();
     let config: Config =
         serde_json::from_slice(&tokio::fs::read("/opt/inferic/config.json").await?)?;
     let address = format!(
@@ -316,11 +316,6 @@ fn client(redirect: bool) -> Result<reqwest::Client> {
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(40))
         .build()?)
-}
-
-#[cfg(test)]
-pub fn fixture_png() -> &'static str {
-    model::PNG
 }
 
 #[cfg(test)]

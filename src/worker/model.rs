@@ -4,7 +4,7 @@ use super::{
 };
 use crate::{
     artifacts::{Artifact, Manifest},
-    protocol::Report,
+    protocol::{Report, StageStep, Transfer},
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
 use tokio::{fs, io::AsyncWriteExt, process::Command, sync::mpsc};
@@ -35,7 +36,10 @@ pub async fn stage(
 ) -> Result<Manifest> {
     let began = Instant::now();
     let image = root.join("runtime.tar");
-    prepare_image(config, root).await?;
+    stage_progress(reports, StageStep::PrepareRuntime, None).await;
+    prepare_image(config, root)
+        .await
+        .context("prepare the vLLM runtime image")?;
     docker(["save", "-o", path(&image)?, IMAGE_TAG]).await?;
     phase(
         reports,
@@ -45,14 +49,41 @@ pub async fn stage(
     )
     .await;
     let began = Instant::now();
-    let mut files = stage_model(config, root).await?;
+    stage_progress(reports, StageStep::DownloadModel, None).await;
+    let mut files = stage_model(config, root, reports)
+        .await
+        .context("download and verify the model snapshot")?;
     files.push(artifact(root, image).await?);
     let bytes = files.iter().map(|file| file.bytes).sum();
     phase(reports, "stage_snapshot", began.elapsed(), Some(bytes)).await;
     let began = Instant::now();
+    let mut transfer = Transfer {
+        bytes: 0,
+        total_bytes: bytes,
+        files: 0,
+        total_files: files.len(),
+    };
+    stage_progress(reports, StageStep::UploadArtifacts, Some(transfer)).await;
     for entry in &files {
-        storage.upload(root, entry).await?;
+        let copied = AtomicU64::new(transfer.bytes);
+        storage
+            .upload(root, entry, |bytes| {
+                let copied_bytes = copied.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                let _ = reports.try_send(Report::StageProgress {
+                    step: StageStep::UploadArtifacts,
+                    transfer: Some(Transfer {
+                        bytes: copied_bytes,
+                        ..transfer
+                    }),
+                });
+            })
+            .await
+            .with_context(|| format!("upload {}", entry.path))?;
+        transfer.bytes = copied.load(Ordering::Relaxed);
+        transfer.files += 1;
+        stage_progress(reports, StageStep::UploadArtifacts, Some(transfer)).await;
     }
+    stage_progress(reports, StageStep::VerifyRelease, None).await;
     let manifest = Manifest {
         release: config.release.clone(),
         revision: config.revision.clone(),
@@ -60,7 +91,10 @@ pub async fn stage(
         files,
     };
     manifest.validate()?;
-    storage.publish(&manifest).await?;
+    storage
+        .publish(&manifest)
+        .await
+        .context("publish the release manifest")?;
     phase(reports, "publish_artifacts", began.elapsed(), Some(bytes)).await;
     Ok(manifest)
 }
@@ -144,7 +178,11 @@ struct Lfs {
     sha256: String,
 }
 
-async fn stage_model(config: &Config, root: &Path) -> Result<Vec<Artifact>> {
+async fn stage_model(
+    config: &Config,
+    root: &Path,
+    reports: &mpsc::Sender<Report>,
+) -> Result<Vec<Artifact>> {
     let client = super::client(true)?;
     let url = format!(
         "https://huggingface.co/api/models/{}/revision/{}?blobs=true",
@@ -168,41 +206,68 @@ async fn stage_model(config: &Config, root: &Path) -> Result<Vec<Artifact>> {
     base.path_segments_mut()
         .map_err(|_| anyhow::anyhow!("invalid checkpoint URL"))?
         .pop_if_empty();
-    stream::iter(snapshot.siblings.into_iter().filter(|file| {
-        !matches!(
-            file.rfilename.as_str(),
-            ".gitattributes" | "README.md" | "safetensors-md5sum.txt"
-        )
-    }))
-    .map(|entry| {
-        let mut url = base.clone();
-        let client = &client;
-        async move {
-            ensure!(
-                crate::artifacts::valid_path(&entry.rfilename),
-                "invalid model snapshot path"
-            );
-            let mut segments = url
-                .path_segments_mut()
-                .map_err(|_| anyhow::anyhow!("invalid checkpoint URL"))?;
-            segments.extend(entry.rfilename.split('/'));
-            drop(segments);
-            let destination = root.join("model").join(&entry.rfilename);
-            fs::create_dir_all(destination.parent().context("model path has no parent")?).await?;
-            retry(|| download(client, url.clone(), &destination, entry.size)).await?;
-            let item = artifact(root, destination).await?;
-            if let Some(lfs) = entry.lfs {
+    let entries: Vec<_> = snapshot
+        .siblings
+        .into_iter()
+        .filter(|file| {
+            !matches!(
+                file.rfilename.as_str(),
+                ".gitattributes" | "README.md" | "safetensors-md5sum.txt"
+            )
+        })
+        .collect();
+    let mut transfer = Transfer {
+        bytes: 0,
+        total_bytes: entries.iter().map(|entry| entry.size).sum(),
+        files: 0,
+        total_files: entries.len(),
+    };
+    stage_progress(reports, StageStep::DownloadModel, Some(transfer)).await;
+    let mut downloads = stream::iter(entries)
+        .map(|entry| {
+            let mut url = base.clone();
+            let client = &client;
+            async move {
                 ensure!(
-                    lfs.sha256 == item.sha256,
-                    "pinned model shard digest differs"
+                    crate::artifacts::valid_path(&entry.rfilename),
+                    "invalid model snapshot path"
                 );
+                let mut segments = url
+                    .path_segments_mut()
+                    .map_err(|_| anyhow::anyhow!("invalid checkpoint URL"))?;
+                segments.extend(entry.rfilename.split('/'));
+                drop(segments);
+                let destination = root.join("model").join(&entry.rfilename);
+                fs::create_dir_all(destination.parent().context("model path has no parent")?)
+                    .await?;
+                retry(|| download(client, url.clone(), &destination, entry.size)).await?;
+                let item = artifact(root, destination).await?;
+                if let Some(lfs) = entry.lfs {
+                    ensure!(
+                        lfs.sha256 == item.sha256,
+                        "pinned model shard digest differs"
+                    );
+                }
+                Ok::<_, anyhow::Error>(item)
             }
-            Ok::<_, anyhow::Error>(item)
-        }
-    })
-    .buffer_unordered(6)
-    .try_collect()
-    .await
+        })
+        .buffer_unordered(6);
+    let mut files = Vec::with_capacity(transfer.total_files);
+    while let Some(artifact) = downloads.try_next().await? {
+        transfer.bytes += artifact.bytes;
+        transfer.files += 1;
+        files.push(artifact);
+        stage_progress(reports, StageStep::DownloadModel, Some(transfer)).await;
+    }
+    Ok(files)
+}
+
+async fn stage_progress(
+    reports: &mpsc::Sender<Report>,
+    step: StageStep,
+    transfer: Option<Transfer>,
+) {
+    let _ = reports.send(Report::StageProgress { step, transfer }).await;
 }
 
 async fn download(client: &Client, url: reqwest::Url, destination: &Path, size: u64) -> Result<()> {

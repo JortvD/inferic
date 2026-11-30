@@ -1,7 +1,7 @@
 use crate::artifacts::Bucket;
 use anyhow::{Context, Result, ensure};
 use inferic::{
-    nebius::{self, Nebius},
+    nebius::{self, Nebius, NebiusProject},
     provider::{Offer, Settings},
 };
 use serde::{Deserialize, Serialize};
@@ -45,6 +45,59 @@ pub const MINIMUM_VRAM_GB: u32 = 80;
 pub const BOOT_DISK_GIB: i64 = 256;
 pub const CONTEXT_LIMIT: u32 = 65_536;
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectDiscovery {
+    pub credentials: String,
+    #[serde(default)]
+    pub anchor_project: String,
+}
+
+#[derive(Serialize)]
+pub struct DiscoveredProjects {
+    pub anchor_project: String,
+    pub projects: Vec<NebiusProject>,
+}
+
+fn client(owner: Uuid, anchor: String, cap: u32, credentials: &str) -> Result<Nebius> {
+    let credentials = nebius::Credentials::from_file(credentials)
+        .context("upload a Nebius service-account authorized-key credentials JSON file")?;
+    Ok(Nebius::new(
+        owner,
+        Settings {
+            project_id: anchor,
+            allowed_regions: Vec::new(),
+            allowed_platforms: PLATFORMS
+                .iter()
+                .map(|platform| (*platform).into())
+                .collect(),
+            excluded_projects: Vec::new(),
+            max_gpu_hour_cents: cap,
+            preferred_gpu: None,
+        },
+        credentials,
+    )?)
+}
+
+pub async fn discover(owner: Uuid, input: ProjectDiscovery) -> Result<DiscoveredProjects> {
+    let anchor = input.anchor_project.trim();
+    ensure!(
+        anchor.is_empty() || nebius::id_has_prefix(anchor, "project-"),
+        "the project ID must start with project-"
+    );
+    let mut provider = client(owner, anchor.into(), 0, &input.credentials)?;
+    let anchor_project = provider.discover_anchor().await.context(
+        "could not find a project for this key; enter an existing project ID and try again",
+    )?;
+    let projects = provider.projects().await.context(
+        "could not list projects; check the service account's tenant project-listing permissions",
+    )?;
+    Ok(DiscoveredProjects {
+        anchor_project,
+        projects,
+    })
+}
+
 impl Cloud {
     pub async fn connect(owner: Uuid, input: Install) -> Result<Self> {
         ensure!(
@@ -58,20 +111,11 @@ impl Cloud {
                 && nebius::id_has_prefix(&input.bucket_project, "project-"),
             "invalid project ID"
         );
-        let provider = Nebius::new(
+        let provider = client(
             owner,
-            Settings {
-                project_id: input.anchor_project,
-                allowed_regions: Vec::new(),
-                allowed_platforms: PLATFORMS
-                    .iter()
-                    .map(|platform| (*platform).into())
-                    .collect(),
-                excluded_projects: Vec::new(),
-                max_gpu_hour_cents: input.max_gpu_hour_cents,
-                preferred_gpu: None,
-            },
-            nebius::Credentials::from_file(&input.credentials)?,
+            input.anchor_project,
+            input.max_gpu_hour_cents,
+            &input.credentials,
         )?;
         let projects = provider
             .projects()

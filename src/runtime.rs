@@ -1,4 +1,4 @@
-use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud};
+use crate::{Shared, Slot, SlotEvent, SlotRecord, artifacts, cloud, protocol::StageStep};
 use anyhow::{Context, Result, anyhow, ensure};
 use inferic::provider::{InstanceRequest, Launch, Provider, Status};
 use serde_json::{Value, json};
@@ -75,6 +75,16 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         return Ok(());
     };
     if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
+        if orphan.staging {
+            let mut status = app.status.lock().unwrap();
+            if status
+                .staging
+                .as_ref()
+                .is_none_or(|staging| staging.failure.is_none())
+            {
+                status.staging_step(StageStep::ReleaseVm, None);
+            }
+        }
         cleanup(app, &cloud, &orphan).await?;
     }
     if app.staging_requested.swap(false, Ordering::AcqRel) {
@@ -85,7 +95,15 @@ async fn tick(app: &Shared, pending_startup: &mut Option<cloud::Install>) -> Res
         };
         app.installing.store(false, Ordering::Release);
         if let Err(error) = result {
-            state(app, "install_failed", Some(error.to_string()));
+            let message = format!("{error:#}");
+            let mut status = app.status.lock().unwrap();
+            if let Some(staging) = &mut status.staging
+                && staging.failure.is_none()
+            {
+                staging.failure = Some(message.clone());
+            }
+            status.state = "install_failed".into();
+            status.detail = Some(message);
             return Ok(());
         }
     }
@@ -225,23 +243,49 @@ async fn cleanup(app: &Shared, cloud: &cloud::Cloud, record: &SlotRecord) -> Res
 }
 
 async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
-    crate::require_worker_binary().await?;
+    {
+        let mut status = app.status.lock().unwrap();
+        status.staging = None;
+        status.staging_step(StageStep::PrepareBucket, None);
+    }
     state(app, "staging", None);
+    crate::require_worker_binary().await?;
     let provider = cloud.provider.clone().with_project(&cloud.bucket_project)?;
+    provider
+        .ensure_bucket(&cloud.bucket.name)
+        .await
+        .context("prepare the Object Storage bucket")?;
+    if let Some(manifest) = remote_manifest(cloud)
+        .await
+        .context("read the Object Storage release manifest")?
+    {
+        save_manifest(app, manifest)?;
+        app.status
+            .lock()
+            .unwrap()
+            .staging_step(StageStep::Ready, None);
+        return Ok(());
+    }
+    app.status
+        .lock()
+        .unwrap()
+        .staging_step(StageStep::StartVm, None);
     let subnet = provider
         .subnets()
         .await?
         .into_iter()
         .next()
-        .context("bucket project has no subnet")?;
-    let launch = provider.cpu_launch(subnet.id).await?;
-    provider.ensure_bucket(&cloud.bucket.name).await?;
-    if let Some(manifest) = remote_manifest(cloud).await? {
-        return save_manifest(app, manifest);
-    }
+        .context("bucket project has no subnet for the staging VM")?;
+    let launch = provider
+        .cpu_launch(subnet.id)
+        .await
+        .context("find a CPU preset for staging")?;
     let (record, request, mut events) = open_slot(app, &cloud.bucket_project, true, launch)?;
     let result = async {
-        provider.create_cpu(&request).await?;
+        provider
+            .create_cpu(&request)
+            .await
+            .context("start the staging VM")?;
         let deadline = Instant::now() + Duration::from_secs(3600);
         loop {
             match tokio::time::timeout_at(deadline, events.recv())
@@ -249,10 +293,15 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
                 .context("artifact staging timed out")?
             {
                 Some(SlotEvent::Staged) => {
+                    app.status
+                        .lock()
+                        .unwrap()
+                        .staging_step(StageStep::VerifyRelease, None);
                     let manifest = remote_manifest(cloud)
                         .await?
                         .context("staging worker did not publish a verified manifest")?;
-                    return save_manifest(app, manifest);
+                    serde_json::from_value::<artifacts::Manifest>(manifest.clone())?.validate()?;
+                    return Ok(manifest);
                 }
                 Some(SlotEvent::Failed(message)) => return Err(anyhow!(message)),
                 Some(SlotEvent::Connected(_)) => {}
@@ -263,8 +312,24 @@ async fn stage(app: &Shared, cloud: &cloud::Cloud) -> Result<()> {
         }
     }
     .await;
+    {
+        let mut status = app.status.lock().unwrap();
+        if let Err(error) = &result
+            && let Some(staging) = &mut status.staging
+        {
+            staging.failure = Some(format!("{error:#}"));
+        }
+        if result.is_ok() {
+            status.staging_step(StageStep::ReleaseVm, None);
+        }
+    }
     cleanup(app, cloud, &record).await?;
-    result
+    save_manifest(app, result?)?;
+    app.status
+        .lock()
+        .unwrap()
+        .staging_step(StageStep::Ready, None);
+    Ok(())
 }
 
 async fn remote_manifest(cloud: &cloud::Cloud) -> Result<Option<Value>> {

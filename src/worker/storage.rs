@@ -94,10 +94,16 @@ impl Storage {
         Ok(length == Some(size))
     }
 
-    pub async fn upload(&self, root: &Path, artifact: &Artifact) -> Result<()> {
+    pub async fn upload(
+        &self,
+        root: &Path,
+        artifact: &Artifact,
+        copied: impl Fn(u64),
+    ) -> Result<()> {
         let key = artifact.key();
         let path = root.join(&artifact.path);
         if retry(|| self.exists(&key, artifact.bytes)).await? {
+            copied(artifact.bytes);
             return Ok(());
         }
         if artifact.bytes <= PART_SIZE {
@@ -111,8 +117,9 @@ impl Storage {
                 Ok(())
             })
             .await?;
+            copied(artifact.bytes);
         } else {
-            self.multipart(&key, &path, artifact.bytes).await?;
+            self.multipart(&key, &path, artifact.bytes, &copied).await?;
         }
         ensure!(
             retry(|| self.exists(&key, artifact.bytes)).await?,
@@ -121,7 +128,13 @@ impl Storage {
         Ok(())
     }
 
-    async fn multipart(&self, key: &str, path: &Path, size: u64) -> Result<()> {
+    async fn multipart(
+        &self,
+        key: &str,
+        path: &Path,
+        size: u64,
+        copied: &impl Fn(u64),
+    ) -> Result<()> {
         #[derive(Deserialize)]
         struct Initiated {
             #[serde(rename = "UploadId")]
@@ -165,6 +178,7 @@ impl Storage {
                                 .to_owned())
                         })
                         .await?;
+                        copied(length);
                         Ok::<_, anyhow::Error>((number, etag))
                     }
                 })

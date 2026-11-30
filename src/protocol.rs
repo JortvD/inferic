@@ -33,6 +33,27 @@ pub enum Command {
     },
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StageStep {
+    PrepareBucket,
+    StartVm,
+    PrepareRuntime,
+    DownloadModel,
+    UploadArtifacts,
+    VerifyRelease,
+    ReleaseVm,
+    Ready,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct Transfer {
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub files: usize,
+    pub total_files: usize,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
@@ -52,6 +73,10 @@ pub enum Report {
         id: Option<Uuid>,
         message: String,
         retryable: bool,
+    },
+    StageProgress {
+        step: StageStep,
+        transfer: Option<Transfer>,
     },
     Staged {
         manifest: Value,

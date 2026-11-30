@@ -20,7 +20,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic::nebius;
-use protocol::{Command, Report};
+use protocol::{Command, Report, StageStep, Transfer};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -101,6 +101,30 @@ struct Dashboard {
     placement: Option<Value>,
     attempts: Vec<String>,
     phases: Vec<Value>,
+    staging: Option<StagingStatus>,
+}
+
+#[derive(Clone, Serialize)]
+struct StagingStatus {
+    step: StageStep,
+    transfer: Option<Transfer>,
+    started_at: u64,
+    updated_at: u64,
+    failure: Option<String>,
+}
+
+impl Dashboard {
+    fn staging_step(&mut self, step: StageStep, transfer: Option<Transfer>) {
+        let now = store::now();
+        let previous = self.staging.as_ref();
+        self.staging = Some(StagingStatus {
+            step,
+            transfer,
+            started_at: previous.map_or(now, |status| status.started_at),
+            updated_at: now,
+            failure: previous.and_then(|status| status.failure.clone()),
+        });
+    }
 }
 
 #[tokio::main]
@@ -198,6 +222,8 @@ fn admin_router(app: Shared) -> Router {
     Router::new()
         .route("/api/status", get(dashboard))
         .route("/api/install", post(install))
+        .route("/api/install/projects", post(discover_projects))
+        .route("/api/install/retry", post(retry_staging))
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/settings", post(settings))
         .fallback_service(
@@ -227,13 +253,19 @@ fn auth(headers: &HeaderMap, token: &str) -> bool {
 }
 
 async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let configured = app.installed.lock().await.is_some();
+    let bucket_project = app
+        .installed
+        .lock()
+        .await
+        .as_ref()
+        .map(|cloud| cloud.bucket_project.clone());
     let recent_requests = app.store.timings().map_err(internal)?;
     Ok(Json(json!({
         "gateway": format!("{}/v1", app.origin),
         "worker": app.status.lock().unwrap().clone(),
         "artifact_ready": app.manifest.lock().unwrap().is_some(),
-        "configured": configured,
+        "configured": bucket_project.is_some(),
+        "bucket_project": bucket_project,
         "installing": app.installing.load(Ordering::Relaxed),
         "paused": app.paused.load(Ordering::Relaxed),
         "requests": app.demand.load(Ordering::Relaxed),
@@ -266,6 +298,46 @@ fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+async fn discover_projects(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<cloud::ProjectDiscovery>,
+) -> Result<Json<cloud::DiscoveredProjects>, ApiError> {
+    same_origin(&headers)?;
+    cloud::discover(app.owner, input)
+        .await
+        .map(Json)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, format!("{error:#}")))
+}
+
+async fn retry_staging(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if app.manifest.lock().unwrap().is_some() {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "artifacts are already ready",
+        ));
+    }
+    if app.installed.lock().await.is_none() {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "connect the Nebius service account first",
+        ));
+    }
+    if app.installing.swap(true, Ordering::AcqRel) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "installation is already running",
+        ));
+    }
+    app.staging_requested.store(true, Ordering::Release);
+    app.wake.notify_one();
+    Ok(StatusCode::ACCEPTED)
 }
 
 async fn install(
@@ -507,6 +579,10 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                 .phases
                                 .push(json!({"phase":phase,"elapsed_ms":elapsed_ms,"bytes":bytes}));
                         }
+                        Report::StageProgress { step, transfer } if staging => {
+                            app.status.lock().unwrap().staging_step(step, transfer);
+                        }
+                        Report::StageProgress { .. } => {}
                         Report::Staged { .. } if staging => {
                             let _ = events.send(SlotEvent::Staged);
                         }

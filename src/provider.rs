@@ -40,6 +40,12 @@ pub enum Error {
         project: String,
         actual: &'static str,
     },
+    #[error("No compatible staging VM in project {project} ({region}). {reason}")]
+    StagingVmUnavailable {
+        project: String,
+        region: String,
+        reason: &'static str,
+    },
     #[error("The selected spot price is ${:.6} per GPU-hour, above the ${:.2} cap.", *.hourly_microusd as f64 / 1_000_000.0, *.cap_cents as f64 / 100.0)]
     Price {
         hourly_microusd: u64,

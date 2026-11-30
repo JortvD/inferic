@@ -227,21 +227,29 @@ impl Nebius {
     where
         T: Message + Default + std::fmt::Debug + Send + Sync + 'static,
     {
+        self.list_pages(channel, path, |page_token| List {
+            parent_id: parent_id.to_owned(),
+            page_size: 100,
+            page_token,
+        })
+        .await
+    }
+
+    async fn list_pages<I, T>(
+        &self,
+        channel: &Channel,
+        path: &'static str,
+        request: impl Fn(String) -> I,
+    ) -> Result<Vec<T>, Error>
+    where
+        I: Message + Send + Sync + 'static,
+        T: Message + Default + std::fmt::Debug + Send + Sync + 'static,
+    {
         let mut page_token = String::new();
         let mut results = Vec::new();
         for _ in 0..100 {
             let page: Page<T> = self
-                .rpc(
-                    channel,
-                    path,
-                    List {
-                        parent_id: parent_id.to_owned(),
-                        page_size: 100,
-                        page_token,
-                    },
-                    true,
-                    None,
-                )
+                .rpc(channel, path, request(page_token), true, None)
                 .await?;
             results.extend(page.items);
             page_token = page.next_page_token;
@@ -457,6 +465,19 @@ impl Nebius {
             .ok_or(Error::OfferUnavailable)
     }
 
+    async fn platforms(&self, project: &str) -> Result<Vec<Platform>, Error> {
+        self.list_pages(
+            &self.compute,
+            "/nebius.compute.v1.PlatformService/List",
+            |page_token| ListPlatforms {
+                parent_id: project.to_owned(),
+                page_size: 100,
+                page_token,
+            },
+        )
+        .await
+    }
+
     pub async fn project_offers(
         &self,
         project: &str,
@@ -468,64 +489,44 @@ impl Nebius {
             let price = prices.entry(&quote.platform).or_default();
             *price = (*price).max(quote.microusd);
         }
-        let mut page_token = String::new();
         let mut results = Vec::new();
-        for _ in 0..100 {
-            let page: Page<Platform> = self
-                .rpc(
-                    &self.compute,
-                    "/nebius.compute.v1.PlatformService/List",
-                    ListPlatforms {
-                        parent_id: project.to_owned(),
-                        page_size: 100,
-                        page_token,
-                    },
-                    true,
-                    None,
-                )
-                .await?;
-            for entry in page.items {
-                let (Some(metadata), Some(spec), Some(status)) =
-                    (entry.metadata, entry.spec, entry.status)
-                else {
-                    continue;
-                };
-                let Some(price) = prices.get(metadata.name.as_str()) else {
-                    continue;
-                };
-                if !status.allowed_for_preemptibles || spec.gpu_memory_gigabytes <= 0 {
-                    continue;
-                }
-                for preset in spec.presets {
-                    let Some(resources) = preset.resources.filter(|item| item.gpu_count > 0) else {
-                        continue;
-                    };
-                    let offer = Offer {
-                        project_id: project.to_owned(),
-                        region: region.to_owned(),
-                        platform: metadata.name.clone(),
-                        preset: preset.name,
-                        gpu: spec.human_readable_name.clone(),
-                        count: resources.gpu_count as u32,
-                        vram_gb_per_gpu: spec.gpu_memory_gigabytes as u32,
-                        gpu_hour_microusd: *price,
-                    };
-                    if offer.allowed_by(&self.settings) {
-                        results.push(offer);
-                    }
-                }
+        for entry in self.platforms(project).await? {
+            let (Some(metadata), Some(spec), Some(status)) =
+                (entry.metadata, entry.spec, entry.status)
+            else {
+                continue;
+            };
+            let Some(price) = prices.get(metadata.name.as_str()) else {
+                continue;
+            };
+            if !status.allowed_for_preemptibles || spec.gpu_memory_gigabytes <= 0 {
+                continue;
             }
-            page_token = page.next_page_token;
-            if page_token.is_empty() {
-                results.sort_by_key(|offer| {
-                    offer
-                        .gpu_hour_microusd
-                        .saturating_mul(u64::from(offer.count))
-                });
-                return Ok(results);
+            for preset in spec.presets {
+                let Some(resources) = preset.resources.filter(|item| item.gpu_count > 0) else {
+                    continue;
+                };
+                let offer = Offer {
+                    project_id: project.to_owned(),
+                    region: region.to_owned(),
+                    platform: metadata.name.clone(),
+                    preset: preset.name,
+                    gpu: spec.human_readable_name.clone(),
+                    count: resources.gpu_count as u32,
+                    vram_gb_per_gpu: spec.gpu_memory_gigabytes as u32,
+                    gpu_hour_microusd: *price,
+                };
+                if offer.allowed_by(&self.settings) {
+                    results.push(offer);
+                }
             }
         }
-        Err(Error::Unavailable)
+        results.sort_by_key(|offer| {
+            offer
+                .gpu_hour_microusd
+                .saturating_mul(u64::from(offer.count))
+        });
+        Ok(results)
     }
 
     fn metadata(&self, id: Uuid) -> Metadata {

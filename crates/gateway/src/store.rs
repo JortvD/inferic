@@ -1,3 +1,4 @@
+mod keys;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage};
 
@@ -6,20 +7,17 @@ use aes_gcm::{
     aead::{Aead, OsRng, rand_core::RngCore},
 };
 use anyhow::{Context, Result, anyhow};
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
     path::Path,
-    sync::{
-        Mutex,
-        atomic::{AtomicU64, Ordering},
-    },
+    sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
 };
 use uuid::Uuid;
 
-pub struct Store(Mutex<Connection>, AtomicU64);
+pub struct Store(Mutex<Connection>);
 
 #[derive(Serialize)]
 pub struct RequestTiming {
@@ -31,42 +29,72 @@ pub struct RequestTiming {
     outcome: Option<String>,
 }
 
+#[derive(Serialize)]
+pub struct RequestPage {
+    pub requests: Vec<RequestTiming>,
+    pub page: u32,
+    pub total: u32,
+    pub snapshot: i64,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
-        let db = Connection::open(path)?;
-        db.execute_batch("
+        let mut db = Connection::open(path)?;
+        db.execute_batch(
+            "
             PRAGMA journal_mode=WAL;
             PRAGMA synchronous=FULL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
-            CREATE TABLE IF NOT EXISTS requests(id TEXT PRIMARY KEY, input TEXT NOT NULL, ended INTEGER);
-            CREATE TABLE IF NOT EXISTS frames(request TEXT NOT NULL, ordinal INTEGER NOT NULL,
-              body TEXT NOT NULL, PRIMARY KEY(request, ordinal));
             CREATE TABLE IF NOT EXISTS request_timings(
               id TEXT PRIMARY KEY, started INTEGER NOT NULL, first_output_ms INTEGER,
               recovery_ms INTEGER, recoveries INTEGER NOT NULL DEFAULT 0, outcome TEXT
             );
-        ")?;
-        db.execute_batch(workers::SCHEMA)?;
-        db.execute(
-            "UPDATE requests SET ended=? WHERE ended IS NULL",
-            [now() as i64],
+            CREATE INDEX IF NOT EXISTS request_timings_started ON request_timings(started DESC);
+        ",
         )?;
-        db.execute(
+        db.execute_batch(workers::SCHEMA)?;
+        let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade.execute_batch(keys::SCHEMA)?;
+        let key_column: bool = upgrade.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_timings') WHERE name='api_key_id')",
+            [], |row| row.get(0),
+        )?;
+        if !key_column {
+            upgrade.execute(
+                "ALTER TABLE request_timings ADD COLUMN api_key_id TEXT REFERENCES api_keys(id)",
+                [],
+            )?;
+        }
+        upgrade.execute(
+            "CREATE INDEX IF NOT EXISTS request_timings_key ON request_timings(api_key_id)",
+            [],
+        )?;
+        upgrade.commit()?;
+        let legacy: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",
+            [], |row| row.get(0),
+        )?;
+        if legacy {
+            db.execute_batch(
+                "BEGIN IMMEDIATE; DROP TABLE IF EXISTS frames; DROP TABLE IF EXISTS requests; COMMIT;
+                 PRAGMA wal_checkpoint(TRUNCATE);",
+            )?;
+        }
+        let tx = db.transaction()?;
+        tx.execute(
+            "UPDATE api_keys SET failed=failed+pending.count
+             FROM (SELECT api_key_id, count(*) AS count FROM request_timings
+              WHERE outcome IS NULL AND api_key_id IS NOT NULL GROUP BY api_key_id) AS pending
+             WHERE api_keys.id=pending.api_key_id",
+            [],
+        )?;
+        tx.execute(
             "UPDATE request_timings SET outcome='Gateway restarted' WHERE outcome IS NULL",
             [],
         )?;
-        let bytes: i64 = db.query_row(
-            "SELECT (SELECT coalesce(sum(octet_length(input)), 0) FROM requests)
-                  + (SELECT coalesce(sum(octet_length(body)), 0) FROM frames)",
-            [],
-            |row| row.get(0),
-        )?;
-        Ok(Self(Mutex::new(db), AtomicU64::new(bytes as u64)))
-    }
-
-    pub fn cached_bytes(&self) -> u64 {
-        self.1.load(Ordering::Relaxed)
+        tx.commit()?;
+        Ok(Self(Mutex::new(db)))
     }
 
     pub fn get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>> {
@@ -98,41 +126,75 @@ impl Store {
         Ok(())
     }
 
-    pub fn begin(&self, id: Uuid, input: &Value) -> Result<()> {
-        let input = serde_json::to_string(input)?;
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction()?;
-        tx.execute(
-            "INSERT INTO requests(id,input) VALUES (?,?)",
-            params![id.to_string(), input],
-        )?;
-        tx.execute(
+    #[cfg(test)]
+    pub fn begin(&self, id: Uuid) -> Result<()> {
+        self.0.lock().unwrap().execute(
             "INSERT INTO request_timings(id,started) VALUES (?,?)",
             params![id.to_string(), now() as i64],
         )?;
-        tx.commit()?;
-        self.1.fetch_add(input.len() as u64, Ordering::Relaxed);
         Ok(())
     }
 
-    pub fn timings(&self) -> Result<Vec<RequestTiming>> {
+    pub fn admit_request(&self, id: Uuid, key_id: &str) -> Result<bool> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let now = now() as i64;
+        if tx.execute(
+            "UPDATE api_keys SET last_used_at=?1, requests=requests+1
+             WHERE id=?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?1)",
+            params![now, key_id],
+        )? == 0
+        {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO request_timings(id,started,api_key_id) VALUES (?,?,?)",
+            params![id.to_string(), now, key_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn timings(&self, page: u32, snapshot: Option<i64>) -> Result<RequestPage> {
+        const PAGE_SIZE: u32 = 20;
         let db = self.0.lock().unwrap();
+        let newest: i64 = db.query_row(
+            "SELECT coalesce(max(rowid), 0) FROM request_timings",
+            [],
+            |row| row.get(0),
+        )?;
+        let snapshot = snapshot.unwrap_or(newest).clamp(0, newest);
+        let total: u32 = db.query_row(
+            "SELECT count(*) FROM request_timings WHERE rowid<=?",
+            [snapshot],
+            |row| row.get(0),
+        )?;
+        let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
         let mut query = db.prepare(
             "SELECT id, started, first_output_ms, recovery_ms, recoveries, outcome
-            FROM request_timings ORDER BY started DESC, rowid DESC LIMIT 20",
+             FROM request_timings WHERE rowid<=? ORDER BY started DESC, rowid DESC LIMIT ? OFFSET ?",
         )?;
-        Ok(query
-            .query_map([], |row| {
-                Ok(RequestTiming {
-                    id: row.get(0)?,
-                    started: row.get(1)?,
-                    first_output_ms: row.get(2)?,
-                    recovery_ms: row.get(3)?,
-                    recoveries: row.get(4)?,
-                    outcome: row.get(5)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+        let requests = query
+            .query_map(
+                params![snapshot, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                |row| {
+                    Ok(RequestTiming {
+                        id: row.get(0)?,
+                        started: row.get(1)?,
+                        first_output_ms: row.get(2)?,
+                        recovery_ms: row.get(3)?,
+                        recoveries: row.get(4)?,
+                        outcome: row.get(5)?,
+                    })
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(RequestPage {
+            requests,
+            page,
+            total,
+            snapshot,
+        })
     }
 
     pub fn first_output(&self, id: Uuid, elapsed: std::time::Duration) -> Result<()> {
@@ -151,54 +213,29 @@ impl Store {
         Ok(())
     }
 
-    pub fn checkpoint(&self, id: Uuid, ordinal: usize, frame: &impl Serialize) -> Result<()> {
-        let body = serde_json::to_string(frame)?;
-        let db = self.0.lock().unwrap();
-        db.execute(
-            "INSERT INTO frames VALUES (?,?,?)",
-            params![id.to_string(), ordinal as i64, body],
-        )?;
-        self.1.fetch_add(body.len() as u64, Ordering::Relaxed);
-        Ok(())
-    }
-
-    pub fn end(&self, id: Uuid, outcome: &str) -> Result<()> {
+    pub fn end(&self, id: Uuid, outcome: &str, output_tokens: u64) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
-        tx.execute(
-            "UPDATE requests SET ended=? WHERE id=?",
-            params![now() as i64, id.to_string()],
-        )?;
-        tx.execute(
-            "UPDATE request_timings SET outcome=? WHERE id=?",
+        let key_id: Option<Option<String>> = tx.query_row(
+            "UPDATE request_timings SET outcome=? WHERE id=? AND outcome IS NULL RETURNING api_key_id",
             params![outcome, id.to_string()],
-        )?;
+            |row| row.get(0),
+        ).optional()?;
+        if let Some(Some(key_id)) = key_id {
+            tx.execute(
+                "UPDATE api_keys SET completed=completed+?, failed=failed+?, output_tokens=output_tokens+? WHERE id=?",
+                params![outcome == "Completed", outcome == "Failed", i64::try_from(output_tokens)?, key_id],
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 
     pub fn expire(&self) -> Result<()> {
-        let mut db = self.0.lock().unwrap();
-        let tx = db.transaction()?;
-        let cutoff = now().saturating_sub(86_400) as i64;
-        let bytes: i64 = tx.query_row(
-            "SELECT (SELECT coalesce(sum(octet_length(input)), 0) FROM requests WHERE ended<=?1)
-                  + (SELECT coalesce(sum(octet_length(body)), 0) FROM frames
-                      WHERE request IN (SELECT id FROM requests WHERE ended<=?1))",
-            [cutoff],
-            |row| row.get(0),
+        self.0.lock().unwrap().execute(
+            "DELETE FROM request_timings WHERE started<=? AND outcome IS NOT NULL",
+            [now().saturating_sub(86_400) as i64],
         )?;
-        tx.execute(
-            "DELETE FROM frames WHERE request IN (SELECT id FROM requests WHERE ended<=?)",
-            [cutoff],
-        )?;
-        tx.execute(
-            "DELETE FROM request_timings WHERE id IN (SELECT id FROM requests WHERE ended<=?)",
-            [cutoff],
-        )?;
-        tx.execute("DELETE FROM requests WHERE ended<=?", [cutoff])?;
-        tx.commit()?;
-        self.1.fetch_sub(bytes as u64, Ordering::Relaxed);
         Ok(())
     }
 

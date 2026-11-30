@@ -1,34 +1,63 @@
-use inferic_protocol::{Chunk, Frame};
-use serde::Serialize;
+use crate::metrics::LiveMetrics;
+use inferic_protocol::{CheckpointBatch, CheckpointObject, Frame, GpuCheckpoint, PendingFrame};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 use uuid::Uuid;
 
-#[derive(Serialize)]
-pub struct Journal {
-    pub prefix: Vec<Chunk>,
-    #[serde(skip)]
+pub struct Journal<'a> {
+    pub gpu: Option<Arc<GpuCheckpoint>>,
+    pub input: Option<CheckpointObject>,
+    pub batches: Vec<CheckpointBatch>,
+    pub tail: VecDeque<PendingFrame>,
+    pub next: u64,
+    metrics: &'a LiveMetrics,
     id: Uuid,
-    #[serde(skip)]
     sequence: u64,
-    #[serde(skip)]
     created: Option<u64>,
-    #[serde(skip)]
     items: HashMap<u64, String>,
-    #[serde(skip)]
     calls: HashMap<u64, String>,
 }
 
-impl Journal {
-    pub fn new(id: Uuid) -> Self {
+impl<'a> Journal<'a> {
+    pub fn new(id: Uuid, metrics: &'a LiveMetrics) -> Self {
         Self {
+            gpu: None,
+            input: None,
+            batches: Vec::new(),
+            tail: VecDeque::new(),
+            next: 0,
+            metrics,
             id,
             sequence: 0,
             created: None,
-            prefix: Vec::new(),
             items: HashMap::new(),
             calls: HashMap::new(),
         }
+    }
+
+    pub fn received(&mut self, ordinal: u64, pending: PendingFrame) -> bool {
+        if ordinal != self.next {
+            return false;
+        }
+        self.next += 1;
+        self.metrics.add_pending(pending.bytes);
+        self.tail.push_back(pending);
+        true
+    }
+
+    pub fn saved(&mut self, batch: CheckpointBatch) -> bool {
+        let committed = self.batches.last().map_or(0, |batch| batch.end);
+        if batch.first != committed || batch.end <= committed || batch.end > self.next {
+            return false;
+        }
+        for _ in committed..batch.end {
+            if let Some(pending) = self.tail.pop_front() {
+                self.metrics.remove_pending(pending.bytes);
+            }
+        }
+        self.batches.push(batch);
+        true
     }
 
     pub fn normalize(&mut self, frame: &mut Frame) {
@@ -73,9 +102,6 @@ impl Journal {
             }
             true
         });
-        if let Some(chunk) = &frame.chunk {
-            self.prefix.push(chunk.clone());
-        }
     }
 
     fn item_id(&mut self, index: u64) -> &str {
@@ -95,5 +121,12 @@ impl Journal {
                     .or_insert_with(|| format!("call_{}_{index}", self.id.simple()))
             );
         }
+    }
+}
+
+impl Drop for Journal<'_> {
+    fn drop(&mut self) {
+        self.metrics
+            .remove_pending(self.tail.iter().map(|frame| frame.bytes).sum());
     }
 }

@@ -28,10 +28,21 @@ chmod 700 /opt/inferic/inferic
 cat > {WORKER_CONFIG_PATH} <<'INFERIC_CONFIG'
 {}
 INFERIC_CONFIG
-status=0
-/opt/inferic/inferic || status=$?
-shutdown -h now
-exit "$status"
+cat > /etc/systemd/system/inferic-worker.service <<'INFERIC_SERVICE'
+[Unit]
+Description=Inferic inference or staging worker
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/opt/inferic/inferic
+ExecStopPost=/usr/bin/systemctl --no-block poweroff
+KillMode=mixed
+TimeoutStopSec=55
+INFERIC_SERVICE
+systemctl daemon-reload
+systemctl start --no-block inferic-worker.service
 "#,
         serde_json::to_string(&config)?
     );

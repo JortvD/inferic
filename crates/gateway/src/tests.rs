@@ -30,7 +30,7 @@ use tokio::sync::{Notify, Semaphore, mpsc, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
-const TOKEN: &str = "inferic-fixture-key-0000000000";
+const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 struct TestDir(std::path::PathBuf);
 
@@ -70,15 +70,18 @@ fn test_manifest() -> artifacts::Manifest {
 }
 
 fn app(dir: &TestDir) -> Shared {
+    let store = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    store.seed_api_key(TOKEN, None).unwrap();
     Arc::new(App {
-        store: store::Store::open(&dir.0.join("fixture.sqlite")).unwrap(),
+        store,
         metrics: metrics::LiveMetrics::default(),
-        gateway_key: TOKEN.into(),
         encryption_key: [0; 32],
         origin: "https://inferic.example.test".into(),
         owner: Uuid::new_v4(),
         installed: tokio::sync::Mutex::new(None),
+        checkpoint_keys: Mutex::default(),
         slot: Mutex::new(None),
+        draining: Mutex::new(None),
         ready: watch::channel(None).0,
         manifest: Mutex::new(Some(test_manifest())),
         demand: AtomicUsize::new(0),
@@ -87,6 +90,7 @@ fn app(dir: &TestDir) -> Shared {
         active: Arc::new(Semaphore::new(4)),
         paused: AtomicBool::new(false),
         installing: AtomicBool::new(false),
+        checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(300),
         status: Mutex::new(Dashboard::default()),
@@ -114,8 +118,22 @@ fn request() -> Request<Body> {
         .unwrap()
 }
 
-async fn frame(worker: &Worker, id: Uuid, chunk: Option<Chunk>, events: Vec<Value>) {
-    deliver(worker, id, WorkerEvent::Frame(Frame { chunk, events })).await;
+fn pending(chunk: Option<Chunk>, events: Vec<Value>) -> inferic_protocol::PendingFrame {
+    let frame = Frame { chunk, events };
+    let bytes = serde_json::to_vec(&frame).unwrap().len();
+    inferic_protocol::PendingFrame { frame, bytes }
+}
+
+async fn frame(worker: &Worker, id: Uuid, ordinal: u64, chunk: Option<Chunk>, events: Vec<Value>) {
+    deliver(
+        worker,
+        id,
+        WorkerEvent::Frame {
+            ordinal,
+            pending: pending(chunk, events),
+        },
+    )
+    .await;
 }
 
 fn text_delta(text: &str) -> Value {
@@ -212,6 +230,234 @@ async fn remote_dashboard_requires_its_own_login_and_a_same_origin_for_writes() 
 }
 
 #[tokio::test]
+async fn api_keys_require_dashboard_access_and_only_return_secret_at_creation() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = public_router(app.clone()).merge(crate::admin::remote_dashboard_router(
+        app.clone(),
+        "dashboard-test-password",
+    ));
+    let login = format!(
+        "Basic {}",
+        STANDARD.encode("inferic:dashboard-test-password")
+    );
+    let host = "inferic.example.test";
+    let send = |path: &str, auth: Option<&str>, origin: &str, body: Value| {
+        let mut request = Request::post(path)
+            .header("host", host)
+            .header("origin", origin)
+            .header("content-type", "application/json");
+        if let Some(auth) = auth {
+            request = request.header("authorization", auth);
+        }
+        request.body(Body::from(body.to_string())).unwrap()
+    };
+    let same_origin = "https://inferic.example.test";
+    let settings = json!({"name":"Shared client", "expires_at":store::now()+3600});
+    for (auth, origin, expected) in [
+        (None, same_origin, StatusCode::UNAUTHORIZED),
+        (
+            Some(login.as_str()),
+            "https://another.example.test",
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(send("/api/keys", auth, origin, settings.clone()))
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let response = router
+        .clone()
+        .oneshot(send("/api/keys", Some(&login), same_origin, settings))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(response.headers()["cache-control"], "private, no-store");
+    let created: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    let key = created["key"].as_str().unwrap();
+    let id = created["id"].as_str().unwrap();
+    let models = || {
+        Request::get("/v1/models")
+            .header("authorization", format!("Bearer {key}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router.clone().oneshot(models()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    let (worker, mut commands) = worker(&app);
+    let mut inference = request();
+    inference
+        .headers_mut()
+        .insert("authorization", format!("Bearer {key}").parse().unwrap());
+    let response = router.clone().oneshot(inference).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let Command::Infer { id: request_id, .. } = receive(&mut commands).await else {
+        panic!("expected a request admitted with the generated key");
+    };
+    frame(
+        &worker,
+        request_id,
+        0,
+        Some(chunk(vec![1, 2], "Hi")),
+        vec![text_delta("Hi")],
+    )
+    .await;
+    frame(
+        &worker,
+        request_id,
+        1,
+        None,
+        vec![json!({"type":"response.completed","response":{"id":"worker","output":[]}})],
+    )
+    .await;
+    to_bytes(response.into_body(), 8192).await.unwrap();
+    let list = || {
+        Request::get("/api/keys")
+            .header("host", host)
+            .header("authorization", &login)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router.clone().oneshot(list()).await.unwrap();
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    assert!(!String::from_utf8_lossy(&body).contains(key));
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(send(
+                &format!("/api/keys/{id}"),
+                Some(&login),
+                same_origin,
+                json!({"name":"Renamed","expires_at":null})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(send(
+                &format!("/api/keys/{id}/revoke"),
+                Some(&login),
+                same_origin,
+                json!({})
+            ))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        router.clone().oneshot(models()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let response = router.oneshot(list()).await.unwrap();
+    let rows: Vec<Value> =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    let row = rows.iter().find(|row| row["id"] == id).unwrap();
+    assert_eq!(row["name"], "Renamed");
+    assert_eq!(row["requests"], 1);
+    assert_eq!(row["completed"], 1);
+    assert_eq!(row["output_tokens"], 2);
+    assert_eq!(row["status"], "revoked");
+}
+
+#[test]
+fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() {
+    let dir = TestDir::new();
+    let path = dir.0.join("keys.sqlite");
+    let store = store::Store::open(&path).unwrap();
+    let expired = store
+        .seed_api_key(TOKEN, Some(store::now() as i64))
+        .unwrap();
+    assert!(store.authenticate_api_key(TOKEN).unwrap().is_none());
+    assert!(
+        !store
+            .admit_request(Uuid::new_v4(), &expired.to_string())
+            .unwrap()
+    );
+    let generated = store.create_api_key("Tracked", None).unwrap();
+    let id = store.authenticate_api_key(&generated.key).unwrap().unwrap();
+    let request = Uuid::new_v4();
+    assert!(store.admit_request(request, &id).unwrap());
+    assert!(store.revoke_api_key(generated.id).unwrap());
+    assert!(!store.admit_request(Uuid::new_v4(), &id).unwrap());
+    store.end(request, "Completed", 123).unwrap();
+    store.end(request, "Failed", 1000).unwrap();
+    drop(store);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    db.execute("DELETE FROM request_timings", []).unwrap();
+    let secret_found: i64 = db
+        .query_row(
+            "SELECT count(*) FROM api_keys WHERE digest=CAST(? AS BLOB)",
+            [&generated.key],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(secret_found, 0);
+    let store = store::Store::open(&path).unwrap();
+    let rows = serde_json::to_value(store.api_keys().unwrap()).unwrap();
+    let row = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == id)
+        .unwrap();
+    assert_eq!(row["requests"], 1);
+    assert_eq!(row["completed"], 1);
+    assert_eq!(row["failed"], 0);
+    assert_eq!(row["output_tokens"], 123);
+    assert!(row["last_used_at"].as_i64().is_some());
+}
+
+#[tokio::test]
+async fn request_pages_hold_twenty_and_exclude_arrivals_after_the_snapshot() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let mut sorted = Vec::new();
+    for _ in 0..42 {
+        let id = Uuid::new_v4();
+        app.store.begin(id).unwrap();
+        sorted.push(id.to_string());
+    }
+    let read = |page: &str| {
+        Request::get(format!("/api/requests?page={page}"))
+            .header("host", "127.0.0.1:8781")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let router = admin_router(app.clone());
+    let response = router.clone().oneshot(read("1")).await.unwrap();
+    let first: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(first["total"], 42);
+    assert_eq!(first["requests"].as_array().unwrap().len(), 20);
+    assert_eq!(first["requests"][19]["id"], sorted[22]);
+    app.store.begin(Uuid::new_v4()).unwrap();
+    let response = router
+        .oneshot(read(&format!("2&snapshot={}", first["snapshot"])))
+        .await
+        .unwrap();
+    let second: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(second["total"], 42);
+    assert_eq!(second["requests"].as_array().unwrap().len(), 20);
+    assert_eq!(second["requests"][0]["id"], sorted[21]);
+}
+
+#[tokio::test]
 async fn models_does_not_launch_and_admin_is_loopback_only() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -276,18 +522,18 @@ async fn models_does_not_launch_and_admin_is_loopback_only() {
 }
 
 #[tokio::test]
-async fn live_stream_keeps_tool_identity_and_resumes_at_the_durable_token_prefix() {
+async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() {
     let dir = TestDir::new();
     let app = app(&dir);
     let (first, mut first_commands) = worker(&app);
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut body = response.into_body().into_data_stream();
-    let Command::Infer { id, prefix, .. } = receive(&mut first_commands).await else {
+    let Command::Infer { id, tail, .. } = receive(&mut first_commands).await else {
         panic!("expected inference");
     };
-    assert!(prefix.is_empty());
-    frame(&first, id, Some(chunk(vec![22, 43], "{\"choice\":")), vec![
+    assert!(tail.is_empty());
+    frame(&first, id, 0, Some(chunk(vec![22, 43], "{\"choice\":")), vec![
         json!({"type":"response.created","response":{"id":"first-upstream-response","created_at":42}}),
         json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"first-tool","call_id":"original","name":"choose","arguments":""}}),
         json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"first-tool","delta":"{\"choice\":"}),
@@ -296,35 +542,24 @@ async fn live_stream_keeps_tool_identity_and_resumes_at_the_durable_token_prefix
     while visible.len() < 3 {
         visible.extend(sse_data(&body.next().await.unwrap().unwrap()));
     }
-    let db = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
-    let saved: String = db
-        .query_row(
-            "SELECT body FROM frames WHERE request=?",
-            [id.to_string()],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert!(saved.contains("[22,43]"));
     first.pending.lock().unwrap().clear();
     let (second, mut second_commands) = worker(&app);
     let Command::Infer {
-        id: resumed,
-        prefix,
-        ..
+        id: resumed, tail, ..
     } = receive(&mut second_commands).await
     else {
         panic!("expected replacement inference");
     };
     assert_eq!(resumed, id);
-    assert_eq!(prefix[0].tokens, vec![22, 43]);
-    assert_eq!(prefix[0].text, "{\"choice\":");
+    assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![22, 43]);
+    assert_eq!(tail[0].frame.chunk.as_ref().unwrap().text, "{\"choice\":");
 
     let item = json!({"type":"function_call","id":"new-tool","call_id":"new-call","name":"choose","arguments":"{\"choice\":true}"});
-    frame(&second, id, Some(chunk(vec![5], "true}")), vec![
+    frame(&second, id, 1, Some(chunk(vec![5], "true}")), vec![
         json!({"type":"response.created","response":{"id":"new-upstream-response","created_at":45}}),
         json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"new-tool","delta":"true}"}),
     ]).await;
-    frame(&second, id, None, vec![
+    frame(&second, id, 2, None, vec![
         json!({"type":"response.output_item.done","output_index":0,"item":item}),
         json!({"type":"response.completed","response":{"id":"new-upstream-response","output":[item]}}),
     ]).await;
@@ -342,6 +577,73 @@ async fn live_stream_keeps_tool_identity_and_resumes_at_the_durable_token_prefix
     assert_eq!(visible[5]["response"]["created_at"], 42);
     assert_eq!(visible[5]["sequence_number"], 5);
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (first, mut commands) = worker(&app);
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    let Command::Infer { id, request, .. } = receive(&mut commands).await else {
+        panic!("expected inference");
+    };
+    assert!(request.is_some());
+    let object = |key: &str| inferic_protocol::CheckpointObject {
+        key: key.into(),
+        bytes: 42,
+        sha256: "a".repeat(64),
+    };
+    deliver(&first, id, WorkerEvent::InputSaved(object("request"))).await;
+    frame(
+        &first,
+        id,
+        0,
+        Some(chunk(vec![1], "one")),
+        vec![text_delta("one")],
+    )
+    .await;
+    deliver(
+        &first,
+        id,
+        WorkerEvent::BatchSaved(inferic_protocol::CheckpointBatch {
+            first: 0,
+            end: 1,
+            object: object("first batch"),
+        }),
+    )
+    .await;
+    frame(
+        &first,
+        id,
+        1,
+        Some(chunk(vec![2], "two")),
+        vec![text_delta("two")],
+    )
+    .await;
+    let mut visible = Vec::new();
+    while visible.len() < 2 {
+        visible.extend(sse_data(&stream.next().await.unwrap().unwrap()));
+    }
+    first.pending.lock().unwrap().clear();
+    let (_replacement, mut commands) = worker(&app);
+    let Command::Infer {
+        request,
+        input,
+        batches,
+        tail,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected resume");
+    };
+    assert!(request.is_none());
+    assert_eq!(input.unwrap().key, "request");
+    assert_eq!(batches.len(), 1);
+    assert_eq!(batches[0].object.key, "first batch");
+    assert_eq!(tail.len(), 1);
+    assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![2]);
 }
 
 #[tokio::test]
@@ -415,6 +717,7 @@ type FixtureSocket =
 
 struct LoopbackWorker {
     socket: FixtureSocket,
+    ordinals: HashMap<Uuid, u64>,
     events: mpsc::UnboundedReceiver<SlotEvent>,
 }
 
@@ -440,7 +743,11 @@ impl LoopbackWorker {
             .headers_mut()
             .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
         let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut worker = Self { socket, events };
+        let mut worker = Self {
+            socket,
+            events,
+            ordinals: HashMap::new(),
+        };
         assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
         worker
             .send(Report::Ready {
@@ -459,7 +766,12 @@ impl LoopbackWorker {
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(message) = self.socket.next().await {
                 match message.unwrap() {
-                    WsMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    WsMessage::Text(text) => {
+                        let command = serde_json::from_str(&text).unwrap();
+                        if !matches!(command, Command::Consumed { .. }) {
+                            return command;
+                        }
+                    }
                     WsMessage::Ping(_) => self.socket.flush().await.unwrap(),
                     _ => {}
                 }
@@ -481,9 +793,13 @@ impl LoopbackWorker {
     }
 
     async fn frame(&mut self, id: Uuid, chunk: Option<Chunk>, events: Vec<Value>) {
+        let ordinal = self.ordinals.entry(id).or_default();
+        let next = *ordinal;
+        *ordinal += 1;
         self.send(Report::Frame {
             id,
-            frame: Frame { chunk, events },
+            ordinal: next,
+            pending: pending(chunk, events),
         })
         .await;
     }
@@ -548,6 +864,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         let Command::Infer { id, request, .. } = first.receive().await else {
             panic!("expected Codex request");
         };
+        let request = request.unwrap();
         assert!(
             request["input"]
                 .to_string()
@@ -559,23 +876,13 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
                 "type":"message","id":"temporary","role":"assistant","status":"in_progress","content":[]}}),
             text_delta("Inferic "),
         ]).await;
-        // Wait for the Mac-side journal to commit before simulating worker loss.
-        let db = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
-        loop {
-            let count: i64 = db
-                .query_row("SELECT count(*) FROM frames", [], |row| row.get(0))
-                .unwrap();
-            if count > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
         first.disconnect().await;
         let mut second = LoopbackWorker::attach(&app, address).await;
-        let Command::Infer { id, prefix, .. } = second.receive().await else {
+        let Command::Infer { id, tail, .. } = second.receive().await else {
             panic!("expected resume");
         };
-        assert_eq!(prefix[0].tokens, vec![1]);
+        assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![1]);
+        second.ordinals.insert(id, 1);
         let item = json!({"type":"message","id":"temporary","role":"assistant","status":"completed",
             "content":[{"type":"output_text","text":"Inferic recovery works.","annotations":[]}]});
         let (namespace, name, property) = shell_tool(&request);
@@ -598,14 +905,13 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
                 "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
         ]).await;
         let Command::Infer {
-            id,
-            request,
-            prefix,
+            id, request, tail, ..
         } = second.receive().await
         else {
             panic!("expected tool result request");
         };
-        assert!(prefix.is_empty());
+        assert!(tail.is_empty());
+        let request = request.unwrap();
         let tool_results: Vec<_> = request["input"]
             .as_array()
             .unwrap()
@@ -734,6 +1040,38 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     app.store
         .worker_log(id, "phase", "download artifacts", Some(2500), Some(10_000))
         .unwrap();
+    let phase = |key: &str, status, transfer| inferic_protocol::WorkerPhase {
+        key: key.into(),
+        title: key.into(),
+        status,
+        elapsed_ms: 1000,
+        detail: None,
+        transfer,
+    };
+    use inferic_protocol::PhaseStatus::{Done, Failed, Running};
+    let transfer = |bytes| {
+        Some(inferic_protocol::Transfer {
+            bytes,
+            total_bytes: 100,
+            files: 0,
+            total_files: 1,
+        })
+    };
+    app.store
+        .worker_phase(id, phase("model", Running, transfer(25)))
+        .unwrap();
+    app.store
+        .worker_phase(id, phase("runtime", Running, transfer(0)))
+        .unwrap();
+    app.store
+        .worker_phase(id, phase("model", Running, transfer(75)))
+        .unwrap();
+    app.store
+        .worker_phase(id, phase("model", Failed, None))
+        .unwrap();
+    app.store
+        .worker_phase(id, phase("runtime", Done, transfer(100)))
+        .unwrap();
     app.store.worker_ready(id, 4300).unwrap();
     app.store
         .worker_releasing(id, "Nebius stopped the instance", true)
@@ -771,6 +1109,21 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     assert_eq!(body["worker"]["instance_id"], "computeinstance-test");
     assert_eq!(body["worker"]["ready_ms"], 4300);
     assert_eq!(body["entries"][3]["bytes"], 10_000);
+    let phases = body["phases"].as_array().unwrap();
+    let keys: Vec<_> = phases
+        .iter()
+        .map(|phase| phase["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "allocate", "connect", "model", "runtime", "serve", "release"
+        ]
+    );
+    assert_eq!(phases[2]["status"], "failed");
+    assert_eq!(phases[2]["transfer"]["bytes"], 75);
+    assert_eq!(phases[3]["status"], "done");
+    assert_eq!(phases[5]["status"], "done");
     let entries = body["entries"].as_array().unwrap();
     assert_eq!(
         entries.last().unwrap()["message"],
@@ -845,36 +1198,27 @@ fn spot_worker_history_paginates_without_repeating_rows() {
 }
 
 #[test]
-fn cache_size_tracks_unique_payloads_across_expiry_and_restart() {
+fn upgrade_removes_legacy_payloads_and_retains_timings() {
     let dir = TestDir::new();
     let path = dir.0.join("cache.sqlite");
     let store = store::Store::open(&path).unwrap();
-    let expired = Uuid::new_v4();
-    let retained = Uuid::new_v4();
-    let input = json!({"input": "é"});
-    let frame = json!({"delta": "東京"});
-    let input_bytes = input.to_string().len() as u64;
-    let frame_bytes = frame.to_string().len() as u64;
-
-    store.begin(expired, &input).unwrap();
-    store.checkpoint(expired, 0, &frame).unwrap();
-    assert!(store.checkpoint(expired, 0, &frame).is_err());
-    store.begin(retained, &input).unwrap();
-    assert_eq!(store.cached_bytes(), input_bytes * 2 + frame_bytes);
+    store.begin(Uuid::new_v4()).unwrap();
     drop(store);
-
     let db = rusqlite::Connection::open(&path).unwrap();
-    db.execute(
-        "UPDATE requests SET ended=0 WHERE id=?",
-        [expired.to_string()],
-    )
-    .unwrap();
+    db.execute_batch("CREATE TABLE requests(input TEXT); INSERT INTO requests VALUES ('legacy prompt');
+                      CREATE TABLE frames(body TEXT); INSERT INTO frames VALUES ('legacy response');").unwrap();
     drop(db);
-    let reopened = store::Store::open(&path).unwrap();
-    assert_eq!(reopened.cached_bytes(), input_bytes * 2 + frame_bytes);
-    reopened.expire().unwrap();
-    reopened.expire().unwrap();
-    assert_eq!(reopened.cached_bytes(), input_bytes);
+    let store = store::Store::open(&path).unwrap();
+    assert_eq!(store.timings(1, None).unwrap().requests.len(), 1);
+    let db = rusqlite::Connection::open(&path).unwrap();
+    let legacy: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sqlite_schema WHERE name IN ('requests', 'frames')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(legacy, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -882,6 +1226,17 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     let dir = TestDir::new();
     let app = app(&dir);
     let (active, mut commands) = worker(&app);
+    let (reports, _events) = mpsc::unbounded_channel();
+    *app.slot.lock().unwrap() = Some(Slot {
+        record: SlotRecord {
+            id: active.id,
+            project: "fixture".into(),
+            staging: false,
+        },
+        token: "worker-fixture".into(),
+        reports: SlotReports::Inference(reports),
+        connected: true,
+    });
     let sampler = tokio::spawn(metrics::sample(app.clone()));
     tokio::task::yield_now().await;
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
@@ -892,28 +1247,51 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     frame(
         &active,
         id,
+        0,
         Some(chunk(vec![1, 2, 3, 4], "Hi")),
         vec![text_delta("Hi")],
     )
     .await;
     body.next().await.unwrap().unwrap();
+    app.metrics.worker_sample(
+        active.id,
+        protocol::WorkerResources {
+            cpu_percent: Some(25.0),
+            gpu_percent: Some(80.0),
+            ram_used_bytes: Some(128),
+            ram_total_bytes: Some(256),
+            vram_used_bytes: Some(64),
+            vram_total_bytes: Some(128),
+        },
+    );
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
 
-    let endpoint = Request::get("/api/metrics")
-        .header("host", "127.0.0.1:8781")
-        .body(Body::empty())
-        .unwrap();
-    let response = admin_router(app.clone()).oneshot(endpoint).await.unwrap();
+    let endpoint = || {
+        Request::get("/api/metrics")
+            .header("host", "127.0.0.1:8781")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let admin = admin_router(app.clone());
+    let response = admin.clone().oneshot(endpoint()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let points: Vec<Value> =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(points.len(), 2);
-    assert_eq!(points[0]["cache_bytes"], 0);
+    assert_eq!(points[0]["pending_checkpoint_bytes"], 0);
     assert_eq!(points[1]["tokens_per_second"], 2.0);
     assert_eq!(points[1]["live_requests"], 1);
     assert_eq!(points[1]["dispatched_requests"], 1);
-    assert_eq!(points[1]["cache_bytes"], app.store.cached_bytes());
-    assert!(app.store.cached_bytes() > 0);
+    assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
+    assert!(points[0]["worker"].is_null());
+    assert_eq!(points[1]["worker_id"], active.id.to_string());
+    assert_eq!(points[1]["worker"]["gpu_percent"], 80.0);
+    tokio::time::advance(Duration::from_secs(12)).await;
+    tokio::task::yield_now().await;
+    let response = admin.oneshot(endpoint()).await.unwrap();
+    let points: Vec<Value> =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    assert!(points.last().unwrap()["worker"].is_null());
     sampler.abort();
 }

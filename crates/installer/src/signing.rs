@@ -1,4 +1,5 @@
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
+use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use inferic_artifacts::{Manifest, RELEASE, SignRequest, valid_digest, valid_path};
 use sha2::{Digest, Sha256};
@@ -106,6 +107,102 @@ impl ArtifactStore {
             _ => false,
         };
         ensure!(permitted, "operation not allowed for this worker");
+        self.presign(request, 900)
+    }
+
+    pub fn sign_checkpoint(
+        &self,
+        installation: uuid::Uuid,
+        id: uuid::Uuid,
+        method: &str,
+        key: &str,
+    ) -> Result<String> {
+        ensure!(
+            matches!(method, "GET" | "PUT" | "DELETE"),
+            "invalid checkpoint method"
+        );
+        let name = key.strip_prefix(&format!("checkpoints/{installation}/{id}/"));
+        ensure!(
+            name.is_some_and(|name| {
+                name.split_once('/').is_some_and(|(attempt, object)| {
+                    uuid::Uuid::parse_str(attempt).is_ok() && valid_digest(object)
+                })
+            }),
+            "invalid checkpoint key"
+        );
+        self.presign(
+            &SignRequest {
+                method: method.into(),
+                key: key.into(),
+                query: BTreeMap::new(),
+            },
+            60,
+        )
+    }
+
+    pub async fn delete_checkpoint(
+        &self,
+        installation: uuid::Uuid,
+        id: uuid::Uuid,
+        key: &str,
+    ) -> Result<()> {
+        let url = self.sign_checkpoint(installation, id, "DELETE", key)?;
+        self.http
+            .delete(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?
+            .error_for_status()
+            .map_err(reqwest::Error::without_url)?;
+        Ok(())
+    }
+
+    pub async fn ensure_checkpoint_expiry(&self, installation: uuid::Uuid) -> Result<()> {
+        let request = |method: &str| SignRequest {
+            method: method.into(),
+            key: String::new(),
+            query: BTreeMap::from([("lifecycle".into(), String::new())]),
+        };
+        let response = self
+            .http
+            .get(self.presign(&request("GET"), 60)?)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let configuration = if response.status().is_success() {
+            response.text().await.map_err(reqwest::Error::without_url)?
+        } else {
+            let error = inferic_artifacts::StorageError::from_response(response).await;
+            if error.code != Some("NoSuchLifecycleConfiguration") {
+                return Err(error.into());
+            }
+            "<LifecycleConfiguration xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"></LifecycleConfiguration>".into()
+        };
+        let Some(configuration) = add_checkpoint_expiry(configuration, installation)? else {
+            return Ok(());
+        };
+        let response = self
+            .http
+            .put(self.presign(&request("PUT"), 60)?)
+            .header(reqwest::header::CONTENT_TYPE, "application/xml")
+            .header("x-amz-sdk-checksum-algorithm", "SHA256")
+            .header(
+                "x-amz-checksum-sha256",
+                STANDARD.encode(Sha256::digest(configuration.as_bytes())),
+            )
+            .body(configuration)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(inferic_artifacts::StorageError::from_response(response)
+                .await
+                .into());
+        }
+        Ok(())
+    }
+
+    fn presign(&self, request: &SignRequest, seconds: u32) -> Result<String> {
         let now = OffsetDateTime::now_utc();
         let date = format!("{:04}{:02}{:02}", now.year(), now.month() as u8, now.day());
         let timestamp = format!(
@@ -116,7 +213,11 @@ impl ArtifactStore {
         );
         let scope = format!("{date}/{}/s3/aws4_request", self.region);
         let host = &self.host;
-        let path = format!("/{}/{}", self.bucket, request.key);
+        let path = if request.key.is_empty() {
+            format!("/{}", self.bucket)
+        } else {
+            format!("/{}/{}", self.bucket, request.key)
+        };
         let mut query = request.query.clone();
         query.extend([
             ("X-Amz-Algorithm".into(), "AWS4-HMAC-SHA256".into()),
@@ -125,7 +226,7 @@ impl ArtifactStore {
                 format!("{}/{scope}", self.access_key),
             ),
             ("X-Amz-Date".into(), timestamp.clone()),
-            ("X-Amz-Expires".into(), "900".into()),
+            ("X-Amz-Expires".into(), seconds.to_string()),
             ("X-Amz-SignedHeaders".into(), "host".into()),
         ]);
         let query = query
@@ -155,6 +256,23 @@ impl ArtifactStore {
     }
 }
 
+fn add_checkpoint_expiry(
+    mut configuration: String,
+    installation: uuid::Uuid,
+) -> Result<Option<String>> {
+    let id = format!("<ID>inferic-checkpoints-{installation}</ID>");
+    if configuration.contains(&id) {
+        return Ok(None);
+    }
+    let index = configuration
+        .rfind("</LifecycleConfiguration>")
+        .context("unexpected lifecycle configuration response")?;
+    configuration.insert_str(index, &format!(
+        "<Rule>{id}<Filter><Prefix>checkpoints/{installation}/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule>"
+    ));
+    Ok(Some(configuration))
+}
+
 fn mac(key: &[u8], text: &str) -> Vec<u8> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts arbitrary key lengths");
     mac.update(text.as_bytes());
@@ -178,6 +296,19 @@ fn encode(value: &str) -> String {
 mod tests {
     use super::*;
     use inferic_artifacts::{Artifact, IMAGE, PART_BYTES, REVISION, RUNTIME_PATH};
+
+    #[test]
+    fn checkpoint_expiry_preserves_existing_rules_and_is_idempotent() {
+        let owner = uuid::Uuid::new_v4();
+        let existing =
+            "<LifecycleConfiguration><Rule><ID>existing</ID></Rule></LifecycleConfiguration>";
+        let updated = add_checkpoint_expiry(existing.into(), owner)
+            .unwrap()
+            .unwrap();
+        assert!(updated.contains("<Rule><ID>existing</ID></Rule>"));
+        assert!(updated.contains(&format!("<Prefix>checkpoints/{owner}/</Prefix>")));
+        assert!(add_checkpoint_expiry(updated, owner).unwrap().is_none());
+    }
 
     #[test]
     fn download_urls_are_pinned_to_validated_release_objects() {

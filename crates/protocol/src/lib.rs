@@ -42,19 +42,71 @@ pub struct Frame {
     pub events: Vec<Value>,
 }
 
+pub const CHECKPOINT_WINDOW: usize = 4 * 1024 * 1024;
+pub const WORKER_MESSAGE_LIMIT: usize = 48 * 1024 * 1024;
+// A resume command can carry one large frame plus an unacknowledged prompt.
+pub const WORKER_COMMAND_LIMIT: usize = 80 * 1024 * 1024;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CheckpointObject {
+    pub key: String,
+    pub bytes: usize,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct CheckpointBatch {
+    pub first: u64,
+    pub end: u64,
+    pub object: CheckpointObject,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PendingFrame {
+    pub frame: Frame,
+    pub bytes: usize,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GpuFile {
+    pub path: String,
+    pub object: CheckpointObject,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct GpuCheckpoint {
+    pub worker: Uuid,
+    pub files: Vec<GpuFile>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct CheckpointAccess {
+    pub request: Uuid,
+    pub object: CheckpointObject,
+    pub write: bool,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
     Infer {
         id: Uuid,
-        request: Value,
-        prefix: Vec<Chunk>,
+        request: Option<Value>,
+        input: Option<CheckpointObject>,
+        batches: Vec<CheckpointBatch>,
+        tail: Vec<PendingFrame>,
+        gpu: Option<GpuCheckpoint>,
     },
     Cancel {
         id: Uuid,
     },
+    Consumed {
+        id: Uuid,
+        end: u64,
+    },
     Artifacts {
         manifest: Manifest,
+        owner: Uuid,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         urls: BTreeMap<String, String>,
     },
@@ -81,11 +133,47 @@ pub struct Transfer {
     pub total_files: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhaseStatus {
+    Running,
+    Done,
+    Failed,
+    Interrupted,
+    Skipped,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct WorkerPhase {
+    pub key: String,
+    pub title: String,
+    pub status: PhaseStatus,
+    pub elapsed_ms: u64,
+    pub detail: Option<String>,
+    pub transfer: Option<Transfer>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct WorkerResources {
+    pub cpu_percent: Option<f64>,
+    pub gpu_percent: Option<f64>,
+    pub ram_used_bytes: Option<u64>,
+    pub ram_total_bytes: Option<u64>,
+    pub vram_used_bytes: Option<u64>,
+    pub vram_total_bytes: Option<u64>,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
+    Resources {
+        sample: WorkerResources,
+    },
     Ready {
         context: u32,
+    },
+    WorkerPhase {
+        update: WorkerPhase,
     },
     Phase {
         phase: String,
@@ -96,7 +184,20 @@ pub enum Report {
     },
     Frame {
         id: Uuid,
-        frame: Frame,
+        ordinal: u64,
+        pending: PendingFrame,
+    },
+    InputSaved {
+        id: Uuid,
+        object: CheckpointObject,
+    },
+    BatchSaved {
+        id: Uuid,
+        batch: CheckpointBatch,
+    },
+    Preempting,
+    Handoff {
+        gpu: Option<GpuCheckpoint>,
     },
     Failed {
         id: Option<Uuid>,

@@ -1,6 +1,6 @@
 use crate::{
     app::Shared,
-    http::{ApiError, api_error, auth, internal},
+    http::{ApiError, api_error, internal},
     journal::Journal,
     worker::{Worker, WorkerEvent},
 };
@@ -47,7 +47,7 @@ pub async fn responses(
     headers: HeaderMap,
     Json(mut request): Json<Value>,
 ) -> Result<Response, ApiError> {
-    authorize(&headers, &app)?;
+    let key_id = authorize(&headers, &app)?;
     validate(&request)?;
     if app.paused.load(Ordering::Acquire) || app.manifest.lock().unwrap().is_none() {
         return Err(api_error(
@@ -62,7 +62,9 @@ pub async fn responses(
         )
     })?;
     let id = Uuid::new_v4();
-    app.store.begin(id, &request).map_err(internal)?;
+    if !app.store.admit_request(id, &key_id).map_err(internal)? {
+        return Err(invalid_key());
+    }
     request["store"] = json!(false);
     let (sender, receiver) = mpsc::channel(64);
     let demand = Demand::new(app, id, permit);
@@ -79,14 +81,22 @@ pub async fn responses(
         .into_response())
 }
 
-fn authorize(headers: &HeaderMap, app: &Shared) -> Result<(), ApiError> {
-    if !auth(headers, &app.gateway_key) {
-        return Err(api_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid Inferic API key",
-        ));
-    }
-    Ok(())
+fn authorize(headers: &HeaderMap, app: &Shared) -> Result<String, ApiError> {
+    let key = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Bearer"))
+        .map(|(_, key)| key)
+        .ok_or_else(invalid_key)?;
+    app.store
+        .authenticate_api_key(key)
+        .map_err(internal)?
+        .ok_or_else(invalid_key)
+}
+
+fn invalid_key() -> ApiError {
+    api_error(StatusCode::UNAUTHORIZED, "invalid Inferic API key")
 }
 
 fn validate(request: &Value) -> Result<(), ApiError> {
@@ -161,10 +171,15 @@ struct Demand {
     id: Uuid,
     _permit: OwnedSemaphorePermit,
     outcome: &'static str,
+    output_tokens: u64,
 }
 
 impl Demand {
     fn new(app: Shared, id: Uuid, permit: OwnedSemaphorePermit) -> Self {
+        app.checkpoint_keys
+            .lock()
+            .unwrap()
+            .insert(id, Default::default());
         app.demand.fetch_add(1, Ordering::AcqRel);
         app.wake.notify_one();
         Self {
@@ -172,32 +187,48 @@ impl Demand {
             id,
             _permit: permit,
             outcome: "Cancelled",
+            output_tokens: 0,
         }
     }
 }
 
 impl Drop for Demand {
     fn drop(&mut self) {
+        crate::worker::purge_checkpoints(&self.app, self.id);
         self.app.demand.fetch_sub(1, Ordering::AcqRel);
         self.app.wake.notify_one();
-        if let Err(error) = self.app.store.end(self.id, self.outcome) {
-            tracing::error!(%error, "could not finish transcript");
+        if let Err(error) = self
+            .app
+            .store
+            .end(self.id, self.outcome, self.output_tokens)
+        {
+            tracing::error!(%error, "could not record request outcome");
         }
     }
 }
 
 struct Attempt {
+    app: Shared,
     worker: Arc<Worker>,
     id: Uuid,
-    frames: mpsc::Receiver<WorkerEvent>,
+    frames: mpsc::UnboundedReceiver<WorkerEvent>,
     finished: bool,
 }
 
 impl Attempt {
-    fn open(worker: Arc<Worker>, id: Uuid, request: Value, journal: &Journal) -> Option<Self> {
-        let (sender, frames) = mpsc::channel(32);
+    fn open(
+        app: &Shared,
+        worker: Arc<Worker>,
+        id: Uuid,
+        request: Option<Value>,
+        journal: &Journal<'_>,
+    ) -> Option<Self> {
+        let (sender, frames) = mpsc::unbounded_channel();
         worker.pending.lock().unwrap().insert(id, sender);
+        app.checkpoint_keys.lock().unwrap().get_mut(&id)?.worker = Some(worker.id);
+        app.metrics.dispatched();
         let attempt = Self {
+            app: app.clone(),
             worker,
             id,
             frames,
@@ -209,7 +240,10 @@ impl Attempt {
             .send(Command::Infer {
                 id,
                 request,
-                prefix: journal.prefix.clone(),
+                input: journal.input.clone(),
+                batches: journal.batches.clone(),
+                tail: journal.tail.iter().cloned().collect(),
+                gpu: journal.gpu.as_deref().cloned(),
             })
             .ok()?;
         Some(attempt)
@@ -219,6 +253,12 @@ impl Attempt {
 impl Drop for Attempt {
     fn drop(&mut self) {
         self.worker.pending.lock().unwrap().remove(&self.id);
+        self.app.metrics.undispatched();
+        if let Some(state) = self.app.checkpoint_keys.lock().unwrap().get_mut(&self.id)
+            && state.worker == Some(self.worker.id)
+        {
+            state.worker = None;
+        }
         if !self.finished {
             let _ = self.worker.send.send(Command::Cancel { id: self.id });
         }
@@ -226,7 +266,7 @@ impl Drop for Attempt {
 }
 
 async fn run(mut demand: Demand, id: Uuid, request: Value, output: Events) {
-    let result = stream(&demand.app, id, &request, &output).await;
+    let result = stream(&demand.app, id, request, &output, &mut demand.output_tokens).await;
     demand.outcome = match &result {
         Ok(outcome) => outcome,
         Err(_) => "Failed",
@@ -240,8 +280,9 @@ async fn run(mut demand: Demand, id: Uuid, request: Value, output: Events) {
 async fn stream(
     app: &Shared,
     id: Uuid,
-    request: &Value,
+    request: Value,
     output: &Events,
+    output_tokens: &mut u64,
 ) -> Result<&'static str, String> {
     let started = Instant::now();
     let mut deadline = started + DEADLINE;
@@ -254,8 +295,8 @@ async fn stream(
     };
     let mut ready = app.ready.subscribe();
     let mut previous_worker = None;
-    let mut journal = Journal::new(id);
-    let mut ordinal = 0;
+    let mut journal = Journal::new(id, &app.metrics);
+    let mut request = Some(request);
     loop {
         let worker = tokio::select! {
             worker = wait_worker(&mut ready, previous_worker) => worker?,
@@ -263,7 +304,7 @@ async fn stream(
             _ = sleep_until(deadline) => return Err(timeout()),
         };
         previous_worker = Some(worker.id);
-        let Some(mut attempt) = Attempt::open(worker, id, request.clone(), &journal) else {
+        let Some(mut attempt) = Attempt::open(app, worker, id, request.clone(), &journal) else {
             continue;
         };
         loop {
@@ -276,8 +317,30 @@ async fn stream(
                 recovery_started.get_or_insert_with(Instant::now);
                 break;
             };
-            let mut frame = match event {
-                WorkerEvent::Frame(frame) => frame,
+            let frame = match event {
+                WorkerEvent::Frame { ordinal, pending } => {
+                    let mut frame = pending.frame.clone();
+                    if !journal.received(ordinal, pending) {
+                        return Err("worker checkpoint frame is out of order".into());
+                    }
+                    journal.normalize(&mut frame);
+                    frame
+                }
+                WorkerEvent::CacheSaved(gpu) => {
+                    journal.gpu = Some(gpu);
+                    continue;
+                }
+                WorkerEvent::InputSaved(object) => {
+                    journal.input = Some(object);
+                    request = None;
+                    continue;
+                }
+                WorkerEvent::BatchSaved(batch) => {
+                    if !journal.saved(batch) {
+                        return Err("worker checkpoint acknowledgement is out of order".into());
+                    }
+                    continue;
+                }
                 WorkerEvent::Failed {
                     message,
                     retryable: false,
@@ -311,15 +374,10 @@ async fn stream(
                     break;
                 }
             };
-            journal.normalize(&mut frame);
-            app.store.checkpoint(id, ordinal, &frame).map_err(|error| {
-                let _ = internal(error);
-                "could not checkpoint inference".to_owned()
-            })?;
-            ordinal += 1;
             let tokens = frame.chunk.as_ref().map_or(0, |chunk| chunk.tokens.len());
             if tokens > 0 {
                 app.metrics.record_tokens(tokens);
+                *output_tokens += tokens as u64;
                 deadline = Instant::now() + DEADLINE;
             }
             let has_output = frame.events.iter().any(|event| {
@@ -365,6 +423,10 @@ async fn stream(
                     });
                 }
             }
+            let _ = attempt.worker.send.send(Command::Consumed {
+                id,
+                end: journal.next,
+            });
         }
     }
 }

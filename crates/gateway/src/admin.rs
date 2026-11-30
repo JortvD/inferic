@@ -13,7 +13,7 @@ use axum::{
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
 use inferic_installer as installer;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     sync::{Arc, atomic::Ordering},
@@ -36,6 +36,10 @@ fn dashboard_routes(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
+        .route("/api/keys", get(api_keys).post(create_api_key))
+        .route("/api/keys/{id}", post(edit_api_key))
+        .route("/api/keys/{id}/revoke", post(revoke_api_key))
+        .route("/api/requests", get(request_history))
         .route("/api/metrics", get(metrics::history))
         .route("/api/install", post(install))
         .route("/api/install/projects", post(discover_projects))
@@ -46,6 +50,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
         .route_service("/", ServeFile::new(format!("{web}/index.html")))
+        .route_service("/keys", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))
         .nest_service("/assets", ServeDir::new(format!("{web}/assets")))
@@ -130,11 +135,27 @@ struct WorkerHistoryQuery {
     before: Option<i64>,
 }
 
+#[derive(Serialize)]
+struct WorkerListing {
+    #[serde(flatten)]
+    page: store::WorkerPage,
+    placement_notes: Vec<String>,
+}
+
 async fn workers(
     State(app): State<Shared>,
     Query(query): Query<WorkerHistoryQuery>,
-) -> Result<Json<store::WorkerPage>, ApiError> {
-    app.store.workers(query.before).map(Json).map_err(internal)
+) -> Result<Json<WorkerListing>, ApiError> {
+    let page = app.store.workers(query.before).map_err(internal)?;
+    let placement_notes = if query.before.is_none() {
+        app.status.lock().unwrap().attempts.clone()
+    } else {
+        Vec::new()
+    };
+    Ok(Json(WorkerListing {
+        page,
+        placement_notes,
+    }))
 }
 
 async fn worker_history(
@@ -155,7 +176,6 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         .await
         .as_ref()
         .map(|cloud| cloud.bucket_project.clone());
-    let recent_requests = app.store.timings().map_err(internal)?;
     Ok(Json(json!({
         "gateway": format!("{}/v1", app.origin),
         "worker": app.status.lock().unwrap().clone(),
@@ -166,8 +186,112 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "paused": app.paused.load(Ordering::Relaxed),
         "requests": app.demand.load(Ordering::Relaxed),
         "idle_seconds": *app.idle_secs.lock().unwrap(),
-        "recent_requests": recent_requests,
     })))
+}
+
+async fn api_keys(State(app): State<Shared>) -> Result<impl IntoResponse, ApiError> {
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(app.store.api_keys().map_err(internal)?),
+    ))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySettings {
+    name: String,
+    expires_at: Option<i64>,
+}
+
+impl KeySettings {
+    fn validate(&self) -> Result<(&str, Option<i64>), ApiError> {
+        let name = self.name.trim();
+        if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Use a name of 1–80 characters.",
+            ));
+        }
+        let now = store::now() as i64;
+        if self
+            .expires_at
+            .is_some_and(|expiry| expiry <= now || expiry > 253_402_300_799)
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Choose a future expiry date.",
+            ));
+        }
+        Ok((name, self.expires_at))
+    }
+}
+
+async fn create_api_key(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<KeySettings>,
+) -> Result<impl IntoResponse, ApiError> {
+    same_origin(&headers)?;
+    let (name, expiry) = settings.validate()?;
+    Ok((
+        StatusCode::CREATED,
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(app.store.create_api_key(name, expiry).map_err(internal)?),
+    ))
+}
+
+async fn edit_api_key(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(settings): Json<KeySettings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let (name, expiry) = settings.validate()?;
+    if !app.store.edit_api_key(id, name, expiry).map_err(internal)? {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Only active keys can be edited.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeKey {}
+
+async fn revoke_api_key(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    Json(_): Json<RevokeKey>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if !app.store.revoke_api_key(id).map_err(internal)? {
+        return Err(api_error(StatusCode::NOT_FOUND, "API key not found."));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct RequestQuery {
+    page: Option<u32>,
+    snapshot: Option<i64>,
+}
+
+async fn request_history(
+    State(app): State<Shared>,
+    Query(query): Query<RequestQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let page = app
+        .store
+        .timings(query.page.unwrap_or(1), query.snapshot)
+        .map_err(internal)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(page),
+    ))
 }
 
 async fn admin_loopback(request: axum::extract::Request, next: axum::middleware::Next) -> Response {

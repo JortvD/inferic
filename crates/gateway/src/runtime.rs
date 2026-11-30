@@ -24,7 +24,7 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
         "wait for active requests before installing"
     );
     ensure!(
-        app.slot.lock().unwrap().is_none(),
+        app.slot.lock().unwrap().is_none() && app.draining.lock().unwrap().is_none(),
         "wait for the current worker to stop before installing"
     );
     if let Some(previous) = app
@@ -38,13 +38,44 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     }
     worker::require_worker_binary().await?;
     let cloud = Arc::new(installer::connect(app.owner, input.clone()).await?);
-    let projects = cloud.inventory().await?.projects;
+    let inventory = cloud.inventory().await?;
     app.store.seal(&app.encryption_key, "provider", &input)?;
-    app.status.lock().unwrap().projects = projects;
+    app.status
+        .lock()
+        .unwrap()
+        .update_offers(cloud.provider.name(), &inventory.placements);
     *app.installed.lock().await = Some(cloud);
+    app.checkpoints_ready.store(false, Ordering::Release);
     app.staging_requested.store(true, Ordering::Release);
     app.wake.notify_one();
     Ok(())
+}
+
+pub async fn refresh_offers(app: Shared) {
+    let mut timer = tokio::time::interval(Duration::from_secs(60));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    timer.tick().await;
+    loop {
+        timer.tick().await;
+        let Some(cloud) = app.installed.lock().await.clone() else {
+            continue;
+        };
+        match cloud.inventory().await {
+            Ok(inventory) => {
+                let current = app.installed.lock().await;
+                if current
+                    .as_ref()
+                    .is_some_and(|value| Arc::ptr_eq(value, &cloud))
+                {
+                    app.status
+                        .lock()
+                        .unwrap()
+                        .update_offers(cloud.provider.name(), &inventory.placements);
+                }
+            }
+            Err(error) => tracing::debug!(%error, "could not refresh dashboard offers"),
+        }
+    }
 }
 
 pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
@@ -66,7 +97,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         state(app, "connecting", None);
         let cloud = Arc::new(installer::connect(app.owner, config).await?);
         if let Ok(inventory) = cloud.inventory().await {
-            app.status.lock().unwrap().projects = inventory.projects;
+            app.status
+                .lock()
+                .unwrap()
+                .update_offers(cloud.provider.name(), &inventory.placements);
         }
         *app.installed.lock().await = Some(cloud);
         if app.manifest.lock().unwrap().is_none() {
@@ -80,6 +114,11 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         }
         return Ok(());
     };
+    if app.draining.lock().unwrap().is_none()
+        && let Some(orphan) = app.store.get::<SlotRecord>("draining_slot")?
+    {
+        release_resources(app, &cloud, &orphan).await?;
+    }
     if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
         if orphan.staging {
             let mut status = app.status.lock().unwrap();
@@ -115,6 +154,12 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     if app.manifest.lock().unwrap().is_none() {
         return Ok(());
     }
+    if !app.checkpoints_ready.load(Ordering::Acquire) {
+        cloud.artifacts.ensure_checkpoint_expiry(app.owner).await.context(
+            "configure checkpoint expiry in Object Storage; grant the storage key lifecycle read and write permissions"
+        )?;
+        app.checkpoints_ready.store(true, Ordering::Release);
+    }
     if app.paused.load(Ordering::Acquire) {
         state(app, "paused", None);
         return Ok(());
@@ -126,7 +171,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     worker::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
     let inventory = cloud.inventory().await?;
-    app.status.lock().unwrap().projects = inventory.projects;
+    app.status
+        .lock()
+        .unwrap()
+        .update_offers(cloud.provider.name(), &inventory.placements);
     if inventory.placements.is_empty() {
         state(
             app,
@@ -158,16 +206,21 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         };
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
-        let (reports, events) = mpsc::unbounded_channel();
+        let (reports, mut events) = mpsc::unbounded_channel();
         let (record, request) = open_slot(app, launch, Allocation::Inference { offer, reports })?;
         let result = run_gpu(
             app,
             project.as_ref(),
             cloud.provider.name(),
             request,
-            events,
+            &mut events,
         )
         .await;
+        if matches!(&result, Ok("preempting")) {
+            begin_handoff(app, &cloud, record, events).await?;
+            app.wake.notify_one();
+            return Ok(());
+        }
         let served = app.status.lock().unwrap().state == "ready";
         let outcome = match &result {
             Ok(reason) => (*reason).to_owned(),
@@ -236,7 +289,6 @@ fn open_slot(
         reports,
         connected: false,
     });
-    app.status.lock().unwrap().phases.clear();
     Ok((
         record,
         InstanceRequest {
@@ -260,6 +312,63 @@ async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRec
         ));
     }
     state(app, "cleaning_up", None);
+    release_resources(app, cloud, record).await
+}
+
+async fn begin_handoff(
+    app: &Shared,
+    cloud: &Arc<installer::Installation>,
+    record: SlotRecord,
+    mut events: mpsc::UnboundedReceiver<SlotEvent>,
+) -> Result<()> {
+    app.ready.send_replace(None);
+    // The previous draining worker must be gone before allocating a third VM.
+    while app.draining.lock().unwrap().is_some() {
+        sleep(Duration::from_millis(200)).await;
+    }
+    app.store.move_to_draining()?;
+    {
+        let mut slot = app.slot.lock().unwrap();
+        *app.draining.lock().unwrap() = slot.take();
+    }
+    record_spot(app.store.worker_draining(record.id));
+    let cloud = cloud.clone();
+    let app = app.clone();
+    tokio::spawn(async move {
+        let _ = tokio::time::timeout(Duration::from_secs(50), async {
+            while let Some(event) = events.recv().await {
+                if matches!(event, SlotEvent::Disconnected | SlotEvent::Failed(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+        drop(events);
+        record_spot(app.store.worker_releasing(
+            record.id,
+            "Worker received a shutdown notice",
+            false,
+        ));
+        loop {
+            match release_resources(&app, &cloud, &record).await {
+                Ok(()) => break,
+                Err(error) => {
+                    tracing::warn!(worker = %record.id, %error, "draining worker cleanup will retry");
+                    sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
+        app.draining.lock().unwrap().take();
+        app.wake.notify_one();
+    });
+    Ok(())
+}
+
+async fn release_resources(
+    app: &Shared,
+    cloud: &installer::Installation,
+    record: &SlotRecord,
+) -> Result<()> {
     let project = cloud.provider.project(&record.project)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
@@ -388,7 +497,7 @@ async fn run_gpu(
     project: &dyn ComputeProject,
     provider_name: &str,
     request: InstanceRequest,
-    mut events: mpsc::UnboundedReceiver<SlotEvent>,
+    events: &mut mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<&'static str> {
     let began = Instant::now();
     let allocation_deadline = began + Duration::from_secs(60);
@@ -419,6 +528,7 @@ async fn run_gpu(
                     record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
                     state(app, "ready", None);
                 }
+                Some(SlotEvent::Preempting) => return Ok("preempting"),
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::Disconnected) | None => return Err(anyhow!("worker connection lost")),
             },
@@ -428,7 +538,6 @@ async fn run_gpu(
                         Status::Ready if !allocated => {
                             allocated = true;
                             let elapsed_ms = began.elapsed().as_millis() as u64;
-                            app.status.lock().unwrap().phases.push(json!({"phase":"allocated","elapsed_ms":elapsed_ms}));
                             record_spot(app.store.worker_booting(request.id, elapsed_ms));
                             state(app, "booting", None);
                         }

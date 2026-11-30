@@ -1,0 +1,435 @@
+use anyhow::{Context, Result, ensure};
+use bytes::Bytes;
+use inferic_protocol::{
+    CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
+    Report, WORKER_MESSAGE_LIMIT,
+};
+use reqwest::{Client, Method};
+use serde::{Serialize, de::DeserializeOwned};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::VecDeque,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    time::{Instant, sleep, sleep_until, timeout},
+};
+use uuid::Uuid;
+
+const BATCH_BYTES: usize = 256 * 1024;
+const BATCH_DELAY: Duration = Duration::from_millis(250);
+
+#[derive(Clone)]
+pub struct Storage {
+    client: Client,
+    signer: String,
+    token: String,
+    pub attempt: Uuid,
+    owner: Uuid,
+}
+
+impl Storage {
+    pub fn new(config: &super::Config, owner: Uuid) -> Result<Self> {
+        Ok(Self {
+            client: super::client(false)?,
+            signer: format!("{}/worker/{}/checkpoint", config.origin, config.id),
+            token: config.token.clone(),
+            attempt: config.id,
+            owner,
+        })
+    }
+
+    async fn url(&self, request: Uuid, object: &CheckpointObject, write: bool) -> Result<String> {
+        let response = self
+            .client
+            .post(&self.signer)
+            .bearer_auth(&self.token)
+            .json(&CheckpointAccess {
+                request,
+                object: object.clone(),
+                write,
+            })
+            .send()
+            .await?
+            .error_for_status()?;
+        let reply: serde_json::Value = response.json().await?;
+        Ok(reply["url"]
+            .as_str()
+            .context("missing checkpoint URL")?
+            .to_owned())
+    }
+
+    pub async fn put(&self, id: Uuid, value: &impl Serialize) -> Result<CheckpointObject> {
+        self.put_bytes(id, Bytes::from(serde_json::to_vec(value)?))
+            .await
+    }
+
+    pub async fn put_bytes(&self, id: Uuid, bytes: Bytes) -> Result<CheckpointObject> {
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        let owner = self.owner;
+        let object = CheckpointObject {
+            key: format!("checkpoints/{owner}/{id}/{}/{sha256}", self.attempt),
+            bytes: bytes.len(),
+            sha256,
+        };
+        self.retry(|| async {
+            let url = self.url(id, &object, true).await?;
+            let response = self
+                .client
+                .request(Method::PUT, url)
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .body(bytes.clone())
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?;
+            if response.status() != reqwest::StatusCode::PRECONDITION_FAILED {
+                response
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)?;
+            }
+            Ok(())
+        })
+        .await?;
+        Ok(object)
+    }
+
+    pub async fn get<T: DeserializeOwned>(&self, id: Uuid, object: &CheckpointObject) -> Result<T> {
+        Ok(serde_json::from_slice(&self.get_bytes(id, object).await?)?)
+    }
+
+    pub async fn get_bytes(&self, id: Uuid, object: &CheckpointObject) -> Result<Vec<u8>> {
+        self.retry(|| async {
+            let url = self.url(id, object, false).await?;
+            let mut response = self
+                .client
+                .get(url)
+                .send()
+                .await
+                .map_err(reqwest::Error::without_url)?
+                .error_for_status()
+                .map_err(reqwest::Error::without_url)?;
+            let mut bytes = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(reqwest::Error::without_url)?
+            {
+                ensure!(
+                    bytes.len().saturating_add(chunk.len()) <= object.bytes,
+                    "oversized checkpoint"
+                );
+                bytes.extend_from_slice(&chunk);
+            }
+            ensure!(
+                bytes.len() == object.bytes && hex::encode(Sha256::digest(&bytes)) == object.sha256,
+                "checkpoint checksum mismatch"
+            );
+            Ok(bytes)
+        })
+        .await
+    }
+
+    async fn retry<T, F>(&self, mut operation: impl FnMut() -> F) -> Result<T>
+    where
+        F: Future<Output = Result<T>>,
+    {
+        let mut delay = Duration::from_millis(250);
+        loop {
+            match timeout(Duration::from_secs(30), operation()).await {
+                Ok(Ok(value)) => return Ok(value),
+                Ok(Err(error)) => tracing::debug!(%error, "checkpoint operation will retry"),
+                Err(_) => tracing::debug!("checkpoint operation timed out"),
+            }
+            sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(4));
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Flow {
+    credits: Arc<Semaphore>,
+    pending: Arc<Mutex<VecDeque<(u64, OwnedSemaphorePermit)>>>,
+}
+
+impl Flow {
+    pub fn new() -> Self {
+        Self {
+            credits: Arc::new(Semaphore::new(CHECKPOINT_WINDOW)),
+            pending: Arc::default(),
+        }
+    }
+
+    async fn reserve(&self, ordinal: u64, bytes: usize) -> Result<()> {
+        let permit = self
+            .credits
+            .clone()
+            .acquire_many_owned(credits(bytes))
+            .await?;
+        self.pending.lock().unwrap().push_back((ordinal, permit));
+        Ok(())
+    }
+
+    pub fn consumed(&self, end: u64) {
+        let mut pending = self.pending.lock().unwrap();
+        while pending.front().is_some_and(|(ordinal, _)| *ordinal < end) {
+            pending.pop_front();
+        }
+    }
+}
+
+fn credits(bytes: usize) -> u32 {
+    bytes.clamp(1, CHECKPOINT_WINDOW) as u32
+}
+
+struct Entry {
+    ordinal: u64,
+    pending: PendingFrame,
+    _credit: OwnedSemaphorePermit,
+}
+
+pub struct Writer {
+    entries: mpsc::Sender<Entry>,
+    flow: Flow,
+    credits: Arc<Semaphore>,
+    task: tokio::task::JoinHandle<Result<()>>,
+}
+
+impl Writer {
+    pub fn new(storage: Storage, reports: mpsc::Sender<Report>, id: Uuid, flow: Flow) -> Self {
+        let (entries, receiver) = mpsc::channel(64);
+        Self {
+            entries,
+            flow,
+            credits: Arc::new(Semaphore::new(CHECKPOINT_WINDOW)),
+            task: tokio::spawn(upload(storage, reports, id, receiver)),
+        }
+    }
+
+    pub async fn frame(
+        &self,
+        reports: &mpsc::Sender<Report>,
+        id: Uuid,
+        ordinal: u64,
+        frame: Frame,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&frame)?.len();
+        ensure!(
+            bytes <= WORKER_MESSAGE_LIMIT - 1024,
+            "checkpoint frame exceeds worker message limit"
+        );
+        let pending = PendingFrame { frame, bytes };
+        self.flow.reserve(ordinal, bytes).await?;
+        let entry = self.reserve(ordinal, pending.clone()).await?;
+        reports
+            .send(Report::Frame {
+                id,
+                ordinal,
+                pending,
+            })
+            .await?;
+        self.entries.send(entry).await?;
+        Ok(())
+    }
+
+    pub async fn replay(&self, first: u64, tail: Vec<PendingFrame>) -> Result<()> {
+        for (offset, pending) in tail.into_iter().enumerate() {
+            let entry = self.reserve(first + offset as u64, pending).await?;
+            self.entries.send(entry).await?;
+        }
+        Ok(())
+    }
+
+    async fn reserve(&self, ordinal: u64, pending: PendingFrame) -> Result<Entry> {
+        let credits = credits(pending.bytes);
+        let permit = self.credits.clone().acquire_many_owned(credits).await?;
+        Ok(Entry {
+            ordinal,
+            pending,
+            _credit: permit,
+        })
+    }
+
+    pub async fn finish(&mut self) -> Result<()> {
+        let (closed, receiver) = mpsc::channel(1);
+        drop(receiver);
+        drop(std::mem::replace(&mut self.entries, closed));
+        (&mut self.task).await??;
+        Ok(())
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn upload(
+    storage: Storage,
+    reports: mpsc::Sender<Report>,
+    id: Uuid,
+    mut queue: mpsc::Receiver<Entry>,
+) -> Result<()> {
+    while let Some(entry) = queue.recv().await {
+        let first = entry.ordinal;
+        let mut bytes = entry.pending.bytes;
+        let mut entries = vec![entry];
+        let deadline = Instant::now() + BATCH_DELAY;
+        while bytes < BATCH_BYTES {
+            let entry = tokio::select! {
+                biased;
+                _ = sleep_until(deadline) => None,
+                entry = queue.recv() => entry,
+            };
+            let Some(entry) = entry else { break };
+            ensure!(
+                entry.ordinal == first + entries.len() as u64,
+                "checkpoint batch gap"
+            );
+            bytes += entry.pending.bytes;
+            entries.push(entry);
+        }
+        let frames: Vec<_> = entries.iter().map(|entry| &entry.pending.frame).collect();
+        let object = storage.put(id, &frames).await?;
+        let batch = CheckpointBatch {
+            first,
+            end: first + frames.len() as u64,
+            object,
+        };
+        reports.send(Report::BatchSaved { id, batch }).await?;
+        // Return credits after the gateway's acknowledgement is queued ahead of new frames.
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn worker_uploads_a_batch_directly_and_can_read_it_after_acknowledgment() {
+        use axum::{
+            Json, Router, body::Bytes as AxumBytes, extract::Path, http::StatusCode,
+            response::IntoResponse, routing::post,
+        };
+        use serde_json::json;
+        use std::collections::HashMap;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let objects = Arc::new(Mutex::new(HashMap::<String, AxumBytes>::new()));
+        let reads = objects.clone();
+        let server = Router::new()
+            .route(
+                "/sign",
+                post(move |Json(access): Json<CheckpointAccess>| async move {
+                    Json(
+                        json!({ "url": format!("http://{address}/objects/{}", access.object.key) }),
+                    )
+                }),
+            )
+            .route(
+                "/objects/{*key}",
+                axum::routing::put(move |Path(key): Path<String>, body: AxumBytes| {
+                    let objects = objects.clone();
+                    async move {
+                        use std::collections::hash_map::Entry;
+                        match objects.lock().unwrap().entry(key) {
+                            Entry::Occupied(_) => StatusCode::PRECONDITION_FAILED,
+                            Entry::Vacant(entry) => {
+                                entry.insert(body);
+                                StatusCode::OK
+                            }
+                        }
+                    }
+                })
+                .get(move |Path(key): Path<String>| {
+                    let reads = reads.clone();
+                    async move {
+                        match reads.lock().unwrap().get(&key) {
+                            Some(bytes) => bytes.clone().into_response(),
+                            None => StatusCode::NOT_FOUND.into_response(),
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let storage = Storage {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            signer: format!("http://{address}/sign"),
+            token: "fixture".into(),
+            attempt: Uuid::new_v4(),
+            owner: Uuid::new_v4(),
+        };
+        let id = Uuid::new_v4();
+        let (reports, mut events) = mpsc::channel(8);
+        let mut writer = Writer::new(storage.clone(), reports.clone(), id, Flow::new());
+        writer
+            .frame(
+                &reports,
+                id,
+                0,
+                Frame {
+                    chunk: None,
+                    events: vec![json!({"delta":"one"})],
+                },
+            )
+            .await
+            .unwrap();
+        writer
+            .frame(
+                &reports,
+                id,
+                1,
+                Frame {
+                    chunk: None,
+                    events: vec![json!({"delta":"two"})],
+                },
+            )
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(3), writer.finish())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Report::Frame { ordinal: 0, .. })
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(Report::Frame { ordinal: 1, .. })
+        ));
+        let Some(Report::BatchSaved { batch, .. }) = events.recv().await else {
+            panic!("expected a durable batch");
+        };
+        assert_eq!((batch.first, batch.end), (0, 2));
+        let frames: Vec<Frame> = storage.get(id, &batch.object).await.unwrap();
+        assert_eq!(frames[1].events[0]["delta"], "two");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_waits_for_all_previous_flow_credits() {
+        let flow = Flow::new();
+        flow.reserve(0, 1).await.unwrap();
+        let waiting = {
+            let flow = flow.clone();
+            tokio::spawn(async move { flow.reserve(1, CHECKPOINT_WINDOW + 1).await.unwrap() })
+        };
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        flow.consumed(1);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(flow.credits.available_permits(), 0);
+        flow.consumed(2);
+        assert_eq!(flow.credits.available_permits(), CHECKPOINT_WINDOW);
+    }
+}

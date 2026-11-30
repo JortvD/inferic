@@ -45,6 +45,7 @@ impl StorageError {
             "ExpiredToken" => Some("ExpiredToken"),
             "RequestTimeTooSkewed" => Some("RequestTimeTooSkewed"),
             "NoSuchBucket" => Some("NoSuchBucket"),
+            "NoSuchLifecycleConfiguration" => Some("NoSuchLifecycleConfiguration"),
             "NoSuchKey" => Some("NoSuchKey"),
             "NoSuchUpload" => Some("NoSuchUpload"),
             "InvalidPart" => Some("InvalidPart"),

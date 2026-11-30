@@ -16,11 +16,14 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
-use inferic_protocol::{Command, Frame, Report};
+use inferic_protocol::{
+    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, PendingFrame,
+    Report, WORKER_MESSAGE_LIMIT,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -77,28 +80,39 @@ impl SlotReports {
 pub(crate) enum SlotEvent {
     Connected(Arc<Worker>),
     Disconnected,
+    Preempting,
     Failed(String),
 }
 
 pub(crate) struct Worker {
     pub(crate) id: Uuid,
     pub(crate) send: mpsc::UnboundedSender<Command>,
-    pub(crate) pending: Mutex<HashMap<Uuid, mpsc::Sender<WorkerEvent>>>,
+    pub(crate) pending: Mutex<HashMap<Uuid, mpsc::UnboundedSender<WorkerEvent>>>,
 }
 
 pub(crate) enum WorkerEvent {
-    Frame(Frame),
+    Frame { ordinal: u64, pending: PendingFrame },
+    InputSaved(CheckpointObject),
+    BatchSaved(CheckpointBatch),
+    CacheSaved(Arc<GpuCheckpoint>),
     Failed { message: String, retryable: bool },
 }
 
 fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
-    app.slot
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|slot| slot.record.id == id && auth(headers, &slot.token))
-        .map(|slot| slot.record.staging)
-        .ok_or_else(|| api_error(StatusCode::UNAUTHORIZED, "invalid worker credentials"))
+    for slots in [&app.slot, &app.draining] {
+        if let Some(slot) = slots
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|slot| slot.record.id == id && auth(headers, &slot.token))
+        {
+            return Ok(slot.record.staging);
+        }
+    }
+    Err(api_error(
+        StatusCode::UNAUTHORIZED,
+        "invalid worker credentials",
+    ))
 }
 
 fn worker_binary_path() -> String {
@@ -198,6 +212,134 @@ pub(crate) async fn sign_artifact(
         .into_response())
 }
 
+#[derive(Default)]
+pub(crate) struct CheckpointAccessState {
+    pub worker: Option<Uuid>,
+    keys: HashSet<String>,
+    snapshots: HashSet<Uuid>,
+}
+
+pub(crate) async fn sign_checkpoint(
+    State(app): State<Shared>,
+    Path(worker): Path<Uuid>,
+    headers: HeaderMap,
+    Json(access): Json<CheckpointAccess>,
+) -> Result<Response, ApiError> {
+    if authorize_worker(&app, worker, &headers)? {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "inference worker required",
+        ));
+    }
+    let cloud = app
+        .installed
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Nebius is unavailable"))?;
+    let object = &access.object;
+    let mut checkpoints = app.checkpoint_keys.lock().unwrap();
+    let state = checkpoints
+        .get(&access.request)
+        .filter(|state| state.worker == Some(worker))
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::FORBIDDEN,
+                "checkpoint request is not assigned to worker",
+            )
+        })?;
+    let permitted = if access.write {
+        object.key
+            == format!(
+                "checkpoints/{}/{}/{worker}/{}",
+                app.owner, access.request, object.sha256
+            )
+            && (1..=WORKER_MESSAGE_LIMIT + 256 * 1024).contains(&object.bytes)
+    } else {
+        state.keys.contains(&object.key)
+            || state.snapshots.iter().any(|snapshot| {
+                checkpoints
+                    .get(snapshot)
+                    .is_some_and(|state| state.keys.contains(&object.key))
+            })
+    };
+    if !permitted {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "checkpoint object is outside the request",
+        ));
+    }
+    let method = if access.write { "PUT" } else { "GET" };
+    let owner_request = object
+        .key
+        .split('/')
+        .nth(2)
+        .and_then(|id| Uuid::parse_str(id).ok())
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "invalid checkpoint key"))?;
+    let url = cloud
+        .artifacts
+        .sign_checkpoint(app.owner, owner_request, method, &object.key)
+        .map_err(|error| api_error(StatusCode::FORBIDDEN, error))?;
+    if access.write {
+        checkpoints
+            .get_mut(&access.request)
+            .unwrap()
+            .keys
+            .insert(object.key.clone());
+    }
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({ "url": url })),
+    )
+        .into_response())
+}
+
+pub(crate) fn purge_checkpoints(app: &Shared, id: Uuid) {
+    let mut registry = app.checkpoint_keys.lock().unwrap();
+    let Some(state) = registry.remove(&id) else {
+        return;
+    };
+    for snapshot in &state.snapshots {
+        if !registry
+            .values()
+            .any(|state| state.snapshots.contains(snapshot))
+            && let Some(cache) = registry.remove(snapshot)
+        {
+            delete_checkpoints(app, *snapshot, cache);
+        }
+    }
+    delete_checkpoints(app, id, state);
+}
+
+fn delete_checkpoints(app: &Shared, id: Uuid, state: CheckpointAccessState) {
+    if state.keys.is_empty() {
+        return;
+    }
+    let app = app.clone();
+    tokio::spawn(async move {
+        let Some(cloud) = app.installed.lock().await.clone() else {
+            return;
+        };
+        for delay in [0, 5, 60] {
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+            }
+            let owner = app.owner;
+            let mut results = futures::stream::iter(state.keys.clone())
+                .map(|key| {
+                    let cloud = cloud.clone();
+                    async move { cloud.artifacts.delete_checkpoint(owner, id, &key).await }
+                })
+                .buffer_unordered(8);
+            while let Some(result) = results.next().await {
+                if let Err(error) = result {
+                    tracing::warn!(request = %id, %error, "checkpoint cleanup failed");
+                }
+            }
+        }
+    });
+}
+
 pub(crate) async fn connect(
     State(app): State<Shared>,
     Path(id): Path<Uuid>,
@@ -206,8 +348,8 @@ pub(crate) async fn connect(
 ) -> Result<Response, ApiError> {
     authorize_worker(&app, id, &headers)?;
     Ok(ws
-        .max_message_size(48 * 1024 * 1024)
-        .max_frame_size(48 * 1024 * 1024)
+        .max_message_size(WORKER_MESSAGE_LIMIT)
+        .max_frame_size(WORKER_MESSAGE_LIMIT)
         .on_upgrade(move |socket| worker_socket(app, id, socket)))
 }
 
@@ -232,13 +374,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
     if let SlotReports::Staging(reports) = &events {
         reports.send(installer::StagingEvent::Connected);
     } else {
-        record_spot(app.store.worker_log(
-            id,
-            "info",
-            "Worker connected to the gateway",
-            None,
-            None,
-        ));
+        record_spot(app.store.worker_connected(id));
         let manifest = app.manifest.lock().unwrap().clone();
         let Some(manifest) = manifest else {
             events.failed("the gateway has no verified artifact manifest".into());
@@ -255,7 +391,11 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                 }),
             None => Default::default(),
         };
-        let _ = worker.send.send(Command::Artifacts { manifest, urls });
+        let _ = worker.send.send(Command::Artifacts {
+            manifest,
+            urls,
+            owner: app.owner,
+        });
     }
     let (mut sink, mut source) = socket.split();
     let writer = async {
@@ -284,6 +424,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         break;
                     };
                     match report {
+                        Report::Resources { sample } if !staging => {
+                            app.metrics.worker_sample(id, sample);
+                        }
                         Report::Ready { context } => {
                             if let SlotReports::Inference(reports) = &events
                                 && context == artifacts::CONTEXT_LIMIT
@@ -321,13 +464,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                     bytes,
                                 ));
                             }
-                            let mut status = app.status.lock().unwrap();
-                            if status.phases.len() == 64 {
-                                status.phases.remove(0);
-                            }
-                            status
-                                .phases
-                                .push(json!({"phase":phase,"elapsed_ms":elapsed_ms,"bytes":bytes}));
+                        }
+                        Report::WorkerPhase { update } if !staging => {
+                            record_spot(app.store.worker_phase(id, update));
                         }
                         Report::StageProgress { step, transfer } if staging => {
                             app.status.lock().unwrap().staging_step(step, transfer);
@@ -352,9 +491,62 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         } => {
                             deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
                         }
-                        Report::Frame { id, frame } => {
-                            deliver(&worker, id, WorkerEvent::Frame(frame)).await
+                        Report::Frame {
+                            id,
+                            ordinal,
+                            pending,
+                        } if !staging => {
+                            deliver(&worker, id, WorkerEvent::Frame { ordinal, pending }).await
                         }
+                        Report::InputSaved { id, object } if !staging => {
+                            deliver(&worker, id, WorkerEvent::InputSaved(object)).await
+                        }
+                        Report::BatchSaved { id, batch } if !staging => {
+                            deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
+                        }
+                        Report::Preempting if !staging => {
+                            app.checkpoint_keys
+                                .lock()
+                                .unwrap()
+                                .entry(id)
+                                .or_insert_with(|| CheckpointAccessState {
+                                    worker: Some(id),
+                                    ..Default::default()
+                                });
+                            if let SlotReports::Inference(reports) = &events {
+                                let _ = reports.send(SlotEvent::Preempting);
+                            }
+                        }
+                        Report::Handoff { gpu } if !staging => {
+                            if let Some(gpu) = gpu.filter(|snapshot| snapshot.worker == id) {
+                                let active: Vec<_> =
+                                    worker.pending.lock().unwrap().keys().copied().collect();
+                                let gpu = Arc::new(gpu);
+                                for request in active {
+                                    let attached = {
+                                        let mut registry = app.checkpoint_keys.lock().unwrap();
+                                        if let Some(state) = registry.get_mut(&request)
+                                            && state.worker == Some(id)
+                                        {
+                                            state.snapshots.insert(id);
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if attached {
+                                        deliver(
+                                            &worker,
+                                            request,
+                                            WorkerEvent::CacheSaved(gpu.clone()),
+                                        )
+                                        .await;
+                                    }
+                                }
+                            }
+                            break;
+                        }
+                        _ => break,
                     }
                 }
                 Message::Close(_) => break,
@@ -363,7 +555,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         }
     };
     tokio::select! { _ = writer => {}, _ = reader => {}, _ = events.closed() => {} }
+    app.metrics.worker_disconnected(id);
     worker.pending.lock().unwrap().clear();
+    {
+        let mut registry = app.checkpoint_keys.lock().unwrap();
+        if !registry.values().any(|state| state.snapshots.contains(&id))
+            && let Some(snapshot) = registry.remove(&id)
+        {
+            delete_checkpoints(&app, id, snapshot);
+        }
+    }
     app.ready.send_if_modified(|ready| {
         if ready.as_ref().is_some_and(|ready| ready.id == id) {
             ready.take();
@@ -378,6 +579,6 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
 pub(crate) async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {
     let sender = worker.pending.lock().unwrap().get(&id).cloned();
     if let Some(sender) = sender {
-        let _ = sender.send(event).await;
+        let _ = sender.send(event);
     }
 }

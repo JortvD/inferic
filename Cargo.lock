@@ -1065,6 +1065,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "subtle",
  "tokio",
  "tokio-stream",
@@ -1082,6 +1083,7 @@ name = "inferic-installer"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "hex",
  "hmac",
  "inferic-artifacts",
@@ -1146,6 +1148,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
  "flate2",
  "futures",
  "hex",

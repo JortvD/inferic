@@ -3,7 +3,6 @@ services:
     build: .
     restart: unless-stopped
     environment:
-      INFERIC_API_KEY: ${INFERIC_API_KEY:?Set INFERIC_API_KEY}
       INFERIC_CONFIG_KEY: ${INFERIC_CONFIG_KEY:?Set INFERIC_CONFIG_KEY}
       INFERIC_DASHBOARD_KEY: ${INFERIC_DASHBOARD_KEY:-}
       INFERIC_ORIGIN: ${INFERIC_ORIGIN:-https://inferic.jortvd.com}

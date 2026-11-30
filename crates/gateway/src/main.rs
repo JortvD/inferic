@@ -20,7 +20,6 @@ use std::{
     },
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tokio::sync::{Notify, Semaphore, watch};
 use uuid::Uuid;
 
@@ -39,11 +38,6 @@ async fn main() -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b".-:".contains(&b)),
         "INFERIC_ORIGIN must be an HTTPS origin"
     );
-    let key = std::env::var("INFERIC_API_KEY").context("set INFERIC_API_KEY")?;
-    ensure!(
-        key.len() >= 24 && key.bytes().all(|b| b.is_ascii_graphic()),
-        "INFERIC_API_KEY must contain at least 24 visible characters"
-    );
     let encryption_key: [u8; 32] = STANDARD
         .decode(std::env::var("INFERIC_CONFIG_KEY").context("set INFERIC_CONFIG_KEY")?)?
         .try_into()
@@ -58,12 +52,13 @@ async fn main() -> Result<()> {
     let app = Arc::new(App {
         store,
         metrics: metrics::LiveMetrics::default(),
-        gateway_key: key,
         encryption_key,
         origin,
         owner,
         installed: tokio::sync::Mutex::new(None),
+        checkpoint_keys: Mutex::default(),
         slot: Mutex::new(None),
+        draining: Mutex::new(None),
         ready: watch::channel(None).0,
         manifest: Mutex::new(manifest),
         demand: AtomicUsize::new(0),
@@ -72,19 +67,21 @@ async fn main() -> Result<()> {
         active: Arc::new(Semaphore::new(4)),
         paused: AtomicBool::new(paused),
         installing: AtomicBool::new(false),
+        checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
         status: Mutex::new(Dashboard::default()),
     });
     tokio::spawn(runtime::supervise(app.clone(), install));
     tokio::spawn(metrics::sample(app.clone()));
+    tokio::spawn(runtime::refresh_offers(app.clone()));
     let expiration = app.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
             if let Err(error) = expiration.store.expire() {
-                tracing::error!(%error, "transcript expiry failed");
+                tracing::error!(%error, "request timing expiry failed");
             }
         }
     });
@@ -93,9 +90,7 @@ async fn main() -> Result<()> {
         && !password.is_empty()
     {
         ensure!(
-            password.len() >= 24
-                && password.bytes().all(|byte| byte.is_ascii_graphic())
-                && !bool::from(password.as_bytes().ct_eq(app.gateway_key.as_bytes())),
+            password.len() >= 24 && password.bytes().all(|byte| byte.is_ascii_graphic()),
             "INFERIC_DASHBOARD_KEY must be a separate password of at least 24 visible characters"
         );
         public = public.merge(admin::remote_dashboard_router(app.clone(), &password));

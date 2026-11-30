@@ -244,11 +244,12 @@ impl Storage {
         .await
     }
 
-    pub async fn download(
+    pub async fn download_with_progress(
         &self,
         artifact: &Artifact,
         signed_url: Option<&String>,
         root: &Path,
+        progress: impl FnMut(u64),
     ) -> Result<()> {
         let target = root.join(&artifact.path);
         fs::create_dir_all(
@@ -260,7 +261,9 @@ impl Storage {
         let partial = root.join(format!("{}.inferic.partial", artifact.path));
         let mut file = fs::File::create(&partial).await?;
         file.set_max_buf_size(8 * 1024 * 1024);
-        let result = self.transfer(artifact, signed_url, &mut file, |_| {}).await;
+        let result = self
+            .transfer(artifact, signed_url, &mut file, progress)
+            .await;
         drop(file);
         if let Err(error) = result {
             let _ = fs::remove_file(&partial).await;
@@ -528,10 +531,18 @@ mod tests {
             sha256: "0".repeat(64),
             range_sha256: Vec::new(),
         };
-        assert!(storage.download(&legacy, Some(&url), &root).await.is_err());
+        assert!(
+            storage
+                .download_with_progress(&legacy, Some(&url), &root, |_| {})
+                .await
+                .is_err()
+        );
         assert!(!root.join(&legacy.path).exists());
         legacy.sha256 = sha256;
-        storage.download(&legacy, Some(&url), &root).await.unwrap();
+        storage
+            .download_with_progress(&legacy, Some(&url), &root, |_| {})
+            .await
+            .unwrap();
         assert_eq!(
             fs::read(root.join(&legacy.path)).await.unwrap().as_slice(),
             data.as_ref()

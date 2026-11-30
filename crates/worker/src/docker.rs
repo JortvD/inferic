@@ -287,8 +287,8 @@ impl EngineDocker {
         )
     }
 
-    pub async fn output<const N: usize>(&self, args: [&str; N]) -> Result<String> {
-        command_output(self.command(), args).await
+    pub async fn output<'a>(&self, args: impl AsRef<[&'a str]>) -> Result<String> {
+        command_output(self.command(), args.as_ref()).await
     }
 }
 
@@ -307,7 +307,7 @@ async fn log_tail(path: std::path::PathBuf) -> String {
     result.unwrap_or_default()
 }
 
-async fn command_output<const N: usize>(mut command: Command, args: [&str; N]) -> Result<String> {
+async fn command_output(mut command: Command, args: &[&str]) -> Result<String> {
     let output = command
         .args(args)
         .output()

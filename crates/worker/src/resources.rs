@@ -1,0 +1,135 @@
+use inferic_protocol::{Report, WorkerResources};
+use std::time::Duration;
+use tokio::{process::Command, sync::mpsc};
+
+pub async fn sample(reports: &mpsc::Sender<Report>) {
+    let mut timer = tokio::time::interval(Duration::from_secs(5));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut previous = None;
+    loop {
+        timer.tick().await;
+        let (cpu, memory, gpu) = tokio::join!(
+            tokio::fs::read_to_string("/proc/stat"),
+            tokio::fs::read_to_string("/proc/meminfo"),
+            gpu(),
+        );
+        let current = cpu.ok().and_then(|text| cpu_ticks(&text));
+        let cpu_percent =
+            current
+                .zip(previous)
+                .and_then(|((total, idle), (old_total, old_idle))| {
+                    let duration = total.checked_sub(old_total)?;
+                    let busy = duration.checked_sub(idle.checked_sub(old_idle)?)?;
+                    (duration > 0).then(|| 100. * busy as f64 / duration as f64)
+                });
+        previous = current;
+        let (ram_used_bytes, ram_total_bytes) = memory
+            .ok()
+            .and_then(|text| ram_bytes(&text))
+            .map_or((None, None), |(used, total)| (Some(used), Some(total)));
+        let (gpu_percent, vram_used_bytes, vram_total_bytes) = gpu
+            .map_or((None, None, None), |(gpu, used, total)| {
+                (Some(gpu), Some(used), Some(total))
+            });
+        let sample = WorkerResources {
+            cpu_percent,
+            gpu_percent,
+            ram_used_bytes,
+            ram_total_bytes,
+            vram_used_bytes,
+            vram_total_bytes,
+        };
+        if matches!(
+            reports.try_send(Report::Resources { sample }),
+            Err(mpsc::error::TrySendError::Closed(_))
+        ) {
+            return;
+        }
+    }
+}
+
+fn cpu_ticks(text: &str) -> Option<(u64, u64)> {
+    let values = text
+        .lines()
+        .next()?
+        .strip_prefix("cpu ")?
+        .split_whitespace()
+        .take(8)
+        .map(str::parse::<u64>)
+        .collect::<Result<Vec<_>, _>>()
+        .ok()?;
+    Some((
+        values.iter().sum(),
+        values.get(3)? + values.get(4).unwrap_or(&0),
+    ))
+}
+
+fn ram_bytes(text: &str) -> Option<(u64, u64)> {
+    let read = |field: &str| -> Option<u64> {
+        let value = text.lines().find_map(|line| line.strip_prefix(field))?;
+        value
+            .split_whitespace()
+            .next()?
+            .parse::<u64>()
+            .ok()?
+            .checked_mul(1024)
+    };
+    let total = read("MemTotal:")?;
+    Some((total.checked_sub(read("MemAvailable:")?)?, total))
+}
+
+async fn gpu() -> Option<(f64, u64, u64)> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=utilization.gpu,memory.used,memory.total",
+                "--format=csv,noheader,nounits",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    gpu_values(std::str::from_utf8(&output.stdout).ok()?)
+}
+
+fn gpu_values(text: &str) -> Option<(f64, u64, u64)> {
+    // Inferic places one GPU per worker.
+    let mut values = text.lines().next()?.split(',').map(str::trim);
+    let load = values.next()?.parse::<f64>().ok()?;
+    let used = values
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024 * 1024)?;
+    let total = values
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024 * 1024)?;
+    ((0. ..=100.).contains(&load) && used <= total && total > 0).then_some((load, used, total))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn measures_linux_host_and_nvidia_usage() {
+        assert_eq!(cpu_ticks("cpu  4 0 2 12 1 0 1 0 4 0\n"), Some((20, 13)));
+        assert_eq!(
+            ram_bytes("MemTotal: 1024 kB\nMemAvailable: 256 kB"),
+            Some((786432, 1048576))
+        );
+        assert_eq!(
+            gpu_values("75, 512, 1024"),
+            Some((75., 536870912, 1073741824))
+        );
+        assert_eq!(gpu_values("N/A, 512, 1024"), None);
+    }
+}

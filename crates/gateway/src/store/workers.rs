@@ -1,5 +1,6 @@
 use super::{Store, now};
 use anyhow::Result;
+use inferic_protocol::{PhaseStatus, WorkerPhase};
 use inferic_provider::Offer;
 use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
@@ -33,6 +34,14 @@ pub struct WorkerPage {
 pub struct WorkerDetail {
     worker: WorkerRecord,
     entries: Vec<WorkerEntry>,
+    phases: Vec<PhaseRecord>,
+}
+
+#[derive(Serialize)]
+struct PhaseRecord {
+    started_at_ms: i64,
+    #[serde(flatten)]
+    update: WorkerPhase,
 }
 
 #[derive(Serialize)]
@@ -69,6 +78,15 @@ pub(super) const SCHEMA: &str = "
         bytes INTEGER
     );
     CREATE INDEX IF NOT EXISTS spot_worker_entry_order ON spot_worker_entries(worker_id, sequence);
+    CREATE TABLE IF NOT EXISTS spot_worker_phases(
+        sequence INTEGER PRIMARY KEY,
+        worker_id TEXT NOT NULL REFERENCES spot_workers(id),
+        key TEXT NOT NULL,
+        started_at_ms INTEGER NOT NULL,
+        body TEXT NOT NULL,
+        UNIQUE(worker_id, key)
+    );
+    CREATE INDEX IF NOT EXISTS spot_worker_phase_order ON spot_worker_phases(worker_id, sequence);
 ";
 
 impl Store {
@@ -97,6 +115,14 @@ impl Store {
             "info",
             "Requested a Nebius spot worker",
             None,
+            None,
+        )?;
+        lifecycle(
+            &tx,
+            &id,
+            "allocate",
+            "Allocate spot VM",
+            PhaseStatus::Running,
             None,
         )?;
         tx.commit()?;
@@ -143,8 +169,80 @@ impl Store {
                 None,
             )?;
         }
+        lifecycle(
+            &tx,
+            &id,
+            "allocate",
+            "Allocate spot VM",
+            PhaseStatus::Done,
+            None,
+        )?;
+        lifecycle(
+            &tx,
+            &id,
+            "connect",
+            "Connect worker to gateway",
+            PhaseStatus::Running,
+            Some("The VM is running. Waiting for the worker service to connect."),
+        )?;
         tx.commit()?;
         Ok(())
+    }
+
+    pub fn worker_connected(&self, id: Uuid) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = id.to_string();
+        lifecycle(
+            &tx,
+            &id,
+            "allocate",
+            "Allocate spot VM",
+            PhaseStatus::Done,
+            None,
+        )?;
+        lifecycle(
+            &tx,
+            &id,
+            "connect",
+            "Connect worker to gateway",
+            PhaseStatus::Done,
+            None,
+        )?;
+        entry(
+            &tx,
+            &id,
+            "info",
+            "Worker connected to the gateway",
+            None,
+            None,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn worker_phase(&self, id: Uuid, mut update: WorkerPhase) -> Result<()> {
+        update.key = update
+            .key
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        update.title = update
+            .title
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(100)
+            .collect();
+        if let Some(detail) = &mut update.detail {
+            *detail = detail
+                .chars()
+                .filter(|c| !c.is_control() || *c == '\n')
+                .take(4000)
+                .collect();
+        }
+        let db = self.0.lock().unwrap();
+        save_phase(&db, &id.to_string(), &update)
     }
 
     pub fn worker_ready(&self, id: Uuid, elapsed_ms: u64) -> Result<()> {
@@ -157,6 +255,14 @@ impl Store {
         )? > 0 {
             entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
         }
+        lifecycle(
+            &tx,
+            &id,
+            "serve",
+            "Serve inference requests",
+            PhaseStatus::Running,
+            None,
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -176,18 +282,48 @@ impl Store {
         Ok(())
     }
 
+    pub fn worker_draining(&self, id: Uuid) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = id.to_string();
+        if tx.execute(
+            "UPDATE spot_workers SET state='draining' WHERE id=? AND state IN ('allocating', 'booting', 'ready')",
+            [&id],
+        )? > 0 {
+            lifecycle(&tx, &id, "drain", "Drain and hand off requests", PhaseStatus::Running,
+                Some("Shutdown notice received. The gateway can launch a replacement while active streams finish or checkpoint."))?;
+            entry(&tx, &id, "warning", "Worker received a shutdown notice", None, None)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn worker_releasing(&self, id: Uuid, outcome: &str, failed: bool) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let id = id.to_string();
         if tx.execute(
-            "UPDATE spot_workers SET state='releasing', outcome=?, failed=? WHERE id=? AND state IN ('allocating', 'booting', 'ready')",
+            "UPDATE spot_workers SET state='releasing', outcome=?, failed=? WHERE id=? AND state IN ('allocating', 'booting', 'ready', 'draining')",
             params![outcome, failed, id],
         )? > 0 {
             entry(&tx, &id, if failed { "error" } else { "info" }, outcome, None, None)?;
+            close_running_phases(&tx, &id, failed, outcome)?;
+            lifecycle(&tx, &id, "release", "Release Nebius resources", PhaseStatus::Running, None)?;
             entry(&tx, &id, "info", "Releasing Nebius resources", None, None)?;
         }
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_to_draining(&self) -> Result<()> {
+        let db = self.0.lock().unwrap();
+        anyhow::ensure!(
+            db.execute(
+                "UPDATE settings SET key='draining_slot' WHERE key='slot'",
+                []
+            )? == 1,
+            "worker slot is missing",
+        );
         Ok(())
     }
 
@@ -201,7 +337,18 @@ impl Store {
              WHERE id=? AND ended_at IS NULL",
             params![now() as i64, id],
         )?;
-        tx.execute("DELETE FROM settings WHERE key='slot'", [])?;
+        tx.execute(
+            "DELETE FROM settings WHERE key IN ('slot', 'draining_slot') AND json_extract(value, '$.id')=?",
+            [&id],
+        )?;
+        lifecycle(
+            &tx,
+            &id,
+            "release",
+            "Release Nebius resources",
+            PhaseStatus::Done,
+            Some("The VM, boot disk, and spot pricing policy have been released."),
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -260,8 +407,112 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(Some(WorkerDetail { worker, entries }))
+        let mut stmt = db.prepare(
+            "SELECT started_at_ms, body FROM spot_worker_phases WHERE worker_id=? ORDER BY sequence",
+        )?;
+        let phases = stmt
+            .query_map([&id], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?
+            .map(|row| {
+                let (started_at_ms, body) = row?;
+                Ok::<_, anyhow::Error>(PhaseRecord {
+                    started_at_ms,
+                    update: serde_json::from_str(&body)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(WorkerDetail {
+            worker,
+            entries,
+            phases,
+        }))
     }
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn save_phase(db: &rusqlite::Connection, id: &str, update: &WorkerPhase) -> Result<()> {
+    db.execute(
+        "INSERT INTO spot_worker_phases(worker_id, key, started_at_ms, body) VALUES (?, ?, ?, ?)
+         ON CONFLICT(worker_id, key) DO UPDATE SET body=json_set(excluded.body, '$.transfer',
+             coalesce(json_extract(excluded.body, '$.transfer'), json_extract(spot_worker_phases.body, '$.transfer')))
+         WHERE json_extract(spot_worker_phases.body, '$.status')='running'",
+        params![id, update.key, now_ms().saturating_sub(update.elapsed_ms) as i64, serde_json::to_string(update)?],
+    )?;
+    Ok(())
+}
+
+fn lifecycle(
+    db: &rusqlite::Connection,
+    id: &str,
+    key: &str,
+    title: &str,
+    status: PhaseStatus,
+    detail: Option<&str>,
+) -> Result<()> {
+    let started: Option<i64> = db
+        .query_row(
+            "SELECT started_at_ms FROM spot_worker_phases WHERE worker_id=? AND key=?",
+            params![id, key],
+            |row| row.get(0),
+        )
+        .optional()?;
+    save_phase(
+        db,
+        id,
+        &WorkerPhase {
+            key: key.into(),
+            title: title.into(),
+            status,
+            elapsed_ms: started.map_or(0, |started| now_ms().saturating_sub(started as u64)),
+            detail: detail.map(str::to_owned),
+            transfer: None,
+        },
+    )
+}
+
+fn close_running_phases(
+    db: &rusqlite::Connection,
+    id: &str,
+    failed: bool,
+    outcome: &str,
+) -> Result<()> {
+    let mut stmt = db.prepare(
+        "SELECT started_at_ms, body FROM spot_worker_phases
+         WHERE worker_id=? AND json_extract(body, '$.status')='running'",
+    )?;
+    let phases = stmt
+        .query_map([id], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let explicit_failure: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM spot_worker_phases WHERE worker_id=? AND json_extract(body, '$.status')='failed')",
+        [id], |row| row.get(0),
+    )?;
+    let single_failed_phase = failed && !explicit_failure && phases.len() == 1;
+    for (started, body) in phases {
+        let mut update: WorkerPhase = serde_json::from_str(&body)?;
+        update.status = if update.key == "serve" || (update.key == "drain" && !failed) {
+            PhaseStatus::Done
+        } else if single_failed_phase {
+            PhaseStatus::Failed
+        } else {
+            PhaseStatus::Interrupted
+        };
+        update.elapsed_ms = now_ms().saturating_sub(started as u64);
+        let details = update.detail.get_or_insert_with(String::new);
+        if !details.is_empty() {
+            details.push('\n');
+        }
+        details.push_str(outcome);
+        save_phase(db, id, &update)?;
+    }
+    Ok(())
 }
 
 fn read_worker(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {

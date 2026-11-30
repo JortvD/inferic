@@ -1,5 +1,6 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { ArtifactStaging, NebiusSetup, post, type StagingStatus } from "./nebius";
 import "./style.css";
 
 interface Project {
@@ -32,9 +33,11 @@ interface Status {
     projects: Project[];
     phases: Phase[];
     attempts: string[];
+    staging: StagingStatus | null;
   };
   artifact_ready: boolean;
   configured: boolean;
+  bucket_project: string | null;
   installing: boolean;
   paused: boolean;
   requests: number;
@@ -77,69 +80,6 @@ function formatPrice(microusd: number | null) {
 function elapsed(milliseconds: number) {
   const seconds = milliseconds / 1_000;
   return seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
-}
-
-async function post(path: string, payload: object) {
-  const response = await fetch(path, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!response.ok) {
-    const body = await response.json().catch(() => null);
-    throw new Error(body?.error?.message ?? `Request failed (HTTP ${response.status})`);
-  }
-}
-
-function Setup({ installing, configured, refresh }: {
-  installing: boolean; configured: boolean; refresh: () => Promise<void>;
-}) {
-  const [submitting, setSubmitting] = useState(false);
-  const [error, setError] = useState("");
-
-  async function install(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    const form = event.currentTarget;
-    setSubmitting(true);
-    setError("");
-    try {
-      const values = new FormData(form);
-      const file = values.get("credentials");
-      if (!(file instanceof File)) throw new Error("Select a Nebius credentials file.");
-      await post("/api/install", {
-        credentials: await file.text(),
-        anchor_project: String(values.get("anchor")).trim(),
-        bucket_project: String(values.get("bucket")).trim(),
-        s3_access_key: String(values.get("access")).trim(),
-        s3_secret_key: String(values.get("secret")).trim(),
-        max_gpu_hour_cents: Math.round(Number(values.get("cap")) * 100),
-      });
-      form.reset();
-      await refresh();
-    } catch (error) {
-      setError(error instanceof Error ? error.message : String(error));
-    } finally {
-      setSubmitting(false);
-    }
-  }
-
-  return <section className="panel">
-    <h2>{configured ? "Retry Nebius install" : "Install Nebius"}</h2>
-    <p className="muted">Inferic discovers projects from the anchor project and stages the model once in the bucket project.</p>
-    <form onSubmit={install}>
-      <fieldset disabled={installing || submitting}>
-        <label className="wide">Service-account credentials <input type="file" name="credentials" accept=".json,application/json" required /></label>
-        <label>Anchor project ID <input name="anchor" placeholder="project-…" required /></label>
-        <label>Bucket project ID <input name="bucket" placeholder="project-…" required /></label>
-        <label>Object Storage access key <input name="access" autoComplete="off" required /></label>
-        <label>Object Storage secret key <input name="secret" type="password" autoComplete="new-password" required /></label>
-        <label>GPU hourly cap (USD) <input name="cap" type="number" min="0.01" max="100" step="0.01" required /></label>
-        <p className="wide muted small">Enhanced Throughput storage is billed for the stored model and runtime. Setup also runs a temporary CPU VM.</p>
-        <button type="submit" className="primary">{installing ? "Staging…" : submitting ? "Connecting…" : "Install and stage artifacts"}</button>
-      </fieldset>
-      {error && <p className="error" role="alert">{error}</p>}
-    </form>
-  </section>;
 }
 
 function App() {
@@ -194,6 +134,8 @@ function App() {
           <div><h1>Inference</h1><p className="muted">Qwen3.8-27B-FP8 on Nebius spot</p></div>
           <span className={`status ${state === "ready" ? "online" : ""}`}>{labels[state] ?? "Connecting"}</span>
         </div>
+        <ArtifactStaging staging={worker.staging} busy={status.installing} />
+        {!status.artifact_ready && <NebiusSetup busy={status.installing} configured={status.configured} bucketProject={status.bucket_project} refresh={refresh} />}
         <div className="overview">
           <section className="panel">
             <h2>Codex gateway</h2>
@@ -238,8 +180,7 @@ function App() {
           </section>
         </div>
         {actionError && <p className="error" role="alert">{actionError}</p>}
-        {worker.detail && <p className="notice" role="status">{worker.detail}</p>}
-        {!status.artifact_ready && <Setup installing={status.installing} configured={status.configured} refresh={refresh} />}
+        {worker.detail && worker.detail !== worker.staging?.failure && <p className="notice" role="status">{worker.detail}</p>}
         <section className="panel">
           <h2>Nebius projects</h2>
           {worker.projects.length === 0 ? <p className="muted">Project quotes appear after connecting Nebius.</p> : <div className="table-wrap">

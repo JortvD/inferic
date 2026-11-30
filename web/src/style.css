@@ -63,3 +63,19 @@ li { overflow-wrap: anywhere; font-size: 14px; }
   .overview { gap: 0; }
   .panel { padding: 15px; }
 }
+
+.setup legend { font-size: 14px; font-weight: 670; margin-bottom: 8px; padding: 0; }
+.setup select { min-width: 0; width: 100%; font: inherit; color: #202921; padding: 8px 10px; border: 1px solid #c5d3c6; border-radius: 6px; background: #fff; }
+.setup select:focus-visible { outline: 2px solid #3b7355; outline-offset: 2px; }
+.field-hint { color: #526357; font-size: 13px; font-weight: 400; }
+.setup-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; }
+.setup > .setup-actions { margin-top: 14px; }
+.setup-actions a { color: #264b37; font-size: 13px; }
+.override-field { margin-top: 8px; max-width: 430px; }
+.staging-steps { list-style: none; padding: 0; margin: 14px 0 0; }
+.staging-steps li { border-top: 1px solid #edf0eb; padding: 9px 10px; }
+.staging-steps .current { background: #eef4ed; border-radius: 6px; }
+.staging-row { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; }
+.staging-row > span:last-child { text-align: right; color: #526357; font-size: 13px; }
+.staging-steps .field-hint { margin-top: 4px; }
+.transfer progress { accent-color: #38694e; width: 100%; height: 12px; margin-top: 9px; }

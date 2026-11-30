@@ -553,3 +553,6 @@ async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {
         let _ = sender.send(event).await;
     }
 }
+
+#[cfg(test)]
+mod tests;

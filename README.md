@@ -22,6 +22,7 @@ Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json]
 ## Verify
 
 - `cargo test --locked` runs the local Rust test suite. The Nebius public-price test is opt-in.
+- `cargo test --locked real_codex_exec_recovers_with_inline_image_input -- --ignored` exercises a real local Codex CLI and two simulated worker connections.
 - `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
 - The [live qualification checklist](deploy/qualification.md) covers the named tunnel, real Codex, and Nebius timing and cross-region recovery.
 

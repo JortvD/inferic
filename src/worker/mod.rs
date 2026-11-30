@@ -316,3 +316,23 @@ fn client(redirect: bool) -> Result<reqwest::Client> {
         .read_timeout(Duration::from_secs(40))
         .build()?)
 }
+
+#[cfg(test)]
+pub fn fixture_png() -> &'static str {
+    model::PNG
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_multiline_sse_and_split_utf8() {
+        let mut decoder = SseDecoder::default();
+        let body = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"é\"}\r\n\r\n";
+        let split = body.find('é').unwrap() + 1;
+        assert!(decoder.push(&body.as_bytes()[..split]).unwrap().is_empty());
+        let events = decoder.push(&body.as_bytes()[split..]).unwrap();
+        assert_eq!(events[0]["delta"], "é");
+    }
+}

@@ -1,0 +1,633 @@
+use super::*;
+use axum::{
+    body::{Body, to_bytes},
+    http::Request,
+};
+use protocol::{Chunk, Frame};
+use tower::ServiceExt;
+
+const TOKEN: &str = "inferic-fixture-key-0000000000";
+
+struct TestDir(std::path::PathBuf);
+
+impl TestDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("inferic-test-{}", Uuid::new_v4()));
+        std::fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn app(dir: &TestDir) -> Shared {
+    Arc::new(App {
+        store: store::Store::open(&dir.0.join("fixture.sqlite")).unwrap(),
+        gateway_key: TOKEN.into(),
+        encryption_key: [0; 32],
+        origin: "https://inferic.example.test".into(),
+        owner: Uuid::new_v4(),
+        installed: tokio::sync::Mutex::new(None),
+        slot: Mutex::new(None),
+        ready: watch::channel(None).0,
+        manifest: Mutex::new(Some(json!({}))),
+        demand: AtomicUsize::new(0),
+        wake: Notify::new(),
+        admission: Arc::new(Semaphore::new(20)),
+        active: Arc::new(Semaphore::new(4)),
+        paused: AtomicBool::new(false),
+        installing: AtomicBool::new(false),
+        staging_requested: AtomicBool::new(false),
+        idle_secs: Mutex::new(300),
+        status: Mutex::new(Dashboard::default()),
+    })
+}
+
+fn worker(app: &Shared) -> (Arc<Worker>, mpsc::UnboundedReceiver<Command>) {
+    let (send, commands) = mpsc::unbounded_channel();
+    let worker = Arc::new(Worker {
+        id: Uuid::new_v4(),
+        send,
+        pending: Mutex::new(HashMap::new()),
+    });
+    app.ready.send_replace(Some(worker.clone()));
+    (worker, commands)
+}
+
+fn request() -> Request<Body> {
+    Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::from(
+            json!({"model":"inferic", "stream":true, "input":"say hello"}).to_string(),
+        ))
+        .unwrap()
+}
+
+async fn frame(worker: &Worker, id: Uuid, chunk: Option<Chunk>, events: Vec<Value>) {
+    deliver(worker, id, WorkerEvent::Frame(Frame { chunk, events })).await;
+}
+
+fn text_delta(text: &str) -> Value {
+    json!({"type":"response.output_text.delta","delta":text,"output_index":0,"content_index":0,"item_id":"temporary"})
+}
+
+fn chunk(tokens: Vec<u32>, text: &str) -> Chunk {
+    Chunk {
+        tokens,
+        text: text.into(),
+        stop_reason: None,
+        finish_reason: None,
+    }
+}
+
+async fn receive(commands: &mut mpsc::UnboundedReceiver<Command>) -> Command {
+    tokio::time::timeout(Duration::from_secs(5), commands.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+fn sse_data(bytes: &[u8]) -> Vec<Value> {
+    String::from_utf8_lossy(bytes)
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn models_does_not_launch_and_admin_is_loopback_only() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = public_router(app.clone());
+    let models = |key: &str| {
+        Request::get("/v1/models")
+            .header("authorization", format!("Bearer {key}"))
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(models("bad"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(models(TOKEN))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    let admin = |host| {
+        Request::get("/api/status")
+            .header("host", host)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router
+            .oneshot(admin("127.0.0.1:8781"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let router = admin_router(app);
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(admin("external.invalid"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        router
+            .oneshot(admin("127.0.0.1:8781"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn live_stream_keeps_tool_identity_and_resumes_at_the_durable_token_prefix() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (first, mut first_commands) = worker(&app);
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body().into_data_stream();
+    let Command::Infer { id, prefix, .. } = receive(&mut first_commands).await else {
+        panic!("expected inference");
+    };
+    assert!(prefix.is_empty());
+    frame(&first, id, Some(chunk(vec![22, 43], "{\"choice\":")), vec![
+        json!({"type":"response.created","response":{"id":"first-upstream-response","created_at":42}}),
+        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","id":"first-tool","call_id":"original","name":"choose","arguments":""}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"first-tool","delta":"{\"choice\":"}),
+    ]).await;
+    let mut visible = Vec::new();
+    while visible.len() < 3 {
+        visible.extend(sse_data(&body.next().await.unwrap().unwrap()));
+    }
+    let db = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
+    let saved: String = db
+        .query_row(
+            "SELECT body FROM frames WHERE request=?",
+            [id.to_string()],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(saved.contains("[22,43]"));
+    first.pending.lock().unwrap().clear();
+    let (second, mut second_commands) = worker(&app);
+    let Command::Infer {
+        id: resumed,
+        prefix,
+        ..
+    } = receive(&mut second_commands).await
+    else {
+        panic!("expected replacement inference");
+    };
+    assert_eq!(resumed, id);
+    assert_eq!(prefix[0].tokens, vec![22, 43]);
+    assert_eq!(prefix[0].text, "{\"choice\":");
+
+    let item = json!({"type":"function_call","id":"new-tool","call_id":"new-call","name":"choose","arguments":"{\"choice\":true}"});
+    frame(&second, id, Some(chunk(vec![5], "true}")), vec![
+        json!({"type":"response.created","response":{"id":"new-upstream-response","created_at":45}}),
+        json!({"type":"response.function_call_arguments.delta","output_index":0,"item_id":"new-tool","delta":"true}"}),
+    ]).await;
+    frame(&second, id, None, vec![
+        json!({"type":"response.output_item.done","output_index":0,"item":item}),
+        json!({"type":"response.completed","response":{"id":"new-upstream-response","output":[item]}}),
+    ]).await;
+    while let Some(event) = body.next().await {
+        visible.extend(sse_data(&event.unwrap()));
+    }
+    assert_eq!(visible.len(), 6);
+    assert_eq!(visible[1]["item"]["id"], visible[3]["item_id"]);
+    assert_eq!(visible[1]["item"]["call_id"], visible[4]["item"]["call_id"]);
+    assert_eq!(
+        visible[1]["item"]["call_id"],
+        visible[5]["response"]["output"][0]["call_id"]
+    );
+    assert_eq!(visible[0]["response"]["id"], visible[5]["response"]["id"]);
+    assert_eq!(visible[5]["response"]["created_at"], 42);
+    assert_eq!(visible[5]["sequence_number"], 5);
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+}
+
+#[tokio::test]
+async fn dropping_the_response_cancels_generation() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_, mut commands) = worker(&app);
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected inference");
+    };
+    drop(response);
+    let Command::Cancel { id: cancelled } = receive(&mut commands).await else {
+        panic!("expected cancellation");
+    };
+    assert_eq!(id, cancelled);
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let response = public_router(app).oneshot(request()).await.unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let heartbeat = body.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&heartbeat).contains(": inferic"));
+    tokio::time::advance(Duration::from_secs(601)).await;
+    let mut terminal = None;
+    while let Some(frame) = body.next().await {
+        if let Some(event) = sse_data(&frame.unwrap()).into_iter().next() {
+            terminal = Some(event);
+        }
+    }
+    assert_eq!(
+        terminal.unwrap()["message"],
+        "Nebius inference made no progress for ten minutes"
+    );
+}
+
+#[test]
+fn ranks_h200_offers_across_regions_below_the_cap() {
+    use inferic::provider::{Offer, Settings};
+    let settings = Settings {
+        project_id: "project-anchor".into(),
+        allowed_regions: Vec::new(),
+        allowed_platforms: vec![cloud::PLATFORM.into()],
+        excluded_projects: Vec::new(),
+        max_gpu_hour_cents: 25,
+        preferred_gpu: None,
+    };
+    let mut candidates = [
+        ("project-europe", "eu-west1", 200_000),
+        ("project-over-cap", "eu-north1", 250_001),
+        ("project-america", "us-central1", 125_000),
+        ("project-asia", "ap-southeast1", 125_000),
+    ]
+    .into_iter()
+    .map(|(project_id, region, quote)| {
+        (
+            Offer {
+                project_id: project_id.into(),
+                region: region.into(),
+                gpu_hour_microusd: quote,
+                platform: cloud::PLATFORM.into(),
+                preset: "1gpu".into(),
+                gpu: "H200".into(),
+                count: 1,
+                vram_gb_per_gpu: 141,
+            },
+            "vpcsubnet-test".to_owned(),
+        )
+    })
+    .collect::<Vec<_>>();
+    candidates.retain(|(offer, _)| offer.allowed_by(&settings));
+    cloud::rank(&mut candidates);
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|(offer, _)| offer.project_id.as_str())
+            .collect::<Vec<_>>(),
+        ["project-america", "project-asia", "project-europe"]
+    );
+}
+
+#[test]
+fn inference_urls_cannot_grant_write_access() {
+    let bucket = artifacts::Bucket {
+        name: "inferic-fixture".into(),
+        region: "eu-west1".into(),
+    };
+    let good = format!(
+        "{}/{}/model/config.json",
+        artifacts::RELEASE,
+        "a".repeat(64)
+    );
+    let mut request = artifacts::SignRequest {
+        method: "GET".into(),
+        key: good,
+        query: Default::default(),
+    };
+    let url = artifacts::sign(&bucket, "test", "secret", &request, false).unwrap();
+    assert!(url.starts_with("https://storage.eu-west1.nebius.cloud/inferic-fixture/"));
+    assert!(url.contains("X-Amz-Expires=900"));
+    assert!(!url.contains("secret"));
+    request.method = "PUT".into();
+    assert!(artifacts::sign(&bucket, "test", "secret", &request, false).is_err());
+    assert!(artifacts::sign(&bucket, "test", "secret", &request, true).is_ok());
+    request.key = format!("{}/{}/../manifest.json", artifacts::RELEASE, "a".repeat(64));
+    assert!(artifacts::sign(&bucket, "test", "secret", &request, true).is_err());
+}
+
+type FixtureSocket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+struct LoopbackWorker {
+    socket: FixtureSocket,
+    events: mpsc::UnboundedReceiver<SlotEvent>,
+}
+
+impl LoopbackWorker {
+    async fn attach(app: &Shared, address: SocketAddr) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let id = Uuid::new_v4();
+        let (reports, events) = mpsc::unbounded_channel();
+        *app.slot.lock().unwrap() = Some(Slot {
+            record: SlotRecord {
+                id,
+                project: "fixture-project".into(),
+                staging: false,
+            },
+            token: TOKEN.into(),
+            reports,
+            connected: false,
+        });
+        let mut request = format!("ws://{address}/worker/{id}/connect")
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut worker = Self { socket, events };
+        assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
+        worker
+            .send(Report::Ready {
+                context: cloud::CONTEXT_LIMIT,
+            })
+            .await;
+        let SlotEvent::Connected(ready) = worker.events.recv().await.unwrap() else {
+            panic!("expected readiness");
+        };
+        app.ready.send_replace(Some(ready));
+        worker
+    }
+
+    async fn receive(&mut self) -> Command {
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(message) = self.socket.next().await {
+                match message.unwrap() {
+                    WsMessage::Text(text) => return serde_json::from_str(&text).unwrap(),
+                    WsMessage::Ping(_) => self.socket.flush().await.unwrap(),
+                    _ => {}
+                }
+            }
+            panic!("worker disconnected while waiting for a command");
+        })
+        .await
+        .unwrap()
+    }
+
+    async fn send(&mut self, report: Report) {
+        use tokio_tungstenite::tungstenite::Message as WsMessage;
+        self.socket
+            .send(WsMessage::Text(
+                serde_json::to_string(&report).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    async fn frame(&mut self, id: Uuid, chunk: Option<Chunk>, events: Vec<Value>) {
+        self.send(Report::Frame {
+            id,
+            frame: Frame { chunk, events },
+        })
+        .await;
+    }
+
+    async fn disconnect(mut self) {
+        self.socket.close(None).await.unwrap();
+        assert!(matches!(
+            self.events.recv().await,
+            Some(SlotEvent::Disconnected)
+        ));
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires the local Codex executable and loopback network access"]
+async fn real_codex_exec_recovers_with_inline_image_input() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = public_router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut first = LoopbackWorker::attach(&app, address).await;
+    let catalog = dir.0.join("inferic.models.json");
+    let png = dir.0.join("image.png");
+    tokio::fs::write(&catalog, include_str!("../deploy/inferic.models.json"))
+        .await
+        .unwrap();
+    tokio::fs::write(&png, STANDARD.decode(crate::worker::fixture_png()).unwrap())
+        .await
+        .unwrap();
+    let profile = include_str!("../deploy/inferic.config.toml")
+        .replace(
+            "/absolute/path/to/inferic.models.json",
+            catalog.to_str().unwrap(),
+        )
+        .replace("https://inferic.jortvd.com", &format!("http://{address}"));
+    tokio::fs::write(dir.0.join("inferic.config.toml"), profile)
+        .await
+        .unwrap();
+
+    let mut codex = tokio::process::Command::new("codex");
+    codex
+        .current_dir(&dir.0)
+        .env("CODEX_HOME", &dir.0)
+        .env("INFERIC_API_KEY", TOKEN)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::inherit())
+        .args(["exec", "--skip-git-repo-check", "-p", "inferic", "--image"])
+        .arg(&png)
+        .args([
+            "-c",
+            "analytics.enabled=false",
+            "Reply with Inferic recovery works.",
+        ]);
+    let child = codex.spawn().unwrap();
+    let fixture = async {
+        let Command::Infer { id, request, .. } = first.receive().await else {
+            panic!("expected Codex request");
+        };
+        assert!(
+            request["input"]
+                .to_string()
+                .contains("data:image/png;base64,")
+        );
+        first.frame(id, Some(chunk(vec![1], "Inferic ")), vec![
+            json!({"type":"response.created","response":{"id":"temporary","created_at":42}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{
+                "type":"message","id":"temporary","role":"assistant","status":"in_progress","content":[]}}),
+            text_delta("Inferic "),
+        ]).await;
+        // Wait for the Mac-side journal to commit before simulating worker loss.
+        let db = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
+        loop {
+            let count: i64 = db
+                .query_row("SELECT count(*) FROM frames", [], |row| row.get(0))
+                .unwrap();
+            if count > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        first.disconnect().await;
+        let mut second = LoopbackWorker::attach(&app, address).await;
+        let Command::Infer { id, prefix, .. } = second.receive().await else {
+            panic!("expected resume");
+        };
+        assert_eq!(prefix[0].tokens, vec![1]);
+        let item = json!({"type":"message","id":"temporary","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"Inferic recovery works.","annotations":[]}]});
+        let (namespace, name, property) = shell_tool(&request);
+        let mut call = json!({"type":"function_call","id":"tool-item","call_id":"call-fixture",
+            "name":name,"arguments":json!({property:"printf inferic-tool-verified"}).to_string(),"status":"completed"});
+        if let Some(namespace) = namespace {
+            call["namespace"] = json!(namespace);
+        }
+        second
+            .frame(
+                id,
+                Some(chunk(vec![2], "recovery works.")),
+                vec![text_delta("recovery works.")],
+            )
+            .await;
+        second.frame(id, None, vec![
+            json!({"type":"response.output_item.done","output_index":0,"item":item}),
+            json!({"type":"response.output_item.done","output_index":1,"item":call}),
+            json!({"type":"response.completed","response":{"id":"temporary","output":[item,call],
+                "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
+        ]).await;
+        let Command::Infer {
+            id,
+            request,
+            prefix,
+        } = second.receive().await
+        else {
+            panic!("expected tool result request");
+        };
+        assert!(prefix.is_empty());
+        let tool_results: Vec<_> = request["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|item| item["type"] == "function_call_output")
+            .collect();
+        assert_eq!(tool_results.len(), 1);
+        assert!(
+            tool_results[0]["output"]
+                .to_string()
+                .contains("inferic-tool-verified")
+        );
+        second
+            .frame(
+                id,
+                Some(chunk(vec![3], "Inferic recovery works.")),
+                vec![
+                    json!({"type":"response.created","response":{"id":"temporary","created_at":43}}),
+                    json!({"type":"response.output_item.added","output_index":0,"item":{
+                        "type":"message","id":"temporary","role":"assistant","status":"in_progress","content":[]}}),
+                    text_delta("Inferic recovery works."),
+                ],
+            )
+            .await;
+        second
+            .frame(
+                id,
+                None,
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.completed","response":{"id":"temporary","output":[item],
+                "usage":{"input_tokens":15,"output_tokens":1,"total_tokens":16}}}),
+                ],
+            )
+            .await;
+        while app.demand.load(Ordering::Acquire) > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let ((), result) = tokio::time::timeout(Duration::from_secs(35), async {
+        tokio::join!(fixture, child.wait_with_output())
+    })
+    .await
+    .unwrap();
+    let result = result.unwrap();
+    assert!(
+        result.status.success(),
+        "Codex stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Inferic recovery works."));
+    server.abort();
+}
+
+fn shell_tool(request: &Value) -> (Option<&str>, &str, &str) {
+    for tool in request["tools"].as_array().unwrap() {
+        let (namespace, tools) = if tool["type"] == "namespace" {
+            (
+                tool["name"].as_str(),
+                tool["tools"].as_array().unwrap().as_slice(),
+            )
+        } else {
+            (None, std::slice::from_ref(tool))
+        };
+        for tool in tools {
+            if let Some(name @ ("exec_command" | "shell_command")) = tool["name"].as_str() {
+                let property = if tool["parameters"]["properties"].get("cmd").is_some() {
+                    "cmd"
+                } else {
+                    "command"
+                };
+                return (namespace, name, property);
+            }
+        }
+    }
+    panic!("local shell tool missing from Codex request");
+}
+
+// Keep diagnostic test outputs out of the Compose environment.
+#[tokio::test]
+async fn invalid_request_gets_openai_shaped_error() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let request = Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::from(
+            r#"{"model":"wrong","stream":true,"input":"hello"}"#,
+        ))
+        .unwrap();
+    let response = public_router(app).oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(response.into_body(), 4096).await.unwrap();
+    let json: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["error"]["type"], "inferic_error");
+}

@@ -17,7 +17,7 @@ The compute account needs permissions for project and subnet discovery, regional
 
 The first Codex request selects an eligible H200, H100, or RTX PRO 6000 spot offer under the configured cap by performance score per dollar. Set scores in **Worker settings**. Each GPU defaults to 1, and equal value favors the higher score. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
 
-Use **Drain and pause** before shutting down Compose and wait until the dashboard shows **Paused**. This releases the GPU and leaves the checkpoint bucket available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
+Use **Drain and pause** before shutting down Compose. Inferic stops accepting new requests and lets admitted requests finish. Wait until the dashboard shows **Paused** to confirm the GPU VM has stopped. The checkpoint bucket remains available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
 
 Open **Workers** in the dashboard to browse launch attempts, including released workers and failures. Each worker has a detail page with its GPU, project, launch quote, startup timings, and lifecycle log. Inferic starts recording this history on the first launch after the update.
 

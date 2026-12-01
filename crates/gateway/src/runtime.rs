@@ -191,12 +191,16 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         )?;
         app.checkpoints_ready.store(true, Ordering::Release);
     }
-    if app.paused.load(Ordering::Acquire) {
-        state(app, "paused", None);
-        return Ok(());
-    }
     if app.demand.load(Ordering::Acquire) == 0 {
-        state(app, "idle", None);
+        if app.paused.load(Ordering::Acquire) {
+            if app.draining.lock().unwrap().is_some() || app.store.cleanup_blocks_launch()? {
+                state(app, "cleaning_up", None);
+            } else {
+                state(app, "paused", None);
+            }
+        } else {
+            state(app, "idle", None);
+        }
         return Ok(());
     }
     if app.store.cleanup_blocks_launch()? {
@@ -225,7 +229,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
         while app.store.cleanup_blocks_launch()? {
-            if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
+            if app.demand.load(Ordering::Acquire) == 0 {
                 return Ok(());
             }
             state(
@@ -238,7 +242,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 _ = sleep(Duration::from_secs(2)) => {}
             }
         }
-        if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
+        if app.demand.load(Ordering::Acquire) == 0 {
             break;
         }
         let offer = &candidate.offer;
@@ -718,22 +722,24 @@ async fn run_gpu(
                 "Worker startup reconnect window expired".into()
             })));
         }
-        if app.paused.load(Ordering::Acquire) {
-            return Ok("Worker stopped by the operator");
-        }
         let reservation = app.benchmark.lock().unwrap();
         if let Some(released) = reservation.idle_since {
             idle_since = idle_since.max(released);
         }
         let demand = app.demand.load(Ordering::Acquire);
-        if demand > 0 || reservation.current.is_some() {
+        let reason = if demand == 0 && app.paused.load(Ordering::Acquire) {
+            Some("Worker released after gateway pause")
+        } else if demand > 0 || reservation.current.is_some() {
             idle_since = Instant::now();
-        } else if let Some(reason) = idle_stop_reason(
-            ready,
-            app.paused.load(Ordering::Acquire),
-            idle_since.elapsed(),
-            Duration::from_secs(*app.idle_secs.lock().unwrap()),
-        ) {
+            None
+        } else {
+            idle_stop_reason(
+                ready,
+                idle_since.elapsed(),
+                Duration::from_secs(*app.idle_secs.lock().unwrap()),
+            )
+        };
+        if let Some(reason) = reason {
             if let Some(worker) = app.ready.borrow().as_ref() {
                 worker.stop_accepting();
             }
@@ -742,15 +748,8 @@ async fn run_gpu(
     }
 }
 
-fn idle_stop_reason(
-    ready: bool,
-    paused: bool,
-    idle: Duration,
-    limit: Duration,
-) -> Option<&'static str> {
-    if paused {
-        Some("Worker stopped by the operator")
-    } else if !ready && idle >= STARTUP_RECONNECT_GRACE {
+fn idle_stop_reason(ready: bool, idle: Duration, limit: Duration) -> Option<&'static str> {
+    if !ready && idle >= STARTUP_RECONNECT_GRACE {
         Some("No inference requests arrived during the 60-second startup reconnect window")
     } else if ready && idle >= limit {
         Some("Worker reached the idle timeout")
@@ -964,12 +963,8 @@ mod tests {
         assert_eq!(app.store.worker_cleanup().unwrap().len(), 1);
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn slow_provider_poll_does_not_block_worker_shutdown_notice() {
-        let dir = TestDir::new();
-        let app = app(&dir);
-        let project = SlowProvider(tokio::sync::Notify::new());
-        let request = InstanceRequest {
+    fn instance_request() -> InstanceRequest {
+        InstanceRequest {
             id: Uuid::new_v4(),
             launch: Launch {
                 project_id: "fixture".into(),
@@ -981,13 +976,20 @@ mod tests {
             cloud_init: String::new(),
             boot_disk_gib: 1,
             minimum_vram_gb: 1,
-        };
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn slow_provider_poll_does_not_block_worker_shutdown_notice() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider(tokio::sync::Notify::new());
         let (send, mut events) = mpsc::unbounded_channel();
         let report = async {
             project.0.notified().await;
             send.send(SlotEvent::Preempting).unwrap();
         };
-        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        let run = run_gpu(&app, &project, "fixture", instance_request(), &mut events);
         let result = tokio::time::timeout(Duration::from_secs(1), async {
             let (result, ()) = tokio::join!(run, report);
             result
@@ -996,20 +998,53 @@ mod tests {
         assert_eq!(result.unwrap().unwrap(), "preempting");
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn pause_releases_the_worker_only_after_admitted_requests_drain() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let request = instance_request();
+        let (send, mut events) = mpsc::unbounded_channel();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(request.id, commands));
+        app.demand.store(2, Ordering::Release);
+        send.send(SlotEvent::Connected(worker.clone())).unwrap();
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        tokio::pin!(run);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .is_err()
+        );
+        app.paused.store(true, Ordering::Release);
+        app.wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .is_err()
+        );
+        let (frames, _receiver) = mpsc::unbounded_channel();
+        let id = Uuid::new_v4();
+        assert!(worker.register(id, frames));
+        worker.unregister(id);
+        app.demand.store(0, Ordering::Release);
+        app.wake.notify_one();
+        assert_eq!(run.await.unwrap(), "Worker released after gateway pause");
+        let (frames, _receiver) = mpsc::unbounded_channel();
+        assert!(!worker.register(Uuid::new_v4(), frames));
+    }
+
     #[test]
     fn starting_worker_survives_a_short_client_disconnect() {
         let idle_limit = Duration::from_secs(10);
         assert_eq!(
-            idle_stop_reason(false, false, Duration::from_secs(18), idle_limit),
+            idle_stop_reason(false, Duration::from_secs(18), idle_limit),
             None
         );
-        assert!(idle_stop_reason(false, false, STARTUP_RECONNECT_GRACE, idle_limit).is_some());
+        assert!(idle_stop_reason(false, STARTUP_RECONNECT_GRACE, idle_limit).is_some());
         assert_eq!(
-            idle_stop_reason(false, true, Duration::ZERO, idle_limit),
-            Some("Worker stopped by the operator")
-        );
-        assert_eq!(
-            idle_stop_reason(true, false, idle_limit, idle_limit),
+            idle_stop_reason(true, idle_limit, idle_limit),
             Some("Worker reached the idle timeout")
         );
     }

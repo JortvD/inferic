@@ -66,10 +66,16 @@ fn admit(
         return Ok(crate::benchmarks::rejection(&app, *id));
     }
     validate(&request)?;
-    if app.paused.load(Ordering::Acquire) || app.manifest.lock().unwrap().is_none() {
+    if app.paused.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Inferic is paused or artifact staging is incomplete",
+            "Inferic is paused and is not accepting new requests",
+        ));
+    }
+    if app.manifest.lock().unwrap().is_none() {
+        return Err(api_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Inferic artifact staging is incomplete",
         ));
     }
     let permit = app.admission.clone().try_acquire_owned().map_err(|_| {
@@ -221,7 +227,12 @@ impl Drop for Demand {
             tracing::info!(request = %self.id, output_tokens, "client response stream closed before completion");
         }
         crate::worker::purge_checkpoints(&self.app, self.id);
-        self.app.demand.fetch_sub(1, Ordering::AcqRel);
+        {
+            let mut reservation = self.app.benchmark.lock().unwrap();
+            if self.app.demand.fetch_sub(1, Ordering::AcqRel) == 1 {
+                reservation.idle_since = Some(Instant::now());
+            }
+        }
         self.app.wake.notify_one();
     }
 }

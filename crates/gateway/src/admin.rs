@@ -205,6 +205,13 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
     let scores = crate::gpu_scores::Scores::load(&app.store).map_err(internal)?;
     let mut worker = app.status.lock().unwrap().clone();
     worker.sort_offers(&scores);
+    let (paused, requests) = {
+        let _admission = app.benchmark.lock().unwrap();
+        (
+            app.paused.load(Ordering::Relaxed),
+            app.demand.load(Ordering::Relaxed),
+        )
+    };
     Ok(Json(json!({
         "gateway": format!("{}/v1", app.origin),
         "worker": worker,
@@ -213,8 +220,8 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "configured": bucket_project.is_some(),
         "bucket_project": bucket_project,
         "installing": app.installing.load(Ordering::Relaxed),
-        "paused": app.paused.load(Ordering::Relaxed),
-        "requests": app.demand.load(Ordering::Relaxed),
+        "paused": paused,
+        "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
     })))
 }
@@ -472,8 +479,17 @@ async fn pause(
     Json(value): Json<Pause>,
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
-    app.store.put("paused", &value.paused).map_err(internal)?;
-    app.paused.store(value.paused, Ordering::Release);
+    let requests = {
+        let _admission = app.benchmark.lock().unwrap();
+        app.store.put("paused", &value.paused).map_err(internal)?;
+        app.paused.store(value.paused, Ordering::Release);
+        app.demand.load(Ordering::Relaxed)
+    };
+    tracing::info!(
+        paused = value.paused,
+        requests,
+        "Gateway pause setting updated"
+    );
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

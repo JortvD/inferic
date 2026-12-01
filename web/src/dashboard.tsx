@@ -36,6 +36,7 @@ interface Status {
   bucket_project: string | null;
   installing: boolean;
   paused: boolean;
+  requests: number;
   idle_seconds: number;
   gpu_scores: Record<string, number>;
 }
@@ -110,6 +111,7 @@ export function Dashboard() {
   </Page>;
 
   const { worker } = status;
+  const draining = status.paused && status.requests > 0;
   const placement = ["ready", "booting", "allocating"].includes(worker.state) ? worker.placement : null;
   const tone = worker.state === "ready" ? "success"
     : ["install_failed", "error"].includes(worker.state) ? "error"
@@ -135,7 +137,7 @@ export function Dashboard() {
 
   return <Page>
     <PageHeading title="Inference" description="Qwen3.8-27B-FP8"
-      action={<Badge tone={tone}>{labels[worker.state] ?? "Connecting"}</Badge>} />
+      action={<Badge tone={draining ? "active" : tone}>{draining ? "Draining requests" : labels[worker.state] ?? "Connecting"}</Badge>} />
     {loadError && <Notice tone="error">{loadError}</Notice>}
     <Card title="Response gateway" id="response-gateway" titleId="response-gateway-title"
       action={<Badge tone={status.artifact_ready ? "success" : "neutral"}>

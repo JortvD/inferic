@@ -736,6 +736,75 @@ async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() 
 }
 
 #[tokio::test]
+async fn pause_rejects_new_requests_and_allows_queued_requests_to_run() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let held = app.active.clone().acquire_many_owned(3).await.unwrap();
+    let public = public_router(app.clone());
+    let first = public.clone().oneshot(request()).await.unwrap();
+    let Command::Infer { id: first_id, .. } = receive(&mut commands).await else {
+        panic!("expected first inference");
+    };
+    let second = public.clone().oneshot(request()).await.unwrap();
+    let pause = Request::post("/api/worker/pause")
+        .header("host", "localhost")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"paused":true}"#))
+        .unwrap();
+    assert_eq!(
+        admin_router(app.clone())
+            .oneshot(pause)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        public.oneshot(request()).await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 2);
+    frame(
+        &worker,
+        first_id,
+        0,
+        None,
+        vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+    )
+    .await;
+    let body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        sse_data(&body).last().unwrap()["type"],
+        "response.completed"
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 1);
+    assert!(app.benchmark.lock().unwrap().idle_since.is_none());
+    drop(held);
+    let second_id = loop {
+        if let Command::Infer { id, .. } = receive(&mut commands).await {
+            break id;
+        }
+    };
+    assert_ne!(first_id, second_id);
+    frame(
+        &worker,
+        second_id,
+        0,
+        None,
+        vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+    )
+    .await;
+    let body = to_bytes(second.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        sse_data(&body).last().unwrap()["type"],
+        "response.completed"
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    assert!(app.benchmark.lock().unwrap().idle_since.is_some());
+}
+
+#[tokio::test]
 async fn dropping_the_response_cancels_generation() {
     let dir = TestDir::new();
     let app = app(&dir);

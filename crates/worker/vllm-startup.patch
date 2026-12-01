@@ -1,0 +1,169 @@
+--- a/v1/worker/gpu_worker.py
++++ b/v1/worker/gpu_worker.py
+@@ -18,6 +18,7 @@
+ from torch.distributed import ReduceOp
+ 
+ import vllm.envs as envs
++from inferic_startup import phase, timed
+ from vllm.config import (
+     CUDAGraphMode,
+     VllmConfig,
+@@ -448,6 +449,7 @@
+             torch._C._accelerator_setAllocatorSettings(original_settings)
+ 
+     @instrument(span_name="Init device")
++    @timed("cuda_init")
+     def init_device(self):
+         if self.device_config.device_type == "cuda":
+             # This env var set by Ray causes exceptions with graph building.
+@@ -884,6 +886,7 @@
+         logger.debug("Updated max_model_len to %d", max_model_len)
+ 
+     @instrument(span_name="Allocate KV cache")
++    @timed("kv_initialize")
+     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+         """Allocate GPU KV cache with the specified kv_cache_config."""
+         # Update local config with adjusted num blocks after profiling,
+@@ -917,7 +920,8 @@
+             # memory it registers is final.
+             self._kv_cache_config = kv_cache_config
+         else:
+-            ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
++            with phase("connector"):
++                ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+             # If the connector provides a custom memory pool (e.g. Mooncake
+             # NVLink/BAREX), use it for KV cache allocation; otherwise fall
+             # back to the standard CuMem pool.
+@@ -1014,6 +1018,7 @@
+             self.model_runner.profile_adaptive_verification()
+ 
+     @instrument(span_name="Warmup (GPU)")
++    @timed("warmup")
+     def compile_or_warm_up_model(self) -> CompilationTimes:
+         # Warmup forwards record expert load like real ones.
+         with self.model_runner.eplb.suppress():
+@@ -1099,7 +1104,7 @@
+ 
+         cuda_graph_memory_bytes = 0
+         if not self.model_config.enforce_eager:
+-            with self._get_cudagraph_capture_context():
++            with phase("graph_capture"), self._get_cudagraph_capture_context():
+                 cuda_graph_memory_bytes = self.model_runner.capture_model()
+ 
+         # Compare actual vs estimated CUDA graph memory (if we did profiling)
+--- a/v1/worker/gpu/model_runner.py
++++ b/v1/worker/gpu/model_runner.py
+@@ -30,6 +30,7 @@
+ import torch.nn as nn
+ 
+ import vllm.envs as envs
++from inferic_startup import phase, skipped, timed
+ from vllm.compilation.breakable_cudagraph import (
+     BreakableCUDAGraphWrapper,
+     is_breakable_cudagraph_enabled,
+@@ -641,6 +642,7 @@
+                 kv_cache_spec[name] = replace(kv_cache_spec[name], dcp_sharded=False)
+         return kv_cache_spec
+ 
++    @timed("kv_allocate")
+     def initialize_kv_cache(
+         self,
+         kv_cache_config: KVCacheConfig,
+@@ -1075,30 +1077,35 @@
+         if self.supports_mm_inputs and self.is_first_pp_rank:
+             mm_config = self.model_config.multimodal_config
+             if mm_config is not None and not mm_config.skip_mm_profiling:
+-                mm_budget = MultiModalBudget(
+-                    self.vllm_config, self.mm_registry, enable_cache=False
+-                )
+-                dummy_mm_inputs = mm_budget.get_dummy_encoder_profile_inputs()
+-                self.model_state.encoder_runner.profile_encoder_cache(
+-                    dummy_mm_inputs, mm_budget
+-                )
+-
+-        hidden_states, sample_hidden_states = self._dummy_run(
+-            self.max_num_tokens,
+-            skip_attn=True,
+-            is_profile=True,
+-            randomize_inputs=randomize_inputs,
+-        )
+-
+-        # Only run sampler/pooler on last PP rank (non-last ranks return None).
+-        if self.is_last_pp_rank:
+-            assert sample_hidden_states is not None
+-            if self.pooling_runner is None:
+-                self._dummy_sampler_run(sample_hidden_states)
+-            else:
+-                self._dummy_pooler_run(hidden_states)
+-
+-        torch.accelerator.synchronize()
++                with phase("vision_profile"):
++                    mm_budget = MultiModalBudget(
++                        self.vllm_config, self.mm_registry, enable_cache=False
++                    )
++                    dummy_mm_inputs = mm_budget.get_dummy_encoder_profile_inputs()
++                    self.model_state.encoder_runner.profile_encoder_cache(
++                        dummy_mm_inputs, mm_budget
++                    )
++
++            elif mm_config is not None:
++                skipped("vision_profile")
++
++        with phase("text_profile"):
++            hidden_states, sample_hidden_states = self._dummy_run(
++                self.max_num_tokens,
++                skip_attn=True,
++                is_profile=True,
++                randomize_inputs=randomize_inputs,
++            )
++
++            # Only run sampler/pooler on last PP rank (non-last ranks return None).
++            if self.is_last_pp_rank:
++                assert sample_hidden_states is not None
++                if self.pooling_runner is None:
++                    self._dummy_sampler_run(sample_hidden_states)
++                else:
++                    self._dummy_pooler_run(hidden_states)
++
++            torch.accelerator.synchronize()
+         del hidden_states, sample_hidden_states
+         self.reset_encoder_cache()
+         gc.collect()
+--- a/model_executor/model_loader/base_loader.py
++++ b/model_executor/model_loader/base_loader.py
+@@ -9,6 +9,7 @@
+ import torch.nn as nn
+ 
+ import vllm.envs as envs
++from inferic_startup import phase
+ from vllm.config import ModelConfig, VllmConfig
+ from vllm.config.load import LoadConfig
+ from vllm.logger import init_logger
+@@ -86,11 +87,12 @@
+         with set_default_torch_dtype(model_config.dtype):
+             with target_device:
+                 time_before_load = time.perf_counter()
+-                model = self.create_model(
+-                    vllm_config=vllm_config,
+-                    model_config=model_config,
+-                    prefix=prefix,
+-                )
++                with phase("model_construct"):
++                    model = self.create_model(
++                        vllm_config=vllm_config,
++                        model_config=model_config,
++                        prefix=prefix,
++                    )
+                 time_after_load = time.perf_counter()
+                 logger.info_once(
+                     "Initializing model took %.6f seconds",
+@@ -98,7 +100,8 @@
+                 )
+ 
+             logger.debug("Loading weights on %s ...", load_device)
+-            self.load_weights(model, model_config)
++            with phase("load_weights"):
++                self.load_weights(model, model_config)
+ 
+             # Release transient tensors held by PyTorch's caching allocator
+             # before weight post-processing and raw CUDA driver allocations.

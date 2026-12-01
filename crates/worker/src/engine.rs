@@ -483,7 +483,7 @@ async fn start_engine(
         "-v",
         &cache,
         "-e",
-        "PYTHONPATH=/inferic-kv",
+        "PYTHONPATH=/inferic-startup:/inferic-kv",
     ];
     for mount in patch_mounts {
         args.extend(["-v", mount]);

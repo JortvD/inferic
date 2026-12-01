@@ -1,5 +1,5 @@
---- a/protocol.py
-+++ b/protocol.py
+--- a/entrypoints/openai/responses/protocol.py
++++ b/entrypoints/openai/responses/protocol.py
 @@ -245,6 +245,7 @@
  
  
@@ -8,8 +8,8 @@
      # Ordered by official OpenAI API documentation
      # https://platform.openai.com/docs/api-reference/responses/create
      background: bool | None = False
---- a/serving.py
-+++ b/serving.py
+--- a/entrypoints/openai/responses/serving.py
++++ b/entrypoints/openai/responses/serving.py
 @@ -82,7 +82,8 @@
  from vllm.logprobs import Logprob as SampleLogprob
  from vllm.logprobs import SampleLogprobs
@@ -122,7 +122,7 @@
              yield _increment_sequence_number_and_return(event)
  
 --- /dev/null
-+++ b/inferic_checkpoint.py
++++ b/entrypoints/openai/responses/inferic_checkpoint.py
 @@ -0,0 +1,8 @@
 +from pydantic import BaseModel
 +

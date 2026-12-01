@@ -12,7 +12,21 @@ use tokio::{
     sync::mpsc,
 };
 
-const RESPONSES_PATCH: &str = include_str!("../vllm-checkpoints.patch");
+const PATCHES: &[(&str, &str)] = &[
+    (
+        "vllm-checkpoints.patch",
+        include_str!("../vllm-checkpoints.patch"),
+    ),
+    ("vllm-startup.patch", include_str!("../vllm-startup.patch")),
+];
+const ORIGINALS: &[&str] = &[
+    "entrypoints/openai/responses/protocol.py",
+    "entrypoints/openai/responses/serving.py",
+    "v1/worker/gpu_worker.py",
+    "v1/worker/gpu/model_runner.py",
+    "model_executor/model_loader/base_loader.py",
+];
+const CHECKPOINT_HELPER: &str = "entrypoints/openai/responses/inferic_checkpoint.py";
 
 pub(crate) async fn pull(
     docker: &EngineDocker,
@@ -147,7 +161,7 @@ pub(crate) async fn prepare_patch(
     let phase = Phase::start(
         reports,
         "patch_runtime",
-        "Apply the pinned Inferic Responses patch",
+        "Apply the pinned Inferic vLLM patches",
         None,
         None,
     )
@@ -175,7 +189,7 @@ async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<St
         "find /usr/local /opt -path '*/vllm/entrypoints/openai/responses/serving.py' -print -quit",
     ]).await?;
     let target = target
-        .strip_suffix("/serving.py")
+        .strip_suffix("/entrypoints/openai/responses/serving.py")
         .context("vLLM Responses sources are missing")?;
     ensure!(
         target.starts_with('/') && !target.contains(['\n', ':', ',']),
@@ -187,39 +201,44 @@ async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<St
         .output(["create", "--entrypoint", "sh", image])
         .await?;
     let result = async {
-        for file in ["protocol.py", "serving.py"] {
-            docker
-                .output([
-                    "cp",
-                    &format!("{container}:{target}/{file}"),
-                    path(&source.join(file))?,
-                ])
-                .await?;
+        for &file in ORIGINALS {
+            let from_image = format!("{container}:{target}/{file}");
+            let local = source.join(file);
+            fs::create_dir_all(local.parent().context("missing local patch directory")?).await?;
+            docker.output(["cp", &from_image, path(&local)?]).await?;
         }
-        let patch = root.join("vllm-checkpoints.patch");
-        fs::write(&patch, RESPONSES_PATCH).await?;
-        let output = Command::new("patch")
-            .kill_on_drop(true)
-            .args([
-                "--batch",
-                "--forward",
-                "--fuzz=0",
-                "-p1",
-                "-i",
-                path(&patch)?,
-            ])
-            .current_dir(&source)
-            .output()
-            .await?;
-        ensure!(
-            output.status.success(),
-            "vLLM image did not match the Inferic patch: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
+        for (name, contents) in PATCHES {
+            let patch = root.join(name);
+            fs::write(&patch, contents).await?;
+            let output = Command::new("patch")
+                .kill_on_drop(true)
+                .args([
+                    "--batch",
+                    "--forward",
+                    "--fuzz=0",
+                    "-p1",
+                    "-i",
+                    path(&patch)?,
+                ])
+                .current_dir(&source)
+                .output()
+                .await?;
+            ensure!(
+                output.status.success(),
+                "vLLM image did not match {name}: {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+        }
         let mut mounts = Vec::new();
-        for file in ["protocol.py", "serving.py", "inferic_checkpoint.py"] {
+        for &file in ORIGINALS.iter().chain([&CHECKPOINT_HELPER]) {
             mounts.push(format!("{}:{target}/{file}:ro", path(&source.join(file))?));
         }
+        let startup = root.join("inferic_startup.py");
+        fs::write(&startup, include_str!("../inferic_startup.py")).await?;
+        mounts.push(format!(
+            "{}:/inferic-startup/inferic_startup.py:ro",
+            path(&startup)?
+        ));
         Ok(mounts)
     }
     .await;

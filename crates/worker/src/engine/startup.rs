@@ -4,7 +4,7 @@ use crate::{
 };
 use inferic_protocol::{PhaseStatus, Report, Transfer, WorkerPhase};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -171,6 +171,37 @@ struct Step {
     status: PhaseStatus,
 }
 
+#[derive(serde::Deserialize)]
+struct ExactTiming<'a> {
+    stage: &'a str,
+    start_ms: u64,
+    elapsed_ms: u64,
+    status: PhaseStatus,
+}
+
+impl<'a> ExactTiming<'a> {
+    fn parse(line: &'a str) -> Option<Self> {
+        let (_, payload) = line.split_once("INFERIC_STARTUP ")?;
+        serde_json::from_str(payload).ok()
+    }
+
+    fn title(&self) -> Option<&'static str> {
+        match self.stage {
+            "cuda_init" => Some("Initialize CUDA and GPU worker"),
+            "model_construct" => Some("Construct model"),
+            "load_weights" => Some("Load model weights"),
+            "vision_profile" => Some("Profile multimodal memory"),
+            "text_profile" => Some("Profile text generation"),
+            "kv_allocate" => Some("Allocate KV cache"),
+            "kv_initialize" => Some("Initialize KV cache layout"),
+            "connector" => Some("Register checkpoint connector"),
+            "warmup" => Some("Warm up GPU execution"),
+            "graph_capture" => Some("Capture CUDA graphs"),
+            _ => None,
+        }
+    }
+}
+
 pub(super) struct Startup<'a> {
     reports: &'a mpsc::Sender<Report>,
     key: &'static str,
@@ -178,6 +209,7 @@ pub(super) struct Startup<'a> {
     steps: [Option<Step>; Stage::ALL.len()],
     seen: HashSet<(u64, Event)>,
     graph_pass: usize,
+    exact: HashMap<String, (u64, PhaseStatus, u64)>,
 }
 
 impl<'a> Startup<'a> {
@@ -193,6 +225,7 @@ impl<'a> Startup<'a> {
             steps: Default::default(),
             seen: HashSet::new(),
             graph_pass: 1,
+            exact: HashMap::new(),
         }
     }
 
@@ -317,12 +350,48 @@ impl<'a> Startup<'a> {
 
     pub(super) async fn sample(&mut self, docker: &EngineDocker, container: &str) {
         if let Some(log) = docker.startup_logs(container).await {
+            for timing in log.lines().filter_map(ExactTiming::parse) {
+                self.observe_exact(timing).await;
+            }
             for (at, event) in milestones(&log) {
                 if self.seen.insert((at, event)) {
                     self.observe(at, event).await;
                 }
             }
         }
+    }
+
+    async fn observe_exact(&mut self, timing: ExactTiming<'_>) {
+        let Some(title) = timing.title() else { return };
+        let observed = (timing.start_ms, timing.status, timing.elapsed_ms);
+        let key = format!("{}/timing/{}", self.key, timing.stage);
+        if self.exact.get(&key).is_some_and(|entry| {
+            *entry == observed
+                || entry.0 > timing.start_ms
+                || (entry.0 == timing.start_ms && entry.1 != PhaseStatus::Running)
+        }) {
+            return;
+        }
+        self.exact.insert(key.clone(), observed);
+        tracing::info!(
+            attempt = self.key, stage = timing.stage, elapsed_ms = timing.elapsed_ms,
+            status = ?timing.status, "vLLM startup timing"
+        );
+        let _ = self
+            .reports
+            .send(Report::WorkerPhase {
+                update: WorkerPhase {
+                    key,
+                    title: title.into(),
+                    status: timing.status,
+                    elapsed_ms: timing.elapsed_ms,
+                    measured_start_ms: Some(timing.start_ms),
+                    detail: (timing.status == PhaseStatus::Skipped)
+                        .then(|| "Multimodal profiling is disabled for this attempt.".into()),
+                    transfer: None,
+                },
+            })
+            .await;
     }
 
     async fn observe(&mut self, at: u64, event: Event) {

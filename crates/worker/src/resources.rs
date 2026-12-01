@@ -14,14 +14,9 @@ pub async fn sample(reports: &mpsc::Sender<Report>) {
             gpu(),
         );
         let current = cpu.ok().and_then(|text| cpu_ticks(&text));
-        let cpu_percent =
-            current
-                .zip(previous)
-                .and_then(|((total, idle), (old_total, old_idle))| {
-                    let duration = total.checked_sub(old_total)?;
-                    let busy = duration.checked_sub(idle.checked_sub(old_idle)?)?;
-                    (duration > 0).then(|| 100. * busy as f64 / duration as f64)
-                });
+        let cpu_percent = current
+            .zip(previous)
+            .and_then(|(current, old)| cpu_percent(current, old));
         previous = current;
         let (ram_used_bytes, ram_total_bytes) = memory
             .ok()
@@ -48,7 +43,7 @@ pub async fn sample(reports: &mpsc::Sender<Report>) {
     }
 }
 
-fn cpu_ticks(text: &str) -> Option<(u64, u64)> {
+pub(crate) fn cpu_ticks(text: &str) -> Option<(u64, u64)> {
     let values = text
         .lines()
         .next()?
@@ -62,6 +57,15 @@ fn cpu_ticks(text: &str) -> Option<(u64, u64)> {
         values.iter().sum(),
         values.get(3)? + values.get(4).unwrap_or(&0),
     ))
+}
+
+pub(crate) fn cpu_percent(
+    (total, idle): (u64, u64),
+    (old_total, old_idle): (u64, u64),
+) -> Option<f64> {
+    let duration = total.checked_sub(old_total)?;
+    let busy = duration.checked_sub(idle.checked_sub(old_idle)?)?;
+    (duration > 0).then(|| 100. * busy as f64 / duration as f64)
 }
 
 fn ram_bytes(text: &str) -> Option<(u64, u64)> {

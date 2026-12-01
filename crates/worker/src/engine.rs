@@ -5,7 +5,7 @@ use crate::{
     docker::{EngineDocker, ensure_docker, path},
     runtime_image,
     startup_storage::{StartupStorage, gib, reclaim_weights},
-    storage::{Storage, checked},
+    storage::{MODEL_DOWNLOAD_FILES, RangeTuning, RangeWindow, Storage, checked},
     telemetry::{Phase, transfer},
 };
 use anyhow::{Context, Result, ensure};
@@ -124,12 +124,15 @@ async fn restore_model(
     )
     .await;
     let written = AtomicU64::new(0);
+    let tuning = RangeTuning::default();
+    let mut window = RangeWindow::new();
+    let tuning = &tuning;
     let written = &written;
     let mut downloads = stream::iter(files.iter().copied())
         .map(|file| async move {
             let mut previous = 0;
             storage
-                .download_with_progress(file, urls.get(&file.path), root, |bytes| {
+                .download_with_progress(file, urls.get(&file.path), root, tuning, |bytes| {
                     written.fetch_add(bytes - previous, Ordering::Relaxed);
                     previous = bytes;
                 })
@@ -138,7 +141,7 @@ async fn restore_model(
             tracing::debug!(file = %file.path, bytes = file.bytes, "verified model artifact");
             Ok::<_, anyhow::Error>(())
         })
-        .buffer_unordered(4);
+        .buffer_unordered(MODEL_DOWNLOAD_FILES);
     let mut completed = 0;
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -153,8 +156,11 @@ async fn restore_model(
                     return Err(error);
                 }
             },
-            _ = ticker.tick() => phase.progress(Some(detail.clone()),
-                transfer(written.load(Ordering::Relaxed), total, completed, files.len())),
+            _ = ticker.tick() => {
+                tuning.sample(&mut window).await;
+                phase.progress(Some(format!("{detail} {}", tuning.detail())),
+                    transfer(written.load(Ordering::Relaxed), total, completed, files.len()));
+            }
         }
     }
     phase

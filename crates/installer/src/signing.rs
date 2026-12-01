@@ -491,6 +491,8 @@ mod tests {
         assert!(!urls.contains_key(RUNTIME_PATH));
 
         manifest.files[1].range_sha256 = vec![digest.clone(), digest];
+        assert!(store.download_urls(&manifest).is_ok());
+        manifest.files[1].range_sha256.pop();
         assert!(store.download_urls(&manifest).is_err());
     }
     #[test]

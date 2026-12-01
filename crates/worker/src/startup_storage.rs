@@ -94,7 +94,7 @@ pub fn gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1024 * MIB) as f64)
 }
 
-fn memory_available(meminfo: &str) -> Option<u64> {
+pub(crate) fn memory_available(meminfo: &str) -> Option<u64> {
     meminfo
         .lines()
         .find_map(|line| line.strip_prefix("MemAvailable:"))?

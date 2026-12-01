@@ -68,10 +68,9 @@ impl Manifest {
             );
             ensure!(
                 file.range_sha256.is_empty()
-                    || (file.path == RUNTIME_PATH
-                        && file.range_sha256.len() as u64 == file.bytes.div_ceil(PART_BYTES)
+                    || (file.range_sha256.len() as u64 == file.bytes.div_ceil(PART_BYTES)
                         && file.range_sha256.iter().all(|digest| valid_digest(digest))),
-                "invalid runtime range digests"
+                "invalid artifact range digests"
             );
         }
         ensure!(

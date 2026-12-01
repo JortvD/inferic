@@ -199,11 +199,11 @@ async fn download(client: &Client, url: reqwest::Url, destination: &Path, size: 
 async fn artifact(root: &Path, file: PathBuf) -> Result<Artifact> {
     let bytes = fs::metadata(&file).await?.len();
     let path = path(file.strip_prefix(root)?)?.to_owned();
-    let sha256 = storage::digest(file).await?;
+    let (sha256, range_sha256) = storage::range_digests(file).await?;
     Ok(Artifact {
         bytes,
         path,
         sha256,
-        range_sha256: Vec::new(),
+        range_sha256,
     })
 }

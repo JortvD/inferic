@@ -1,21 +1,26 @@
-use anyhow::{Context, Result, anyhow, ensure};
-use futures::{StreamExt, TryStreamExt, stream};
+mod ranges;
+pub(crate) use ranges::{RangeTuning, RangeWindow};
+
+use anyhow::{Context, Result, ensure};
+use futures::{StreamExt, TryStreamExt, stream, stream::FuturesUnordered};
 use inferic_artifacts::{Artifact, Manifest, PART_BYTES, SignRequest, StorageError};
 use reqwest::{Client, Method, Response, StatusCode, header};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
     borrow::Cow,
+    collections::BTreeMap,
     future::Future,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::atomic::Ordering::Relaxed,
+    time::{Duration, Instant},
 };
 use tokio::{
     fs,
-    io::{AsyncReadExt, AsyncSeekExt, AsyncWrite, AsyncWriteExt, SeekFrom},
+    io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, SeekFrom},
 };
 
-const RANGES_PER_ARTIFACT: usize = 8;
+pub(crate) const MODEL_DOWNLOAD_FILES: usize = 4;
 
 pub async fn bootstrap(
     config: &super::Config,
@@ -318,7 +323,8 @@ impl Storage {
         artifact: &Artifact,
         signed_url: Option<&String>,
         root: &Path,
-        progress: impl FnMut(u64),
+        tuning: &RangeTuning,
+        mut progress: impl FnMut(u64),
     ) -> Result<()> {
         let target = root.join(&artifact.path);
         fs::create_dir_all(
@@ -328,11 +334,39 @@ impl Storage {
         )
         .await?;
         let partial = root.join(format!("{}.inferic.partial", artifact.path));
+        let key = artifact.key();
+        let url = match signed_url {
+            Some(url) => Cow::Borrowed(url.as_str()),
+            None => Cow::Owned(retry(|| self.sign(Method::GET, &key, &[])).await?),
+        };
         let mut file = fs::File::create(&partial).await?;
         file.set_max_buf_size(8 * 1024 * 1024);
-        let result = self
-            .transfer(artifact, signed_url, &mut file, progress)
+        let mut reported = 0;
+        let mut publish_progress = |bytes| {
+            if bytes > reported {
+                reported = bytes;
+                progress(bytes);
+            }
+        };
+        let mut result = self
+            .transfer(artifact, &url, &mut file, tuning, &mut publish_progress)
             .await;
+        if signed_url.is_some()
+            && result.as_ref().is_err_and(|error| {
+                error
+                    .downcast_ref::<StorageError>()
+                    .is_some_and(|error| error.status == StatusCode::FORBIDDEN)
+            })
+        {
+            result = async {
+                let fresh = retry(|| self.sign(Method::GET, &key, &[])).await?;
+                file.set_len(0).await?;
+                file.seek(SeekFrom::Start(0)).await?;
+                self.transfer(artifact, &fresh, &mut file, tuning, &mut publish_progress)
+                    .await
+            }
+            .await;
+        }
         drop(file);
         if let Err(error) = result {
             let _ = fs::remove_file(&partial).await;
@@ -342,45 +376,65 @@ impl Storage {
         Ok(())
     }
 
-    pub async fn transfer(
+    async fn transfer(
         &self,
         artifact: &Artifact,
-        signed_url: Option<&String>,
-        output: &mut (impl AsyncWrite + Unpin),
+        url: &str,
+        output: &mut fs::File,
+        tuning: &RangeTuning,
         mut progress: impl FnMut(u64),
     ) -> Result<()> {
-        let url = match signed_url {
-            Some(url) => Cow::Borrowed(url.as_str()),
-            None => {
-                let key = artifact.key();
-                Cow::Owned(retry(|| self.sign(Method::GET, &key, &[])).await?)
-            }
-        };
-        let url = url.as_ref();
-        let mut parts = stream::iter((0..artifact.bytes).step_by(PART_BYTES as usize).enumerate())
-            .map(|(index, begin)| async move {
-                let end = begin.saturating_add(PART_BYTES).min(artifact.bytes) - 1;
-                let digest = artifact.range_sha256.get(index).map(String::as_str);
-                retry(|| async {
-                    let part = self.range(url, begin, end, artifact.bytes).await?;
-                    if let Some(expected) = digest {
-                        verify_bytes(&part, expected)?;
-                    }
-                    Ok(part)
-                })
-                .await
-            })
-            .buffered(RANGES_PER_ARTIFACT);
+        let mut pending = FuturesUnordered::new();
+        let mut offsets = (0..artifact.bytes).step_by(PART_BYTES as usize).enumerate();
+        let mut ordered = BTreeMap::new();
         let mut hash = artifact.range_sha256.is_empty().then(Sha256::new);
         let mut written = 0;
-        while let Some(part) = parts.try_next().await? {
-            if let Some(hash) = &mut hash {
-                hash.update(&part);
+        loop {
+            while pending.len() + ordered.len() < tuning.limit() {
+                let Some((index, begin)) = offsets.next() else {
+                    break;
+                };
+                let end = begin.saturating_add(PART_BYTES).min(artifact.bytes) - 1;
+                pending.push(self.fetch_range(
+                    url,
+                    begin,
+                    end,
+                    artifact.bytes,
+                    artifact.range_sha256.get(index),
+                    tuning,
+                ));
             }
-            output.write_all(&part).await?;
-            written += part.len() as u64;
+            if pending.is_empty() {
+                break;
+            }
+            let part = tokio::select! {
+                part = pending.next() => part.context("model range queue ended")??,
+                _ = tuning.changed.notified() => continue,
+            };
+            if let Some(full_hash) = &mut hash {
+                let (begin, bytes) = part;
+                ordered.insert(begin, (bytes, Instant::now()));
+                while let Some((bytes, arrived)) = ordered.remove(&written) {
+                    tuning.ordered_ms.fetch_add(millis_since(arrived), Relaxed);
+                    let began = Instant::now();
+                    full_hash.update(&bytes);
+                    tuning.hash_ms.fetch_add(millis_since(began), Relaxed);
+                    let began = Instant::now();
+                    output.write_all(&bytes).await?;
+                    tuning.write_ms.fetch_add(millis_since(began), Relaxed);
+                    written += bytes.len() as u64;
+                }
+            } else {
+                let (begin, bytes) = part;
+                let began = Instant::now();
+                output.seek(SeekFrom::Start(begin)).await?;
+                output.write_all(&bytes).await?;
+                tuning.write_ms.fetch_add(millis_since(began), Relaxed);
+                written += bytes.len() as u64;
+            }
             progress(written);
         }
+        ensure!(written == artifact.bytes, "incomplete verified artifact");
         if let Some(hash) = hash {
             ensure!(
                 hex::encode(hash.finalize()) == artifact.sha256,
@@ -389,6 +443,56 @@ impl Storage {
         }
         output.flush().await?;
         Ok(())
+    }
+
+    async fn fetch_range(
+        &self,
+        url: &str,
+        begin: u64,
+        end: u64,
+        size: u64,
+        expected: Option<&String>,
+        tuning: &RangeTuning,
+    ) -> Result<(u64, Vec<u8>)> {
+        struct Active<'a>(&'a RangeTuning);
+        impl Drop for Active<'_> {
+            fn drop(&mut self) {
+                self.0.active.fetch_sub(1, Relaxed);
+            }
+        }
+        tuning.active.fetch_add(1, Relaxed);
+        let _active = Active(tuning);
+        let part = retry(|| async {
+            let began = Instant::now();
+            let part = self.range(url, begin, end, size).await;
+            tuning.read_ms.fetch_add(millis_since(began), Relaxed);
+            let part = match part {
+                Ok(part) => part,
+                Err(error) => {
+                    let throttled = error.downcast_ref::<StorageError>().is_some_and(|error| {
+                        matches!(
+                            error.status,
+                            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE
+                        )
+                    });
+                    tuning.failed_read(throttled);
+                    return Err(error);
+                }
+            };
+            tuning.read_bytes.fetch_add(part.len() as u64, Relaxed);
+            if let Some(expected) = expected {
+                let began = Instant::now();
+                let verified = verify_bytes(&part, expected);
+                tuning.hash_ms.fetch_add(millis_since(began), Relaxed);
+                if let Err(error) = verified {
+                    tuning.failed_read(false);
+                    return Err(error);
+                }
+            }
+            Ok(part)
+        })
+        .await?;
+        Ok((begin, part))
     }
 
     async fn range(&self, url: &str, begin: u64, end: u64, size: u64) -> Result<Vec<u8>> {
@@ -428,6 +532,10 @@ impl Storage {
     }
 }
 
+fn millis_since(began: Instant) -> u64 {
+    began.elapsed().as_millis() as u64
+}
+
 fn verify_bytes(bytes: &[u8], expected: &str) -> Result<()> {
     ensure!(
         hex::encode(Sha256::digest(bytes)) == expected,
@@ -436,12 +544,23 @@ fn verify_bytes(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn digest(path: PathBuf) -> Result<String> {
+pub async fn range_digests(path: PathBuf) -> Result<(String, Vec<String>)> {
     tokio::task::spawn_blocking(move || {
-        let mut file = std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(path)?);
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        Ok(hex::encode(hash.finalize()))
+        use std::io::Read;
+        let mut file = std::fs::File::open(path)?;
+        let mut remaining = file.metadata()?.len();
+        let mut buffer = vec![0; remaining.min(PART_BYTES) as usize];
+        let mut full = Sha256::new();
+        let mut ranges = Vec::new();
+        while remaining > 0 {
+            let length = remaining.min(PART_BYTES) as usize;
+            let part = &mut buffer[..length];
+            file.read_exact(part)?;
+            full.update(&*part);
+            ranges.push(hex::encode(Sha256::digest(part)));
+            remaining -= length as u64;
+        }
+        Ok((hex::encode(full.finalize()), ranges))
     })
     .await?
 }
@@ -491,7 +610,7 @@ where
             }
         }
     }
-    operation().await.map_err(|error| anyhow!("{error}"))
+    operation().await
 }
 
 #[cfg(test)]
@@ -538,7 +657,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires loopback networking"]
-    async fn verified_ranges_stream_in_order_and_legacy_files_publish_atomically() {
+    async fn verified_ranges_write_by_offset_and_legacy_files_publish_atomically() {
         let root = std::env::temp_dir().join(format!("inferic-transfer-{}", uuid::Uuid::new_v4()));
         fs::create_dir(&root).await.unwrap();
         let mut data = vec![7; PART_BYTES as usize];
@@ -566,6 +685,9 @@ mod tests {
                     let (start, end) = range.split_once('-').unwrap();
                     let start: usize = start.parse().unwrap();
                     let end: usize = end.parse().unwrap();
+                    if start == 0 {
+                        tokio::time::sleep(Duration::from_millis(400)).await;
+                    }
                     let part = sample.slice(start..=end);
                     let part = if start > 0 && retries.fetch_add(1, Ordering::Relaxed) == 0 {
                         Bytes::from(vec![0; part.len()])
@@ -593,17 +715,20 @@ mod tests {
             release: String::new(),
         };
         let runtime = Artifact {
-            path: "runtime.tar".into(),
+            path: "model/verified.safetensors".into(),
             bytes: data.len() as u64,
             sha256: sha256.clone(),
             range_sha256,
         };
-        let mut target = Vec::new();
+        let tuning = RangeTuning::default();
         storage
-            .transfer(&runtime, Some(&url), &mut target, |_| {})
+            .download_with_progress(&runtime, Some(&url), &root, &tuning, |_| {})
             .await
             .unwrap();
-        assert_eq!(target.as_slice(), data.as_ref());
+        assert_eq!(
+            fs::read(root.join(&runtime.path)).await.unwrap().as_slice(),
+            data.as_ref()
+        );
         assert_eq!(attempts.load(Ordering::Relaxed), 2);
 
         let mut legacy = Artifact {
@@ -614,14 +739,14 @@ mod tests {
         };
         assert!(
             storage
-                .download_with_progress(&legacy, Some(&url), &root, |_| {})
+                .download_with_progress(&legacy, Some(&url), &root, &tuning, |_| {})
                 .await
                 .is_err()
         );
         assert!(!root.join(&legacy.path).exists());
         legacy.sha256 = sha256;
         storage
-            .download_with_progress(&legacy, Some(&url), &root, |_| {})
+            .download_with_progress(&legacy, Some(&url), &root, &tuning, |_| {})
             .await
             .unwrap();
         assert_eq!(

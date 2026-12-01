@@ -214,6 +214,7 @@ pub struct Engine {
     pub baseline: EngineProfile,
     pub root: PathBuf,
     pub patch_mounts: Vec<String>,
+    pub tokenizer_probe: Option<Value>,
     files: Vec<Artifact>,
 }
 
@@ -320,6 +321,7 @@ pub async fn start(
     reports: &mpsc::Sender<Report>,
     root: &Path,
     manifest: Manifest,
+    client: &Client,
 ) -> Result<(Engine, Vec<Artifact>)> {
     let planning = Phase::start(
         reports,
@@ -426,13 +428,14 @@ pub async fn start(
         root,
         &patch_mounts,
         plan.model_in_ram,
+        client,
     );
     let started = if model_complete {
         inference.await
     } else {
         tokio::try_join!(&mut model, inference).map(|((), checkpoint)| checkpoint)
     };
-    let baseline = match started {
+    let (baseline, tokenizer_probe) = match started {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
             let _ = tokio::time::timeout(
@@ -459,6 +462,7 @@ pub async fn start(
             files,
             root: root.to_path_buf(),
             patch_mounts,
+            tokenizer_probe,
         },
         reclaim,
     ))
@@ -471,41 +475,78 @@ async fn start_profiles(
     root: &Path,
     patch_mounts: &[String],
     model_in_ram: bool,
-) -> Result<EngineProfile> {
-    let client = super::client(false)?;
+    client: &Client,
+) -> Result<(EngineProfile, Option<Value>)> {
+    let tokenizer_phase = Phase::start(
+        reports,
+        "tokenizer_parity",
+        "Verify fastokens tokenizer parity",
+        None,
+        None,
+    )
+    .await;
+    let tokenizer_probe = match fastokens::prepare(docker, root, &config.image).await {
+        Ok(evidence) if fastokens::passed(&evidence) => {
+            tokenizer_phase
+                .done(
+                    Some(format!(
+                        "Fastokens {} passed all fixtures.",
+                        fastokens::VERSION
+                    )),
+                    None,
+                )
+                .await;
+            Some(evidence)
+        }
+        Ok(_) => {
+            tokenizer_phase
+                .skipped(
+                    "Tokenizer parity or activation failed. Using the standard tokenizer.".into(),
+                )
+                .await;
+            None
+        }
+        Err(error) => {
+            tracing::warn!(%error, "fastokens parity probe failed");
+            tokenizer_phase
+                .skipped(
+                    "Could not verify the bundled tokenizer. Using the standard tokenizer.".into(),
+                )
+                .await;
+            None
+        }
+    };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(300);
+    let tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
     let mut profiles = [
+        ("engine_mtp", "Start vLLM with fixed MTP depth 2", tuned),
         (
             "engine_fast",
             "Start vLLM with the fast profile",
-            true,
-            true,
+            EngineProfile::serving(true, model_in_ram, true),
         ),
         (
             "engine_compiled",
             "Start vLLM with the compiled profile",
-            false,
-            true,
+            EngineProfile::serving(false, model_in_ram, true),
         ),
         (
             "engine_recompute",
             "Start vLLM with token replay only",
-            false,
-            false,
+            EngineProfile::serving(false, model_in_ram, false),
         ),
     ]
     .into_iter()
     .peekable();
     let selected =
         loop {
-            let (key, title, fast, gpu_checkpoint) =
-                profiles.next().expect("at least one engine profile");
+            let (key, title, profile) = profiles.next().expect("at least one engine profile");
             let phase = Phase::start(
             reports,
             key,
             title,
-            Some(if fast {
+            Some(if profile.skip_mm_profiling {
                 "Fast startup with multimodal profiling skipped. Image inputs remain enabled."
             } else {
                 "Fallback startup with full multimodal profiling."
@@ -513,7 +554,6 @@ async fn start_profiles(
             None,
         )
         .await;
-            let profile = EngineProfile::serving(fast, model_in_ram, gpu_checkpoint);
             let mut milestones = startup::Startup::new(reports, key, &phase);
             let result = start_engine(
                 docker,
@@ -521,7 +561,7 @@ async fn start_profiles(
                 root,
                 patch_mounts,
                 &config.image,
-                &client,
+                client,
                 deadline,
                 profile,
                 &mut milestones,
@@ -536,10 +576,14 @@ async fn start_profiles(
                     result.is_ok(),
                 )
                 .await;
-            let result = match result {
-                Ok(_) => readiness_checks(reports, key, &client).await,
-                Err(error) => Err(error),
-            };
+            let result = async {
+                result?;
+                if profile == tuned {
+                    verify_tuned_profile(root).await?;
+                }
+                readiness_checks(reports, key, client).await
+            }
+            .await;
             match result {
                 Ok(()) => {
                     phase
@@ -568,7 +612,22 @@ Trying the next startup profile."
                 }
             }
         };
-    Ok(selected)
+    Ok((selected, tokenizer_probe))
+}
+
+async fn verify_tuned_profile(root: &Path) -> Result<()> {
+    let resolved: Value =
+        serde_json::from_slice(&tokio::fs::read(root.join("engine-profile/resolved.json")).await?)?;
+    ensure!(
+        resolved["mtp_depth"] == 2
+            && resolved["speculation_method"] == "mtp"
+            && resolved["adaptive_verification"] == false
+            && resolved["graph_mode"] == "FULL_DECODE_ONLY"
+            && resolved["capture_token_counts"] == json!([3, 6, 12])
+            && resolved["handoff_connector"] == "InfericOffloadingConnector",
+        "Runtime did not confirm fixed MTP depth 2 with full decode graphs and GPU handoff"
+    );
+    Ok(())
 }
 
 pub async fn reclaim(
@@ -805,7 +864,11 @@ async fn start_engine(
     let wait = async {
         let url = format!("http://127.0.0.1:{PORT}/v1/models");
         loop {
-            if let Ok(response) = client.get(&url).send().await
+            if let Ok(response) = client
+                .get(&url)
+                .timeout(Duration::from_secs(40))
+                .send()
+                .await
                 && let Ok(value) = response.json::<Value>().await
                 && value["data"][0]["max_model_len"] == context
             {
@@ -840,13 +903,66 @@ async fn start_engine(
 
 async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Result<()> {
     let request = |mut input: Value, max_tokens| async move {
+        let tool = input["tool_choice"]["name"] == "inferic_probe";
         input["model"] = json!("inferic");
-        input["stream"] = json!(false);
+        input["stream"] = json!(true);
+        input["inferic_prefix"] = json!([]);
         input["max_output_tokens"] = json!(max_tokens);
         input["reasoning"] = json!({"effort": "none"});
         input["temperature"] = json!(0);
-        let response = checked(client.post(url).json(&input).send().await?).await?;
-        Ok::<_, anyhow::Error>(response.json::<Value>().await?)
+        let mut response = checked(
+            client
+                .post(url)
+                .timeout(Duration::from_secs(40))
+                .json(&input)
+                .send()
+                .await?,
+        )
+        .await?;
+        let mut decoder = super::SseDecoder::default();
+        let mut events = Vec::new();
+        let mut visible = false;
+        let mut checkpoint = false;
+        while let Some(bytes) = response.chunk().await? {
+            decoder.push(&bytes, &mut events)?;
+            for event in events.drain(..) {
+                match event["type"].as_str() {
+                    Some("inferic.checkpoint") => {
+                        checkpoint |= event["tokens"]
+                            .as_array()
+                            .is_some_and(|tokens| !tokens.is_empty())
+                    }
+                    Some("response.output_text.delta") if !tool => {
+                        visible |= event["delta"]
+                            .as_str()
+                            .is_some_and(|delta| !delta.is_empty())
+                    }
+                    Some("response.output_item.done") if tool => {
+                        let item = &event["item"];
+                        visible |= item["type"] == "function_call"
+                            && item["name"] == "inferic_probe"
+                            && item["arguments"]
+                                .as_str()
+                                .and_then(|arguments| serde_json::from_str::<Value>(arguments).ok())
+                                .is_some_and(|arguments| arguments["ready"] == true);
+                    }
+                    Some("response.completed") => {
+                        ensure!(
+                            visible && checkpoint,
+                            "readiness stream lacked visible output or token checkpoints"
+                        );
+                        // Finish reading the stream so the local connection can be reused.
+                        while response.chunk().await?.is_some() {}
+                        return Ok::<_, anyhow::Error>(event["response"].clone());
+                    }
+                    Some("response.failed" | "response.incomplete" | "error") => {
+                        anyhow::bail!("readiness stream reported an unsuccessful turn")
+                    }
+                    _ => {}
+                }
+            }
+        }
+        anyhow::bail!("readiness stream ended before successful completion")
     };
     let text = request(json!({"input":"Reply with one short word."}), 48);
     let tool = request(
@@ -920,18 +1036,21 @@ mod tests {
                 let all_requests = all_requests.clone();
                 async move {
                     assert_eq!(input["reasoning"]["effort"], "none");
-                    assert_eq!(input["stream"], false);
+                    assert_eq!(input["stream"], true);
                     assert!(input["max_output_tokens"].as_u64().unwrap() <= 96);
                     all_requests.wait().await;
-                    let output = if input["tool_choice"]["name"] == "inferic_probe" {
-                        json!({"type":"function_call"})
+                    let (output, event) = if input["tool_choice"]["name"] == "inferic_probe" {
+                        let item = json!({"type":"function_call", "name":"inferic_probe", "arguments":r#"{"ready":true}"#});
+                        (item.clone(), json!({"type":"response.output_item.done", "item":item}))
                     } else {
                         if input["input"].is_array() {
                             assert_eq!(input["input"][0]["content"][1]["type"], "input_image");
                         }
-                        json!({"type":"message"})
+                        (json!({"type":"message"}), json!({"type":"response.output_text.delta", "delta":"blue"}))
                     };
-                    Json(json!({"output":[output]}))
+                    let checkpoint = json!({"type":"inferic.checkpoint","tokens":[1]});
+                    let terminal = json!({"type":"response.completed","response":{"output":[output]}});
+                    format!("data: {event}\n\ndata: {checkpoint}\n\ndata: {terminal}\n\n")
                 }
             }),
         );

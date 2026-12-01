@@ -80,8 +80,26 @@ impl Storage {
             .await
     }
 
+    pub async fn put_request(
+        &self,
+        id: Uuid,
+        request: Arc<serde_json::Value>,
+    ) -> Result<CheckpointObject> {
+        let (bytes, sha256) = tokio::task::spawn_blocking(move || {
+            let bytes = Bytes::from(serde_json::to_vec(request.as_ref())?);
+            let sha256 = hex::encode(Sha256::digest(&bytes));
+            Ok::<_, serde_json::Error>((bytes, sha256))
+        })
+        .await??;
+        self.put_hashed(id, bytes, sha256).await
+    }
+
     pub async fn put_bytes(&self, id: Uuid, bytes: Bytes) -> Result<CheckpointObject> {
         let sha256 = hex::encode(Sha256::digest(&bytes));
+        self.put_hashed(id, bytes, sha256).await
+    }
+
+    async fn put_hashed(&self, id: Uuid, bytes: Bytes, sha256: String) -> Result<CheckpointObject> {
         let owner = self.owner;
         let object = CheckpointObject {
             key: format!("checkpoints/{owner}/{id}/{}/{sha256}", self.attempt),

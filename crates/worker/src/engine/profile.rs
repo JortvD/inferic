@@ -62,6 +62,14 @@ pub struct EngineProfile {
 }
 
 impl EngineProfile {
+    pub fn tuned(model_in_ram: bool, fastokens: bool) -> Self {
+        Self {
+            fastokens,
+            speculation: Speculation::Fixed(2),
+            ..Self::serving(true, model_in_ram, true)
+        }
+    }
+
     pub fn serving(fast: bool, model_in_ram: bool, gpu_checkpoint: bool) -> Self {
         Self {
             graphs: if fast {
@@ -173,6 +181,9 @@ pub const SIMPLE: &[&str] = &[
     "mixed_fastokens",
     "mtp_1",
     "mtp_3",
+    "mtp_off",
+    "mtp_2",
+    "mtp_adaptive",
 ];
 pub const DEEP: &[&str] = &[
     "mixed_128",
@@ -180,7 +191,6 @@ pub const DEEP: &[&str] = &[
     "mixed_512",
     "mixed_2048",
     "mixed_4096",
-    "mtp_2",
     "prefill_2048",
     "prefill_4096",
     "prefill_8192",
@@ -214,6 +224,9 @@ pub fn resolve(
             baseline.graphs = Graphs::Mixed(1024);
             baseline.fastokens = true;
         }
+        "fastokens" => baseline.fastokens = true,
+        "fastokens_off" => baseline.fastokens = false,
+        "mtp_off" => baseline.speculation = Speculation::Off,
         "mtp_1" => baseline.speculation = Speculation::Fixed(1),
         "mtp_2" => baseline.speculation = Speculation::Fixed(2),
         "mtp_3" => baseline.speculation = Speculation::Fixed(3),
@@ -242,6 +255,20 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tuned_serving_enables_fixed_mtp_independently_of_verified_tokenizer() {
+        let profile = EngineProfile::tuned(true, true);
+        assert!(profile.fastokens);
+        assert!(profile.gpu_checkpoint);
+        assert_eq!(profile.speculation, Speculation::Fixed(2));
+        assert_eq!(profile.graph_mode(), "FULL_DECODE_ONLY");
+        let untokenized = resolve("fastokens_off", profile, None).unwrap();
+        assert_eq!(untokenized, EngineProfile::tuned(true, false));
+        let no_mtp = resolve("mtp_off", profile, None).unwrap();
+        assert!(no_mtp.fastokens);
+        assert_eq!(no_mtp.speculation, Speculation::Off);
+    }
 
     #[test]
     fn mixed_and_adaptive_profiles_preserve_serving_constraints() {

@@ -1,5 +1,5 @@
 use crate::metrics::LiveMetrics;
-use inferic_protocol::{CheckpointBatch, CheckpointObject, Frame, GpuCheckpoint, PendingFrame};
+use inferic_protocol::{CheckpointBatch, CheckpointObject, GpuCheckpoint, PendingFrame};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -13,6 +13,7 @@ pub struct Journal<'a> {
     pub next: u64,
     metrics: &'a LiveMetrics,
     id: Uuid,
+    response_id: String,
     sequence: u64,
     created: Option<u64>,
     items: HashMap<u64, String>,
@@ -29,6 +30,7 @@ impl<'a> Journal<'a> {
             next: 0,
             metrics,
             id,
+            response_id: format!("resp_{}", id.simple()),
             sequence: 0,
             created: None,
             items: HashMap::new(),
@@ -60,8 +62,8 @@ impl<'a> Journal<'a> {
         true
     }
 
-    pub fn normalize(&mut self, frame: &mut Frame) {
-        frame.events.retain_mut(|event| {
+    pub fn normalize(&mut self, events: &mut Vec<Value>) {
+        events.retain_mut(|event| {
             let kind = event["type"].as_str().unwrap_or_default();
             if kind == "response.created" {
                 if self.created.is_some() {
@@ -77,7 +79,7 @@ impl<'a> Journal<'a> {
                 return false;
             }
             if let Some(response) = event.get_mut("response").and_then(Value::as_object_mut) {
-                response.insert("id".into(), json!(format!("resp_{}", self.id.simple())));
+                response.insert("id".into(), json!(self.response_id));
                 response.insert(
                     "created_at".into(),
                     json!(self.created.unwrap_or_else(crate::store::now)),

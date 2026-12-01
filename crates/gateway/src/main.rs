@@ -13,6 +13,7 @@ mod worker;
 
 use anyhow::{Context, Result, ensure};
 use app::{App, Dashboard};
+use axum::serve::ListenerExt;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use inferic_installer::NebiusSetup;
 use std::{
@@ -110,7 +111,13 @@ async fn main() -> Result<()> {
     let admin = admin::admin_router(app);
     let public_addr: SocketAddr = env("INFERIC_PUBLIC_BIND", "127.0.0.1:8780").parse()?;
     let admin_addr: SocketAddr = env("INFERIC_ADMIN_BIND", "127.0.0.1:8781").parse()?;
-    let public_listener = tokio::net::TcpListener::bind(public_addr).await?;
+    let public_listener = tokio::net::TcpListener::bind(public_addr)
+        .await?
+        .tap_io(|socket| {
+            if let Err(error) = socket.set_nodelay(true) {
+                tracing::debug!(%error, "could not disable Nagle on the public connection");
+            }
+        });
     let admin_listener = tokio::net::TcpListener::bind(admin_addr).await?;
     tracing::info!(%public_addr, %admin_addr, "Inferic listening");
     tokio::try_join!(

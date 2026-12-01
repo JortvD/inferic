@@ -250,7 +250,7 @@ impl Attempt {
         app: &Shared,
         worker: Arc<Worker>,
         id: Uuid,
-        request: Option<Value>,
+        request: Option<Arc<Value>>,
         journal: &Journal<'_>,
     ) -> Option<Self> {
         let (sender, frames) = mpsc::unbounded_channel();
@@ -370,7 +370,7 @@ async fn stream(
     let mut ready = app.ready.subscribe();
     let mut previous_worker = None;
     let mut journal = Journal::new(id, &app.metrics);
-    let mut request = Some(request);
+    let mut request = Some(Arc::new(request));
     loop {
         let worker = tokio::select! {
             worker = wait_worker(&mut ready, previous_worker) => worker?,
@@ -394,17 +394,34 @@ async fn stream(
                 recovery_started.get_or_insert_with(Instant::now);
                 break;
             };
-            let (frame, received) = match event {
+            let (events, tokens, received) = match event {
                 WorkerEvent::Frame {
                     ordinal,
-                    pending,
+                    mut pending,
                     received,
                 } => {
-                    let mut frame = pending.frame.clone();
+                    let tokens = pending
+                        .frame
+                        .chunk
+                        .as_ref()
+                        .map_or(0, |chunk| chunk.tokens.len());
+                    let mut events = if pending.bytes == 0
+                        && pending.frame.chunk.is_none()
+                        && pending
+                            .frame
+                            .events
+                            .last()
+                            .is_some_and(|event| terminal_kind(event).is_some())
+                    {
+                        // Terminal frames aren't uploaded or replayed by the worker.
+                        std::mem::take(&mut pending.frame.events)
+                    } else {
+                        pending.frame.events.clone()
+                    };
                     if !journal.received(ordinal, pending) {
                         return Err("worker checkpoint frame is out of order".into());
                     }
-                    frame.events.retain(|event| {
+                    events.retain(|event| {
                         if event["type"] != "inferic.timing" {
                             return true;
                         }
@@ -415,8 +432,8 @@ async fn stream(
                         }
                         false
                     });
-                    journal.normalize(&mut frame);
-                    (frame, received)
+                    journal.normalize(&mut events);
+                    (events, tokens, received)
                 }
                 WorkerEvent::CacheSaved(gpu) => {
                     journal.gpu = Some(gpu);
@@ -470,13 +487,12 @@ async fn stream(
                     break;
                 }
             };
-            let tokens = frame.chunk.as_ref().map_or(0, |chunk| chunk.tokens.len());
             if tokens > 0 {
                 app.metrics.record_tokens(tokens);
                 timing.tokens(ingress, received, tokens as u64);
                 deadline = Instant::now() + DEADLINE;
             }
-            for event in &frame.events {
+            for event in &events {
                 let Some(queued) = tokio::time::timeout_at(deadline, send(output, event))
                     .await
                     .map_err(|_| timeout())?
@@ -492,12 +508,7 @@ async fn stream(
                         timing.recoveries += 1;
                     }
                 }
-                if matches!(
-                    event["type"].as_str(),
-                    Some(
-                        "response.completed" | "response.incomplete" | "response.failed" | "error"
-                    )
-                ) {
+                if let Some(outcome) = terminal_kind(event) {
                     attempt.finished = true;
                     crate::worker::purge_checkpoints(app, id);
                     let _ = attempt.worker.send.send(Command::Completed { id });
@@ -506,11 +517,7 @@ async fn stream(
                         timing.recovery_ms = Some(ms(queued - begin));
                         timing.recoveries += 1;
                     }
-                    return Ok(match event["type"].as_str() {
-                        Some("response.completed") => "Completed",
-                        Some("response.incomplete") => "Incomplete",
-                        _ => "Failed",
-                    });
+                    return Ok(outcome);
                 }
             }
             let _ = attempt.worker.send.send(Command::Consumed {
@@ -518,6 +525,15 @@ async fn stream(
                 end: journal.next,
             });
         }
+    }
+}
+
+fn terminal_kind(event: &Value) -> Option<&'static str> {
+    match event["type"].as_str()? {
+        "response.completed" => Some("Completed"),
+        "response.incomplete" => Some("Incomplete"),
+        "response.failed" | "error" => Some("Failed"),
+        _ => None,
     }
 }
 

@@ -101,9 +101,11 @@ async fn stream(
         response.status()
     );
     let mut decoder = SseDecoder::default();
+    let mut decoded = Vec::new();
     let mut text = String::new();
     while let Some(bytes) = response.chunk().await? {
-        for event in decoder.push(&bytes)? {
+        decoder.push(&bytes, &mut decoded)?;
+        for event in decoded.drain(..) {
             let offset_ms = ms(began.elapsed());
             match event["type"].as_str() {
                 Some("inferic.checkpoint") => {

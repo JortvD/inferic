@@ -19,6 +19,7 @@ use inferic_protocol::{
     CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, GuestExit,
     PendingFrame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
+use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -152,18 +153,15 @@ async fn service(
         }
     };
     let cache = gpu_checkpoint::prepare(root).await?;
-    let (engine, weights_to_reclaim) = engine::start(config, reports, root, manifest).await?;
+    let client = engine_client()?;
+    let (engine, weights_to_reclaim) =
+        engine::start(config, reports, root, manifest, &client).await?;
     tracing::info!(context = config.context, "worker is ready for inference");
     reports
         .send(Report::Ready {
             context: config.context,
         })
         .await?;
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .read_timeout(Duration::from_secs(605))
-        .no_proxy()
-        .build()?;
     let inference = Inference {
         storage: checkpoint::Storage::new(&config, owner)?,
         reports: reports.clone(),
@@ -344,12 +342,30 @@ struct Inference {
 
 struct InferenceRequest {
     id: Uuid,
-    request: Option<Value>,
+    request: Option<Arc<Value>>,
     input: Option<CheckpointObject>,
     batches: Vec<CheckpointBatch>,
     tail: Vec<PendingFrame>,
     gpu: Option<GpuCheckpoint>,
     flow: checkpoint::Flow,
+}
+
+struct EngineInput<'a> {
+    body: &'a serde_json::Map<String, Value>,
+    prefix: Vec<Chunk>,
+}
+
+impl Serialize for EngineInput<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        let mut object = serializer.serialize_map(None)?;
+        for (name, value) in self.body {
+            if name != "inferic_prefix" {
+                object.serialize_entry(name, value)?;
+            }
+        }
+        object.serialize_entry("inferic_prefix", &self.prefix)?;
+        object.end()
+    }
 }
 
 impl Inference {
@@ -414,7 +430,6 @@ impl Inference {
         let mut writer =
             checkpoint::Writer::new(self.storage.clone(), self.reports.clone(), id, flow);
         let stream = async {
-            let mut input = request.clone();
             writer
                 .replay(ordinal, tail)
                 .await
@@ -422,7 +437,10 @@ impl Inference {
             let finished = prefix
                 .last()
                 .is_some_and(|chunk| chunk.finish_reason.is_some());
-            input["inferic_prefix"] = serde_json::to_value(prefix)?;
+            let input = EngineInput {
+                body: request.as_object().context("missing request object")?,
+                prefix,
+            };
             let (ordinal, frame) = generate(
                 &self.client,
                 &self.reports,
@@ -459,7 +477,7 @@ impl Inference {
         };
         let backup = async {
             if needs_backup {
-                match self.storage.put(id, &request).await {
+                match self.storage.put_request(id, request.clone()).await {
                     Ok(object) => self.reports.send(Report::InputSaved { id, object }).await?,
                     Err(error) => {
                         tracing::warn!(request = %id, %error, "input checkpoint was not saved")
@@ -475,10 +493,10 @@ impl Inference {
     async fn load_request(
         &self,
         id: Uuid,
-        request: Option<Value>,
+        request: Option<Arc<Value>>,
         input: Option<CheckpointObject>,
         batches: Vec<CheckpointBatch>,
-    ) -> Result<(Value, (Vec<Chunk>, u64))> {
+    ) -> Result<(Arc<Value>, (Vec<Chunk>, u64))> {
         if input.is_none() && batches.is_empty() {
             return Ok((request.context("missing request")?, (Vec::new(), 0)));
         }
@@ -659,7 +677,7 @@ async fn generate(
     client: &reqwest::Client,
     reports: &mpsc::Sender<Report>,
     id: Uuid,
-    request: Value,
+    request: EngineInput<'_>,
     finished_prefix: bool,
     mut ordinal: u64,
     writer: &mut checkpoint::Writer,
@@ -673,11 +691,13 @@ async fn generate(
     )
     .await?;
     let mut decoder = SseDecoder::default();
+    let mut decoded = Vec::new();
     let mut events = Vec::new();
     let mut saw_checkpoint = finished_prefix;
     let mut timing_sent = false;
     while let Some(bytes) = response.chunk().await? {
-        for event in decoder.push(&bytes)? {
+        decoder.push(&bytes, &mut decoded)?;
+        for event in decoded.drain(..) {
             match event["type"].as_str() {
                 Some("inferic.checkpoint") => {
                     saw_checkpoint = true;
@@ -734,13 +754,12 @@ struct SseDecoder {
 }
 
 impl SseDecoder {
-    fn push(&mut self, bytes: &[u8]) -> Result<Vec<Value>> {
+    fn push(&mut self, bytes: &[u8], events: &mut Vec<Value>) -> Result<()> {
         self.partial.extend_from_slice(bytes);
         ensure!(
             self.partial.len() + self.data.len() <= 32 * 1024 * 1024,
             "vLLM response frame is too large"
         );
-        let mut events = Vec::new();
         let mut consumed = 0;
         while let Some(end) = self.partial[consumed..]
             .iter()
@@ -762,7 +781,7 @@ impl SseDecoder {
             consumed = end + 1;
         }
         self.partial.drain(..consumed);
-        Ok(events)
+        Ok(())
     }
 }
 
@@ -776,6 +795,15 @@ fn client(redirect: bool) -> Result<reqwest::Client> {
         .redirect(policy)
         .connect_timeout(Duration::from_secs(10))
         .read_timeout(Duration::from_secs(40))
+        .build()?)
+}
+
+fn engine_client() -> Result<reqwest::Client> {
+    Ok(reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .read_timeout(Duration::from_secs(605))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
         .build()?)
 }
 
@@ -812,12 +840,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn engine_input_preserves_original_body_and_replaces_the_internal_prefix() {
+        let request = serde_json::json!({"input":"hello","inferic_prefix":[{"tokens":[99]}]});
+        let payload = EngineInput {
+            body: request.as_object().unwrap(),
+            prefix: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(payload).unwrap(),
+            serde_json::json!({"input":"hello","inferic_prefix":[]})
+        );
+        assert_eq!(request["inferic_prefix"][0]["tokens"][0], 99);
+    }
+
+    #[test]
     fn decodes_multiline_sse_and_split_utf8() {
         let mut decoder = SseDecoder::default();
         let body = "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"é\"}\r\n\r\n";
         let split = body.find('é').unwrap() + 1;
-        assert!(decoder.push(&body.as_bytes()[..split]).unwrap().is_empty());
-        let events = decoder.push(&body.as_bytes()[split..]).unwrap();
+        let mut events = Vec::new();
+        decoder
+            .push(&body.as_bytes()[..split], &mut events)
+            .unwrap();
+        assert!(events.is_empty());
+        decoder
+            .push(&body.as_bytes()[split..], &mut events)
+            .unwrap();
         assert_eq!(events[0]["delta"], "é");
     }
 }

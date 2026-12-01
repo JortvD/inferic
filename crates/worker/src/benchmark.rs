@@ -219,18 +219,18 @@ impl Session<'_> {
     }
 
     async fn search(&mut self) -> Result<()> {
-        self.planned = vec!["baseline"];
+        let baseline = self.engine.baseline;
+        self.planned = vec![
+            "baseline",
+            if baseline.fastokens {
+                "fastokens_off"
+            } else {
+                "fastokens"
+            },
+        ];
         self.planned.extend_from_slice(profile::SIMPLE);
         if self.mode == Mode::Deep {
             self.planned.extend_from_slice(profile::DEEP);
-            // Screen a fixed MTP depth of two before testing adaptive verification.
-            let pos = self.planned.iter().position(|id| *id == "mtp_2").unwrap();
-            self.planned.remove(pos);
-            self.planned.insert(6, "mtp_2");
-        }
-        self.planned
-            .insert(if self.mode == Mode::Deep { 7 } else { 6 }, "mtp_adaptive");
-        if self.mode == Mode::Deep {
             self.planned.push("combined");
         }
         self.coverage().await?;
@@ -278,7 +278,14 @@ impl Session<'_> {
             json!({"version":benchmark::CORPUS_VERSION,"seed":benchmark::CORPUS_SEED});
         self.journal.emit(Evidence::Hardware(hardware)).await?;
         self.baseline_effective = self.effective().await;
-        let baseline = self.engine.baseline;
+        if let Some(evidence) = &self.engine.tokenizer_probe {
+            self.parity = Some(true);
+            self.journal
+                .emit(Evidence::Transition(json!({
+                    "state": "tokenizer_parity", "passed": true, "evidence": evidence
+                })))
+                .await?;
+        }
         self.scopes = measure::calibrated_contexts(self.client)
             .await
             .context("context calibration")?;
@@ -338,6 +345,14 @@ impl Session<'_> {
                 })
                 .filter_map(|(_, profile, score, _)| match profile.speculation {
                     Speculation::Fixed(depth) if depth >= 2 => Some((depth, *score)),
+                    _ => None,
+                })
+                .chain(match baseline.speculation {
+                    Speculation::Fixed(depth)
+                        if depth >= 2 && baseline_trial.accepted.is_some_and(|n| n > 0.0) =>
+                    {
+                        Some((depth, 1.0))
+                    }
                     _ => None,
                 })
                 .max_by(|a, b| a.1.total_cmp(&b.1))
@@ -723,6 +738,9 @@ impl Session<'_> {
             "kv_bytes",
             "prefill_budget",
             "handoff_connector",
+            "mtp_depth",
+            "speculation_method",
+            "adaptive_verification",
         ] {
             ensure!(
                 self.baseline_effective[key].is_null()
@@ -811,10 +829,14 @@ fn resolved(
     }
     if let Speculation::Fixed(depth) | Speculation::Adaptive(depth) = profile.speculation
         && (observed["mtp_depth"] != depth
+            || observed["speculation_method"] != "mtp"
             || observed["adaptive_verification"]
                 != matches!(profile.speculation, Speculation::Adaptive(_)))
     {
         return Some("Runtime did not confirm the requested native MTP verification configuration");
+    }
+    if profile.speculation == Speculation::Off && observed["mtp_depth"] != 0 {
+        return Some("Runtime did not confirm speculation was disabled");
     }
     if profile.attention != Attention::Auto {
         let matcher = match profile.attention {
@@ -892,10 +914,6 @@ fn combine(
         merge!(fp8_kv);
         merge!(kv_bytes);
         merged += usize::from(previous != combined);
-    }
-    // Fastokens was screened only with mixed graphs. Preserve that dependency.
-    if combined.fastokens && !matches!(combined.graphs, Graphs::Mixed(_)) {
-        return None;
     }
     (merged >= 2).then_some(combined)
 }

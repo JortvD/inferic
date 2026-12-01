@@ -6,6 +6,7 @@ use inferic_artifacts::Manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use uuid::Uuid;
 
 pub const WORKER_CONFIG_PATH: &str = "/opt/inferic/config.json";
@@ -120,7 +121,7 @@ pub enum Command {
     },
     Infer {
         id: Uuid,
-        request: Option<Value>,
+        request: Option<Arc<Value>>,
         input: Option<CheckpointObject>,
         batches: Vec<CheckpointBatch>,
         tail: Vec<PendingFrame>,

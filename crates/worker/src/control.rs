@@ -164,7 +164,7 @@ async fn connect_worker(config: &Config, deadline: Instant) -> Result<ControlSoc
             .max_frame_size(Some(WORKER_COMMAND_LIMIT));
         let attempt = timeout_at(
             deadline.min(Instant::now() + Duration::from_secs(10)),
-            connect_async_with_config(request, Some(socket_config), false),
+            connect_async_with_config(request, Some(socket_config), true),
         )
         .await;
         if let Ok(Ok((socket, _))) = attempt {

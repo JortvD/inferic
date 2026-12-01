@@ -69,7 +69,52 @@
      def initialize_kv_cache(
          self,
          kv_cache_config: KVCacheConfig,
-@@ -1075,30 +1077,35 @@
+@@ -1038,28 +1040,31 @@
+     @torch.inference_mode()
+     def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
+         assert self.sampler is not None
+-        if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
+-            return
+-        num_reqs = hidden_states.shape[0]
+-        logits = self.model.compute_logits(hidden_states)
+-        dummy_input_batch = InputBatch.make_dummy(
+-            num_reqs, num_reqs, self.input_buffers
+-        )
++        with phase("text_profile_sampler_logits"):
++            if self.model_state.dummy_sampler_run(self.sampler, hidden_states):
++                return
++            num_reqs = hidden_states.shape[0]
++            logits = self.model.compute_logits(hidden_states)
++            dummy_input_batch = InputBatch.make_dummy(
++                num_reqs, num_reqs, self.input_buffers
++            )
+
+         # Default pass: compiles the kernels the first real step uses (logits in
+         # the model dtype, no per-request processing).
+-        self.sampler(logits, dummy_input_batch)
++        with phase("text_profile_sampler_default"):
++            self.sampler(logits, dummy_input_batch)
+         if current_platform.is_cpu():
+             # The CPU worker sizes the KV cache from process RSS, which would
+             # keep the extra pass's buffers, and has no warmup OOM to prevent.
+             return
+         # Warmup-param pass: warmup_kernels (run after the KV cache is sized)
+         # pays for the fp32 logits pipeline, so the profiled peak must too.
+-        warmup_params = SamplingParams.for_sampler_warmup()
+-        for req_idx in range(num_reqs):
+-            self.sampler.add_request(req_idx, warmup_params)
+-        self.sampler.apply_staged_writes()
+-        self.sampler(logits, dummy_input_batch)
++        with phase("text_profile_sampler_warmup"):
++            warmup_params = SamplingParams.for_sampler_warmup()
++            for req_idx in range(num_reqs):
++                self.sampler.add_request(req_idx, warmup_params)
++            self.sampler.apply_staged_writes()
++            self.sampler(logits, dummy_input_batch)
+
+     @torch.inference_mode()
+     def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
+@@ -1075,33 +1080,42 @@
          if self.supports_mm_inputs and self.is_first_pp_rank:
              mm_config = self.model_config.multimodal_config
              if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -97,6 +142,9 @@
 -                self._dummy_pooler_run(hidden_states)
 -
 -        torch.accelerator.synchronize()
+-        del hidden_states, sample_hidden_states
+-        self.reset_encoder_cache()
+-        gc.collect()
 +                with phase("vision_profile"):
 +                    mm_budget = MultiModalBudget(
 +                        self.vllm_config, self.mm_registry, enable_cache=False
@@ -110,25 +158,32 @@
 +                skipped("vision_profile")
 +
 +        with phase("text_profile"):
-+            hidden_states, sample_hidden_states = self._dummy_run(
-+                self.max_num_tokens,
-+                skip_attn=True,
-+                is_profile=True,
-+                randomize_inputs=randomize_inputs,
-+            )
++            with phase("text_profile_forward"):
++                hidden_states, sample_hidden_states = self._dummy_run(
++                    self.max_num_tokens,
++                    skip_attn=True,
++                    is_profile=True,
++                    randomize_inputs=randomize_inputs,
++                )
 +
 +            # Only run sampler/pooler on last PP rank (non-last ranks return None).
 +            if self.is_last_pp_rank:
 +                assert sample_hidden_states is not None
-+                if self.pooling_runner is None:
-+                    self._dummy_sampler_run(sample_hidden_states)
-+                else:
-+                    self._dummy_pooler_run(hidden_states)
++                with phase("text_profile_sampler"):
++                    if self.pooling_runner is None:
++                        self._dummy_sampler_run(sample_hidden_states)
++                    else:
++                        self._dummy_pooler_run(hidden_states)
 +
-+            torch.accelerator.synchronize()
-         del hidden_states, sample_hidden_states
-         self.reset_encoder_cache()
-         gc.collect()
++            with phase("text_profile_sync"):
++                torch.accelerator.synchronize()
++        with phase("text_profile_cleanup"):
++            del hidden_states, sample_hidden_states
++            self.reset_encoder_cache()
++            gc.collect()
+
+     def reset_mm_cache(self) -> None:
+         if self.encoder_cache is not None:
 --- a/model_executor/model_loader/base_loader.py
 +++ b/model_executor/model_loader/base_loader.py
 @@ -9,6 +9,7 @@

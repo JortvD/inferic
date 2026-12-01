@@ -41,37 +41,81 @@ pub(crate) async fn pull(
         } else {
             "pull_disk"
         },
-        "Pull pinned vLLM image from Docker Hub",
-        None,
+        "Pull and unpack the pinned vLLM image",
+        docker.image_store().map(|_| {
+            format!(
+                "Using the containerd Transfer Service with up to {} concurrent unpacks.",
+                crate::image_store::UNPACKS
+            )
+        }),
         None,
     )
     .await;
     let result = tokio::time::timeout(Duration::from_secs(240), async {
+        if let Some(store) = docker.image_store() {
+            let parallel = tokio::time::timeout(Duration::from_secs(150), async {
+                let mut command = store.command()?;
+                command.args([
+                    "images",
+                    "pull",
+                    "--platform",
+                    "linux/amd64",
+                    "--snapshotter",
+                    "overlayfs",
+                    image,
+                ]);
+                track_pull(command, &phase, containerd_layer)
+                    .await
+                    .context("containerd image transfer failed")?;
+                docker
+                    .output(["image", "inspect", "--format", "{{.Id}}", image])
+                    .await
+                    .context("find the transferred image in Docker")?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .await
+            .context("parallel pull timed out after 150 seconds")
+            .and_then(|result| result);
+            match parallel {
+                Ok(()) => {
+                    return Ok(
+                        "Containerd verified the pinned image and unpacked its layers in parallel.",
+                    );
+                }
+                Err(error) if out_of_space(&error) => return Err(error),
+                Err(error) => {
+                    phase.progress(
+                        Some(format!(
+                            "{error:#}. Retrying through Docker with the existing image store."
+                        )),
+                        None,
+                    );
+                }
+            }
+        }
         let first = pull_once(docker, image, &phase).await;
-        match first {
-            Err(error) if retryable_pull(&error.to_string()) => {
-                phase.progress(Some(format!("{error}. Retrying the pinned pull.")), None);
+        let pulled = match first {
+            Err(error) if retryable_pull(&format!("{error:#}")) => {
+                phase.progress(Some(format!("{error:#}. Retrying the pinned pull.")), None);
                 tokio::time::sleep(Duration::from_secs(3)).await;
                 pull_once(docker, image, &phase).await
             }
             result => result,
-        }
+        };
+        pulled.map(|()| "Docker verified the pinned image and installed its layers.")
     })
     .await
     .context("Docker Hub pull timed out after 240 seconds")
     .and_then(|result| result);
     match &result {
-        Ok(()) => {
-            phase
-                .done(
-                    Some("Docker verified the pinned image and installed its layers.".into()),
-                    None,
-                )
-                .await
-        }
+        Ok(detail) => phase.done(Some((*detail).into()), None).await,
         Err(error) => phase.failed(error).await,
     }
-    result
+    result.map(|_| ())
+}
+
+pub(crate) fn out_of_space(error: &anyhow::Error) -> bool {
+    format!("{error:#}").contains("no space left on device")
 }
 
 fn retryable_pull(message: &str) -> bool {
@@ -89,37 +133,80 @@ fn retryable_pull(message: &str) -> bool {
 }
 
 async fn pull_once(docker: &EngineDocker, image: &str, phase: &Phase<'_>) -> Result<()> {
-    let mut child = docker
-        .command()
-        .args(["pull", "--platform", "linux/amd64", image])
+    let mut command = docker.command();
+    command.args(["pull", "--platform", "linux/amd64", image]);
+    track_pull(command, phase, docker_layer)
+        .await
+        .context("Docker Hub pull failed")
+}
+
+fn docker_layer(line: &str) -> Option<(&str, u8)> {
+    let (id, status) = line.split_once(": ")?;
+    let state = match status {
+        "Pull complete" | "Already exists" => 2,
+        "Download complete" => 1,
+        status if status.starts_with("Extracting") => 1,
+        _ => 0,
+    };
+    Some((id, state))
+}
+
+fn containerd_layer(line: &str) -> Option<(&str, u8)> {
+    let (_, layer) = line.rsplit_once("layer (")?;
+    let (id, status) = layer.split_once(')')?;
+    let state = match status.trim_start().split('\t').next()?.trim() {
+        "extracted" => 2,
+        "complete" | "extracting" | "already exists" => 1,
+        _ => 0,
+    };
+    Some((id, state))
+}
+
+#[cfg(test)]
+#[test]
+fn recognizes_containerd_layer_download_and_unpack_progress() {
+    assert_eq!(
+        containerd_layer("   └──layer (308ad29b3d3c)  \tcomplete   \t|bar|"),
+        Some(("308ad29b3d3c", 1))
+    );
+    assert_eq!(
+        containerd_layer("   └──layer (308ad29b3d3c)  \textracted  \t|bar|"),
+        Some(("308ad29b3d3c", 2))
+    );
+    assert_eq!(containerd_layer("Completed pull from Docker Hub"), None);
+}
+
+async fn track_pull(
+    mut command: Command,
+    phase: &Phase<'_>,
+    parse: fn(&str) -> Option<(&str, u8)>,
+) -> Result<()> {
+    let mut child = command
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .context("start Docker Hub pull")?;
-    let mut stdout = BufReader::new(child.stdout.take().context("missing Docker output")?).lines();
-    let mut stderr = BufReader::new(child.stderr.take().context("missing Docker errors")?).lines();
+        .context("start image pull")?;
+    let mut stdout = BufReader::new(child.stdout.take().context("missing pull output")?).lines();
+    let mut stderr =
+        BufReader::new(child.stderr.take().context("missing pull error output")?).lines();
     let progress = async {
         let mut layers = HashMap::new();
         while let Some(line) = stdout.next_line().await? {
-            let Some((id, status)) = line.split_once(": ") else {
+            let Some((id, state)) = parse(&line) else {
                 continue;
             };
             if id.len() != 12 || !id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 continue;
             }
-            let state = match status {
-                "Pull complete" | "Already exists" => 2,
-                "Download complete" => 1,
-                status if status.starts_with("Extracting") => 1,
-                _ => 0,
-            };
-            let old = layers.entry(id.to_owned()).or_insert(0);
-            *old = (*old).max(state);
+            if layers.get(id).is_some_and(|old| *old >= state) {
+                continue;
+            }
+            layers.insert(id.to_owned(), state);
             let downloaded = layers.values().filter(|&&state| state >= 1).count();
             let installed = layers.values().filter(|&&state| state == 2).count();
             tracing::debug!(
                 layer = id,
-                status,
+                state,
                 downloaded,
                 installed,
                 "Docker layer progress"
@@ -133,7 +220,7 @@ async fn pull_once(docker: &EngineDocker, image: &str, phase: &Phase<'_>) -> Res
                 transfer(0, 0, installed, layers.len()),
             );
         }
-        Ok::<_, anyhow::Error>(())
+        Ok::<_, anyhow::Error>(layers.len())
     };
     let errors = async {
         let mut last = String::new();
@@ -144,12 +231,12 @@ async fn pull_once(docker: &EngineDocker, image: &str, phase: &Phase<'_>) -> Res
         }
         Ok::<_, anyhow::Error>(last)
     };
-    let ((), error) = tokio::try_join!(progress, errors)?;
+    let (layers, error) = tokio::try_join!(progress, errors)?;
     let status = child.wait().await?;
-    ensure!(
-        status.success(),
-        "Docker Hub pull failed ({status}): {error}"
-    );
+    ensure!(status.success(), "image pull exited with {status}: {error}");
+    if layers > 0 {
+        phase.progress(None, transfer(0, 0, layers, layers));
+    }
     Ok(())
 }
 
@@ -186,7 +273,7 @@ pub(crate) async fn prepare_patch(
 
 async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<String>> {
     let target = docker.output([
-        "run", "--rm", "--network", "none", "--entrypoint", "sh", image, "-c",
+        "run", "--pull=never", "--rm", "--network", "none", "--entrypoint", "sh", image, "-c",
         "find /usr/local /opt -path '*/vllm/entrypoints/openai/responses/serving.py' -print -quit",
     ]).await?;
     let target = target
@@ -199,7 +286,7 @@ async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<St
     let source = root.join("vllm-patched");
     fs::create_dir_all(&source).await?;
     let container = docker
-        .output(["create", "--entrypoint", "sh", image])
+        .output(["create", "--pull=never", "--entrypoint", "sh", image])
         .await?;
     let result = async {
         for &file in ORIGINALS {

@@ -44,8 +44,26 @@ async fn restore_runtime(
 ) -> Result<(EngineDocker, Vec<String>)> {
     let preparing = Phase::start(reports, "docker", "Prepare Docker", None, None).await;
     let prepared = async {
-        ensure_docker().await?;
-        match EngineDocker::isolated(root, ram_budget).await {
+        let (packages, tools) = tokio::join!(ensure_docker(), crate::image_store::install(root));
+        packages?;
+        let tools = match tools {
+            Ok(bin) => Some(bin),
+            Err(error) => {
+                preparing.progress(Some(format!(
+                    "Parallel image tools unavailable. Preparing the Docker layer store. {error:#}"
+                )), None);
+                None
+            }
+        };
+        if let Some(bin) = tools.as_deref() {
+            match EngineDocker::isolated(root, ram_budget, Some(bin)).await {
+                Ok(docker) => return Ok(docker),
+                Err(error) => preparing.progress(Some(format!(
+                    "Parallel image store unavailable. Preparing the Docker layer store. {error:#}"
+                )), None),
+            }
+        }
+        match EngineDocker::isolated(root, ram_budget, None).await {
             Err(error) if ram_budget.is_some() => {
                 preparing.progress(
                     Some(format!(
@@ -53,54 +71,76 @@ async fn restore_runtime(
                     )),
                     None,
                 );
-                EngineDocker::isolated(root, None).await
+                EngineDocker::isolated(root, None, None).await
             }
             result => result,
         }
     }
     .await
     .context("prepare Docker on the worker");
-    let mut docker = match prepared {
+    let docker = match prepared {
         Ok(docker) => docker,
         Err(error) => {
             preparing.failed(&error).await;
             return Err(error);
         }
     };
+    let store = if docker.image_store().is_some() {
+        "containerd with 8 concurrent unpacks"
+    } else {
+        "Docker overlay2"
+    };
     let placement = if docker.in_ram() {
         format!(
-            "Using the worker-owned Docker daemon with a {} tmpfs limit.",
+            "Using {store} with a {} tmpfs limit.",
             gib(ram_budget.unwrap_or_default())
         )
     } else {
-        "Using the worker-owned Docker daemon on the boot disk.".into()
+        format!("Using {store} on the boot disk.")
     };
     preparing.done(Some(placement), None).await;
-    if let Err(error) = runtime_image::pull(&docker, reports, image).await {
-        let detail = format!("{error:#}");
-        if !docker.in_ram() || !detail.contains("no space left on device") {
+    let docker = if let Err(error) = runtime_image::pull(&docker, reports, image).await {
+        let disk = docker.in_ram() && runtime_image::out_of_space(&error);
+        if !disk && docker.image_store().is_none() {
             return Err(error);
         }
         let fallback = Phase::start(
             reports,
             "docker_fallback",
-            "Switch Docker to the boot disk",
-            Some(detail),
+            "Switch image store for the pinned pull",
+            Some(format!("{error:#}")),
             None,
         )
         .await;
         let result = async {
             docker.release().await?;
-            docker = EngineDocker::isolated(root, None).await?;
-            runtime_image::pull(&docker, reports, image).await
+            let docker =
+                EngineDocker::isolated(root, if disk { None } else { ram_budget }, None).await?;
+            match runtime_image::pull(&docker, reports, image).await {
+                Ok(()) => Ok(docker),
+                Err(error) if docker.in_ram() && runtime_image::out_of_space(&error) => {
+                    docker.release().await?;
+                    let docker = EngineDocker::isolated(root, None, None).await?;
+                    runtime_image::pull(&docker, reports, image).await?;
+                    Ok(docker)
+                }
+                Err(error) => Err(error),
+            }
         }
         .await;
-        if let Err(error) = result {
-            fallback.failed(&error).await;
-            return Err(error);
+        match result {
+            Ok(docker) => {
+                fallback.done(None, None).await;
+                docker
+            }
+            Err(error) => {
+                fallback.failed(&error).await;
+                return Err(error);
+            }
         }
-        fallback.done(None, None).await;
-    }
+    } else {
+        docker
+    };
     let mounts = runtime_image::prepare_patch(&docker, reports, image, root).await?;
     Ok((docker, mounts))
 }
@@ -269,7 +309,7 @@ pub async fn start(
         result = &mut runtime => result?,
     };
     let model_storage = if plan.model_in_ram {
-        "RAM · eager safetensors loading"
+        "RAM · parallel safetensors loading in the fast profile"
     } else {
         "Boot disk · lazy safetensors loading"
     };
@@ -281,7 +321,11 @@ pub async fn start(
     tracing::info!(
         model_in_ram = plan.model_in_ram,
         docker_layers_in_ram = docker.in_ram(),
-        safetensors_strategy = if plan.model_in_ram { "eager" } else { "lazy" },
+        safetensors_strategy = if plan.model_in_ram {
+            "parallel"
+        } else {
+            "lazy"
+        },
         "confirmed vLLM startup storage"
     );
     Phase::start(
@@ -340,7 +384,7 @@ async fn start_profiles(
     reports: &mpsc::Sender<Report>,
     root: &Path,
     patch_mounts: &[String],
-    eager_weights: bool,
+    model_in_ram: bool,
 ) -> Result<bool> {
     let client = super::client(false)?;
     let started = Instant::now();
@@ -385,7 +429,7 @@ async fn start_profiles(
         .await;
             let profile = EngineProfile {
                 fast,
-                eager_weights,
+                model_in_ram,
                 gpu_checkpoint,
             };
             let mut milestones = startup::Startup::new(reports, key, &phase);
@@ -542,7 +586,7 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
 
 struct EngineProfile {
     fast: bool,
-    eager_weights: bool,
+    model_in_ram: bool,
     gpu_checkpoint: bool,
 }
 
@@ -559,7 +603,7 @@ async fn start_engine(
 ) -> Result<u64> {
     let EngineProfile {
         fast,
-        eager_weights,
+        model_in_ram,
         gpu_checkpoint,
     } = profile;
     let volume = format!("{}:/model:ro", path(&root.join("model"))?);
@@ -578,6 +622,7 @@ async fn start_engine(
     let port = PORT.to_string();
     let mut args = vec![
         "run",
+        "--pull=never",
         "--detach",
         "--name",
         ENGINE_NAME,
@@ -606,6 +651,7 @@ async fn start_engine(
     for mount in patch_mounts {
         args.extend(["-v", mount]);
     }
+    let parallel_weights = fast && model_in_ram;
     args.extend([
         image,
         "--model",
@@ -622,7 +668,11 @@ async fn start_engine(
         "--load-format",
         "safetensors",
         "--safetensors-load-strategy",
-        if eager_weights { "eager" } else { "lazy" },
+        if model_in_ram && !parallel_weights {
+            "eager"
+        } else {
+            "lazy"
+        },
         "--kv-cache-memory-bytes",
         &cache_bytes,
         "--max-num-seqs",
@@ -648,6 +698,12 @@ async fn start_engine(
         "--limit-mm-per-prompt",
         r#"{"image":4,"video":0,"audio":0}"#,
     ]);
+    if parallel_weights {
+        args.extend([
+            "--model-loader-extra-config",
+            r#"{"enable_multithread_load":true,"num_threads":4}"#,
+        ]);
+    }
     if fast {
         args.push("--skip-mm-profiling");
     }
@@ -660,7 +716,7 @@ async fn start_engine(
     tracing::info!(
         container_id,
         fast_profile = fast,
-        eager_weights,
+        parallel_weights,
         "vLLM container started, waiting for model loading"
     );
     let wait = async {

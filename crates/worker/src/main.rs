@@ -3,6 +3,7 @@ mod control;
 mod docker;
 mod engine;
 mod gpu_checkpoint;
+mod image_store;
 mod resources;
 mod runtime_image;
 mod staging;

@@ -8,7 +8,8 @@ const MIB: u64 = 1024 * 1024;
 const HEADROOM: u64 = 32 * 1024 * MIB;
 const MODEL_PADDING: u64 = 64 * MIB;
 const DOCKER_PADDING: u64 = 512 * MIB;
-const DOCKER_IMAGE_MULTIPLIER: u64 = 4;
+// Recompressing the image reduces transfer bytes but leaves its snapshots unchanged.
+const DOCKER_SNAPSHOT_BUDGET: u64 = 30 * 1024 * MIB;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Budget {
@@ -25,7 +26,7 @@ impl Budget {
         let remainder = usable.saturating_sub(model.unwrap_or_default());
         // Docker can hold both compressed downloads and unpacked layers during a pull.
         let layers = image_bytes
-            .checked_mul(DOCKER_IMAGE_MULTIPLIER)
+            .checked_add(DOCKER_SNAPSHOT_BUDGET)
             .and_then(|bytes| bytes.checked_add(DOCKER_PADDING))
             .filter(|minimum| *minimum <= remainder)
             .map(|_| remainder);
@@ -49,7 +50,7 @@ impl StartupStorage {
         let budget = Budget::plan(available.unwrap_or_default(), model_bytes, image_bytes);
         let model_required = model_bytes.saturating_add(MODEL_PADDING);
         let layers_required = image_bytes
-            .saturating_mul(DOCKER_IMAGE_MULTIPLIER)
+            .saturating_add(DOCKER_SNAPSHOT_BUDGET)
             .saturating_add(DOCKER_PADDING);
         tracing::info!(
             mem_available_bytes = ?available,

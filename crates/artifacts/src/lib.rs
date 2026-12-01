@@ -20,10 +20,11 @@ pub struct SignRequest {
 
 pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
 pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";
-pub const IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
+pub const IMAGE: &str = "docker.io/vllm/vllm-openai@sha256:d4cde8dff53dc7fb5d85990b073492893c7a62c24e5d46723fdb5afd296dd459";
+const GZIP_IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
 pub const RELEASE: &str = "qwen38-27b-fp8-v1";
 pub const RUNTIME_PATH: &str = "runtime.tar"; // Legacy manifest entry.
-pub const IMAGE_DOWNLOAD_BYTES: u64 = 10_036_635_648;
+pub const IMAGE_DOWNLOAD_BYTES: u64 = 7_935_580_513;
 pub const CONTEXT_LIMIT: u32 = 65_536;
 pub const PART_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -53,7 +54,10 @@ impl Artifact {
 impl Manifest {
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.release == RELEASE && self.revision == REVISION && self.image == IMAGE,
+            self.release == RELEASE
+                && self.revision == REVISION
+                // Existing manifests pin the same uncompressed image with gzip layers.
+                && matches!(self.image.as_str(), IMAGE | GZIP_IMAGE),
             "artifact release mismatch"
         );
         let mut files = std::collections::HashSet::new();
@@ -99,4 +103,32 @@ pub fn valid_path(text: &str) -> bool {
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staged_model_manifests_accept_both_pinned_image_encodings() {
+        let mut manifest = Manifest {
+            release: RELEASE.into(),
+            revision: REVISION.into(),
+            image: GZIP_IMAGE.into(),
+            files: ["model/config.json", "model/model.safetensors"]
+                .into_iter()
+                .map(|path| Artifact {
+                    path: path.into(),
+                    sha256: "a".repeat(64),
+                    bytes: 1,
+                    range_sha256: Vec::new(),
+                })
+                .collect(),
+        };
+        manifest.validate().unwrap();
+        manifest.image = IMAGE.into();
+        manifest.validate().unwrap();
+        manifest.image = "vllm/vllm-openai:latest".into();
+        assert!(manifest.validate().is_err());
+    }
 }

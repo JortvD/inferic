@@ -67,7 +67,10 @@ fn parse(line: &str) -> Option<Event> {
     if let Some((_, tail)) = line.split_once("filesystem type for checkpoints: ") {
         return Some(Event::CheckpointFilesystem(tail.starts_with("tmpfs.")));
     }
-    if let Some((_, tail)) = line.split_once("loading safetensors checkpoint shards") {
+    if let Some((_, tail)) = line
+        .split_once("loading safetensors checkpoint shards")
+        .or_else(|| line.split_once("multi-thread loading shards"))
+    {
         let (_, tail) = tail.split_once(':')?;
         let (percent, rest) = tail.split_once('%')?;
         let percent = percent
@@ -193,6 +196,13 @@ impl<'a> ExactTiming<'a> {
             "wait_weights" => Some("Wait for verified model weights"),
             "vision_profile" => Some("Profile multimodal memory"),
             "text_profile" => Some("Profile text generation"),
+            "text_profile_forward" => Some("Run the text profile forward pass"),
+            "text_profile_sampler" => Some("Run the text profile sampler"),
+            "text_profile_sampler_logits" => Some("Compute text profile logits"),
+            "text_profile_sampler_default" => Some("Sample with default parameters"),
+            "text_profile_sampler_warmup" => Some("Sample with warmup parameters"),
+            "text_profile_sync" => Some("Synchronize the text profile with the GPU"),
+            "text_profile_cleanup" => Some("Release text profile buffers"),
             "kv_allocate" => Some("Allocate KV cache"),
             "kv_initialize" => Some("Initialize KV cache layout"),
             "connector" => Some("Register checkpoint connector"),
@@ -602,6 +612,13 @@ mod tests {
             Some(Event::CheckpointFilesystem(true))
         );
         assert_eq!(parse("Loading safetensors checkpoint shards: 124%"), None);
+        assert_eq!(
+            parse("Multi-thread loading shards:  50%|###| 3/6 [00:02<?, ?it/s]"),
+            Some(Event::Shards {
+                percent: 50,
+                count: Some((3, 6))
+            })
+        );
     }
 
     #[tokio::test]

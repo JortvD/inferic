@@ -1,4 +1,5 @@
 use super::{Store, now};
+use crate::worker::SlotRecord;
 use anyhow::Result;
 use inferic_protocol::{PhaseStatus, WorkerPhase};
 use inferic_provider::Offer;
@@ -54,6 +55,10 @@ struct WorkerEntry {
 }
 
 pub(super) const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS worker_cleanup (
+    id TEXT PRIMARY KEY, lease TEXT NOT NULL, queued_at INTEGER NOT NULL,
+    vm_gone INTEGER NOT NULL DEFAULT 0
+);
     CREATE TABLE IF NOT EXISTS spot_workers(
         sequence INTEGER PRIMARY KEY,
         id TEXT NOT NULL UNIQUE,
@@ -327,6 +332,64 @@ impl Store {
         Ok(())
     }
 
+    pub fn enqueue_worker_cleanup(&self, record: &SlotRecord, slot_key: &str) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = record.id.to_string();
+        tx.execute(
+            "INSERT OR IGNORE INTO worker_cleanup(id, lease, queued_at) VALUES (?, ?, ?)",
+            params![id, serde_json::to_string(record)?, now() as i64],
+        )?;
+        tx.execute(
+            "DELETE FROM settings WHERE key=? AND json_extract(value, '$.id')=?",
+            params![slot_key, id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn worker_cleanup(&self) -> Result<Vec<(SlotRecord, bool, bool, u64)>> {
+        let db = self.0.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT lease, vm_gone, instance_id IS NOT NULL, queued_at
+             FROM worker_cleanup LEFT JOIN spot_workers USING (id) ORDER BY queued_at",
+        )?;
+        let rows = query.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get(1)?,
+                row.get(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })?;
+        rows.map(|row| {
+            let (lease, vm_gone, had_id, queued_at) = row?;
+            Ok((
+                serde_json::from_str(&lease)?,
+                vm_gone,
+                had_id,
+                queued_at as u64,
+            ))
+        })
+        .collect()
+    }
+
+    pub fn cleanup_vm_gone(&self, id: Uuid) -> Result<()> {
+        self.0.lock().unwrap().execute(
+            "UPDATE worker_cleanup SET vm_gone=1 WHERE id=?",
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn cleanup_blocks_launch(&self) -> Result<bool> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM worker_cleanup WHERE vm_gone=0)",
+            [],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn finish_spot_worker(&self, id: Uuid) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
@@ -341,6 +404,7 @@ impl Store {
             "DELETE FROM settings WHERE key IN ('slot', 'draining_slot') AND json_extract(value, '$.id')=?",
             [&id],
         )?;
+        tx.execute("DELETE FROM worker_cleanup WHERE id=?", [&id])?;
         lifecycle(
             &tx,
             &id,

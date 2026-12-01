@@ -1046,6 +1046,29 @@ async fn invalid_request_gets_openai_shaped_error() {
     assert_eq!(json["error"]["type"], "inferic_error");
 }
 
+#[test]
+fn cleanup_lease_survives_reopen_and_unblocks_before_final_release() {
+    let dir = TestDir::new();
+    let database = dir.0.join("cleanup.sqlite");
+    let record = SlotRecord {
+        id: Uuid::new_v4(),
+        project: "fixture-project".into(),
+        staging: false,
+    };
+    {
+        let store = store::Store::open(&database).unwrap();
+        store.put("slot", &record).unwrap();
+        store.enqueue_worker_cleanup(&record, "slot").unwrap();
+        assert!(store.get::<SlotRecord>("slot").unwrap().is_none());
+    }
+    let store = store::Store::open(&database).unwrap();
+    assert!(store.cleanup_blocks_launch().unwrap());
+    assert_eq!(store.worker_cleanup().unwrap()[0].0.id, record.id);
+    store.cleanup_vm_gone(record.id).unwrap();
+    assert!(!store.cleanup_blocks_launch().unwrap());
+    assert_eq!(store.worker_cleanup().unwrap().len(), 1);
+}
+
 #[tokio::test]
 async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     use inferic_provider::Offer;

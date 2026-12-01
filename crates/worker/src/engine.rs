@@ -303,7 +303,7 @@ pub async fn start(
     root: &Path,
     manifest: Manifest,
     urls: &BTreeMap<String, String>,
-) -> Result<(EngineDocker, bool)> {
+) -> Result<(EngineDocker, bool, Vec<Artifact>)> {
     let planning = Phase::start(
         reports,
         "storage",
@@ -492,40 +492,55 @@ Trying the next startup profile."
             transfer(0, 0, 3, 3),
         )
         .await;
-    if plan.model_in_ram {
-        let reclaim = Phase::start(
-            reports,
-            "reclaim",
-            "Reclaim staged model memory",
-            None,
-            None,
-        )
-        .await;
-        match reclaim_weights(&docker, ENGINE_NAME, root, &files).await {
-            Ok(bytes) => {
-                reclaim
-                    .done(
-                        Some(format!(
-                            "{:.2} GiB of model shards released.",
-                            bytes as f64 / (1u64 << 30) as f64
-                        )),
-                        None,
-                    )
-                    .await
-            }
-            Err(error) => {
-                reclaim
-                    .skipped(format!(
-                        "Model shards remain in RAM while vLLM has them open. {error:#}"
-                    ))
-                    .await
-            }
-        }
-    }
     if docker.in_ram() {
         tracing::info!("keeping vLLM image layers in tmpfs while its container is running");
     }
-    Ok((docker, gpu_checkpoint))
+    let reclaim = if plan.model_in_ram {
+        files.into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    Ok((docker, gpu_checkpoint, reclaim))
+}
+
+pub async fn reclaim(
+    docker: &EngineDocker,
+    reports: &mpsc::Sender<Report>,
+    root: &Path,
+    artifacts: Vec<Artifact>,
+) {
+    if artifacts.is_empty() {
+        return;
+    }
+    let files: Vec<_> = artifacts.iter().collect();
+    let reclaim = Phase::start(
+        reports,
+        "reclaim",
+        "Reclaim staged model memory",
+        None,
+        None,
+    )
+    .await;
+    match reclaim_weights(docker, ENGINE_NAME, root, &files).await {
+        Ok(bytes) => {
+            reclaim
+                .done(
+                    Some(format!(
+                        "{:.2} GiB of model shards released.",
+                        bytes as f64 / (1u64 << 30) as f64
+                    )),
+                    None,
+                )
+                .await
+        }
+        Err(error) => {
+            reclaim
+                .skipped(format!(
+                    "Model shards remain in RAM while vLLM has them open. {error:#}"
+                ))
+                .await
+        }
+    }
 }
 
 async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Error {

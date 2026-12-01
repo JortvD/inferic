@@ -113,7 +113,7 @@ async fn service(
         anyhow::bail!("gateway did not send the artifact manifest");
     };
     let cache = gpu_checkpoint::prepare(root).await?;
-    let (docker, gpu_checkpoint) =
+    let (docker, gpu_checkpoint, weights_to_reclaim) =
         engine::start(&config, &storage, reports, root, manifest, &urls).await?;
     tracing::info!(context = config.context, "worker is ready for inference");
     reports
@@ -138,11 +138,14 @@ async fn service(
     let mut outgoing = None;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
     let engine_exit = engine::wait_for_exit(&docker);
-    tokio::pin!(engine_exit);
+    let reclaim = engine::reclaim(&docker, reports, root, weights_to_reclaim);
+    tokio::pin!(engine_exit, reclaim);
+    let mut reclaim_pending = true;
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
         let command = tokio::select! {
             error = &mut engine_exit => return Err(error),
+            _ = &mut reclaim, if reclaim_pending => { reclaim_pending = false; continue; }
             command = commands.recv() => match command {
                 Some(command) => command,
                 None => return Ok(()),

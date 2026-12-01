@@ -82,6 +82,7 @@ pub async fn refresh_offers(app: Shared) {
 }
 
 pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
+    tokio::spawn(supervise_cleanup(app.clone()));
     let mut pending_startup = initial;
     loop {
         if let Err(error) = tick(&app, &mut pending_startup).await {
@@ -137,7 +138,9 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     if app.draining.lock().unwrap().is_none()
         && let Some(orphan) = app.store.get::<SlotRecord>("draining_slot")?
     {
-        release_resources(app, &cloud, &orphan).await?;
+        app.store
+            .worker_releasing(orphan.id, "Gateway restarted during worker handoff", true)?;
+        app.store.enqueue_worker_cleanup(&orphan, "draining_slot")?;
     }
     if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
         if orphan.staging {
@@ -150,7 +153,16 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 status.staging_step(StageStep::ReleaseVm, None);
             }
         }
-        cleanup(app, &cloud, &orphan).await?;
+        if orphan.staging {
+            cleanup(app, &cloud, &orphan).await?;
+        } else {
+            enqueue_cleanup(
+                app,
+                &orphan,
+                "Gateway restarted while the worker was active",
+                true,
+            )?;
+        }
     }
     if app.staging_requested.swap(false, Ordering::AcqRel) {
         let result = if app.manifest.lock().unwrap().is_none() {
@@ -188,6 +200,14 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         state(app, "idle", None);
         return Ok(());
     }
+    if app.store.cleanup_blocks_launch()? {
+        state(
+            app,
+            "waiting_for_vm_stop",
+            Some("Waiting for Nebius to confirm the previous VM has stopped".into()),
+        );
+        return Ok(());
+    }
     worker::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
     let inventory = cloud.inventory().await?;
@@ -204,6 +224,20 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     }
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
+        while app.store.cleanup_blocks_launch()? {
+            if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
+                return Ok(());
+            }
+            state(
+                app,
+                "waiting_for_vm_stop",
+                Some("Waiting for Nebius to confirm the previous VM has stopped".into()),
+            );
+            tokio::select! {
+                _ = app.wake.notified() => {}
+                _ = sleep(Duration::from_secs(2)) => {}
+            }
+        }
         if app.demand.load(Ordering::Acquire) == 0 || app.paused.load(Ordering::Acquire) {
             break;
         }
@@ -241,21 +275,14 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             app.wake.notify_one();
             return Ok(());
         }
-        let served = app.status.lock().unwrap().state == "ready";
         let outcome = match &result {
             Ok(reason) => (*reason).to_owned(),
             Err(error) => format!("{error:#}"),
         };
-        record_spot(
-            app.store
-                .worker_releasing(record.id, &outcome, result.is_err()),
-        );
-        cleanup(app, &cloud, &record).await?;
-        match result {
-            Ok(_) => break,
-            Err(error) => record_attempt(app, &placement, error.to_string()),
-        }
-        if served {
+        enqueue_cleanup(app, &record, &outcome, result.is_err())?;
+        if let Err(error) = result {
+            record_attempt(app, &placement, error.to_string());
+        } else {
             break;
         }
     }
@@ -322,16 +349,82 @@ fn open_slot(
     ))
 }
 
+fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, failed: bool) -> Result<()> {
+    app.store.worker_releasing(record.id, reason, failed)?;
+    app.store.enqueue_worker_cleanup(record, "slot")?;
+    app.ready.send_if_modified(|ready| {
+        if ready.as_ref().is_some_and(|worker| worker.id == record.id) {
+            ready.take();
+            true
+        } else {
+            false
+        }
+    });
+    let mut slot = app.slot.lock().unwrap();
+    if slot
+        .as_ref()
+        .is_some_and(|slot| slot.record.id == record.id)
+    {
+        slot.take();
+    }
+    Ok(())
+}
+
+async fn supervise_cleanup(app: Shared) {
+    loop {
+        let cloud = app.installed.lock().await.clone();
+        if let Some(cloud) = cloud
+            && let Err(error) = cleanup_pass(&app, &cloud).await
+        {
+            tracing::warn!(%error, "background worker cleanup will retry");
+        }
+        sleep(Duration::from_secs(3)).await;
+    }
+}
+
+async fn cleanup_pass(app: &Shared, cloud: &installer::Installation) -> Result<()> {
+    for (record, vm_gone, had_id, queued_at) in app.store.worker_cleanup()? {
+        let Ok(project) = cloud.provider.project(&record.project) else {
+            tracing::warn!(worker = %record.id, "cleanup project is unavailable");
+            continue;
+        };
+        if !vm_gone {
+            let safe_to_overlap = match project.get_instance(record.id).await {
+                Ok(Some(vm)) => vm.status == Status::Stopped,
+                Ok(None) => had_id,
+                Err(_) => false,
+            };
+            if safe_to_overlap {
+                app.store.cleanup_vm_gone(record.id)?;
+                app.store.worker_log(
+                    record.id,
+                    "info",
+                    "VM stopped or gone. Remaining cleanup continues in the background.",
+                    None,
+                    None,
+                )?;
+                app.wake.notify_one();
+            }
+        }
+        match project.terminate_instance(record.id).await {
+            Ok(true)
+                if vm_gone || had_id || crate::store::now().saturating_sub(queued_at) >= 60 =>
+            {
+                app.store.finish_spot_worker(record.id)?;
+                app.wake.notify_one();
+            }
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!(worker = %record.id, %error, "worker resources are still pending cleanup")
+            }
+        }
+    }
+    Ok(())
+}
+
 async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRecord) -> Result<()> {
     app.ready.send_replace(None);
     app.slot.lock().unwrap().take();
-    if !record.staging {
-        record_spot(app.store.worker_releasing(
-            record.id,
-            "Gateway restarted while the worker was active",
-            false,
-        ));
-    }
     state(app, "cleaning_up", None);
     release_resources(app, cloud, record).await
 }

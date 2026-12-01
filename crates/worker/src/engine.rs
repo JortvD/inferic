@@ -3,7 +3,7 @@ mod startup;
 use crate::{
     Config,
     docker::{EngineDocker, IMAGE_TAG, ensure_docker, path},
-    startup_storage::{StartupStorage, reclaim_weights},
+    startup_storage::{StartupStorage, gib, reclaim_weights},
     storage::{Storage, checked},
     telemetry::{Phase, transfer},
 };
@@ -97,7 +97,14 @@ async fn restore_runtime(
     root: &Path,
     ram_budget: Option<u64>,
 ) -> Result<EngineDocker> {
-    let preparing = Phase::start(reports, "docker", "Prepare Docker", None, None).await;
+    let preparing = Phase::start(
+        reports,
+        "docker",
+        "Prepare Docker",
+        Some("Checking the system Docker CLI and daemon.".into()),
+        None,
+    )
+    .await;
     if let Err(error) = ensure_docker(WorkerMode::Infer)
         .await
         .context("prepare Docker on the worker")
@@ -106,12 +113,24 @@ async fn restore_runtime(
         return Err(error);
     }
     let mut docker = EngineDocker::system();
-    let mut docker_detail = String::from("Using Docker storage on the boot disk.");
+    let mut docker_detail = String::from(
+        "Using Docker storage on the boot disk. The startup RAM budget did not qualify for a dedicated daemon.",
+    );
     if let Some(size) = ram_budget {
+        preparing.progress(
+            Some(format!(
+                "Starting a dedicated Docker daemon with a {} tmpfs limit.",
+                gib(size)
+            )),
+            None,
+        );
         match EngineDocker::in_memory(root, size).await {
             Ok(ram) => {
                 docker = ram;
-                docker_detail = "Using a dedicated Docker daemon backed by RAM.".into();
+                docker_detail = format!(
+                    "Using a dedicated Docker daemon backed by RAM with a {} tmpfs limit.",
+                    gib(size)
+                );
             }
             Err(error) => {
                 docker_detail =
@@ -126,10 +145,25 @@ async fn restore_runtime(
             return Err(error);
         }
         tracing::warn!(error = %format_args!("{error:#}"), "runtime import to RAM failed, retrying on boot disk");
-        docker
+        let fallback = Phase::start(
+            reports,
+            "docker_fallback",
+            "Switch Docker to the boot disk",
+            Some(
+                "The RAM image import failed. Releasing the temporary daemon and its tmpfs.".into(),
+            ),
+            None,
+        )
+        .await;
+        if let Err(error) = docker
             .release_ram()
             .await
-            .context("release failed Docker tmpfs before retry")?;
+            .context("release failed Docker tmpfs before retry")
+        {
+            fallback.failed(&error).await;
+            return Err(error);
+        }
+        fallback.done(Some("The temporary daemon was released. The image import will retry on the boot disk.".into()), None).await;
         runtime_attempt(&docker, storage, reports, artifact, url, root)
             .await
             .with_context(|| format!("disk import after tmpfs import failed ({error:#})"))?;
@@ -298,13 +332,8 @@ pub async fn start(
     planning
         .done(
             Some(format!(
-                "Release {} verified. Model weights will use {}.",
-                manifest.release,
-                if plan.model_in_ram {
-                    "RAM"
-                } else {
-                    "the boot disk"
-                }
+                "Release {} verified. {}",
+                manifest.release, plan.detail
             )),
             None,
         )
@@ -321,6 +350,37 @@ pub async fn start(
         )
     )
     .context("restore worker startup artifacts")?;
+    let model_storage = if plan.model_in_ram {
+        "RAM · eager safetensors loading"
+    } else {
+        "Boot disk · lazy safetensors loading"
+    };
+    let layer_storage = if docker.in_ram() {
+        "RAM · dedicated Docker daemon"
+    } else {
+        "Boot disk · system Docker daemon"
+    };
+    tracing::info!(
+        model_in_ram = plan.model_in_ram,
+        docker_layers_in_ram = docker.in_ram(),
+        safetensors_strategy = if plan.model_in_ram { "eager" } else { "lazy" },
+        "confirmed vLLM startup storage"
+    );
+    Phase::start(
+        reports,
+        "startup_storage_active",
+        "Confirm model and Docker storage",
+        None,
+        None,
+    )
+    .await
+    .done(
+        Some(format!(
+            "Model weights in {model_storage}. Docker image layers in {layer_storage}."
+        )),
+        None,
+    )
+    .await;
     let client = super::client(false)?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(300);

@@ -164,6 +164,7 @@ impl Dashboard {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn finish_staging_phase(&mut self) {
         if let Some(status) = &mut self.staging {
             let now = crate::store::now();

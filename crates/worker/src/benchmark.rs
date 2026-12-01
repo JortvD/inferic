@@ -9,7 +9,6 @@ use crate::{
         ENGINE_NAME, Engine, fastokens,
         profile::{self, Attention, EngineProfile, GdnPrefill, Graphs, Linear, Speculation},
     },
-    storage::Storage,
 };
 use anyhow::{Context, Result, ensure};
 use evidence::Journal;
@@ -32,7 +31,6 @@ pub async fn service(
     mode: Mode,
     config: &Config,
     engine: &Engine,
-    storage: &Storage,
     reports: &mpsc::Sender<Report>,
     commands: &mut mpsc::Receiver<Command>,
     notice: &mut watch::Receiver<Option<Instant>>,
@@ -43,7 +41,6 @@ pub async fn service(
     let mut session = Session {
         config,
         engine,
-        storage,
         reports,
         client: &client,
         journal: journal.clone(),
@@ -128,7 +125,6 @@ pub async fn service(
 struct Session<'a> {
     config: &'a Config,
     engine: &'a Engine,
-    storage: &'a Storage,
     reports: &'a mpsc::Sender<Report>,
     client: &'a Client,
     journal: Arc<Journal>,
@@ -240,6 +236,7 @@ impl Session<'_> {
         self.coverage().await?;
         let mut hardware = collect::hardware().await;
         hardware["model"] = json!(self.config.model);
+        hardware["weight_source"] = json!("hugging_face");
         hardware["model_revision"] = json!(self.config.revision);
         hardware["tokenizer_revision"] = json!(self.config.revision);
         hardware["context_limit"] = json!(self.config.context);
@@ -303,7 +300,7 @@ impl Session<'_> {
         .await?;
         let files = timeout(
             Duration::from_secs(300),
-            self.engine.verify_weights(self.storage, self.reports),
+            self.engine.verify_weights(self.reports),
         )
         .await
         .context("weight verification safety timeout")??;

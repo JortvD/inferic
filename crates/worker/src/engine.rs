@@ -6,9 +6,10 @@ mod weights;
 use crate::{
     Config,
     docker::{EngineDocker, ensure_docker, path},
+    hub::{self, Hub},
     runtime_image,
     startup_storage::{StartupStorage, gib, reclaim_weights},
-    storage::{MODEL_DOWNLOAD_FILES, RangeTuning, RangeWindow, Storage, checked},
+    storage::checked,
     telemetry::{Phase, transfer},
 };
 use anyhow::{Context, Result, ensure};
@@ -20,7 +21,6 @@ use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::BTreeMap,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
@@ -146,16 +146,18 @@ async fn restore_runtime(
 
 async fn restore_model(
     files: &[&Artifact],
-    storage: &Storage,
+    hub: &Hub,
     reports: &mpsc::Sender<Report>,
     root: &Path,
-    urls: &BTreeMap<String, String>,
     in_ram: bool,
     metadata: bool,
 ) -> Result<()> {
     let total = files.iter().map(|file| file.bytes).sum();
-    let target = if in_ram { "RAM" } else { "the boot disk" };
-    let detail = format!("Download and verify model shards in parallel. Destination is {target}.");
+    let target = if in_ram { "RAM tmpfs" } else { "the boot disk" };
+    let detail = format!(
+        "Hugging Face → {target} · up to {} file jobs, {} active connections and {} ranges per file.",
+        hub.files, hub.connection_limit, hub.ranges_per_file,
+    );
     let phase = Phase::start(
         reports,
         if metadata { "model_metadata" } else { "model" },
@@ -168,25 +170,14 @@ async fn restore_model(
         transfer(0, total, 0, files.len()),
     )
     .await;
-    let written = AtomicU64::new(0);
-    let tuning = RangeTuning::default();
-    let mut window = RangeWindow::new();
-    let tuning = &tuning;
-    let written = &written;
+    let received = &AtomicU64::new(0);
     let mut downloads = stream::iter(files.iter().copied())
         .map(|file| async move {
-            let mut previous = 0;
-            storage
-                .download_with_progress(file, urls.get(&file.path), root, tuning, |bytes| {
-                    written.fetch_add(bytes - previous, Ordering::Relaxed);
-                    previous = bytes;
-                })
+            hub.download(file, root, received)
                 .await
-                .with_context(|| format!("download and verify {}", file.path))?;
-            tracing::debug!(file = %file.path, bytes = file.bytes, "verified model artifact");
-            Ok::<_, anyhow::Error>(())
+                .with_context(|| format!("download and verify {}", file.path))
         })
-        .buffer_unordered(MODEL_DOWNLOAD_FILES);
+        .buffer_unordered(hub.files);
     let mut completed = 0;
     let mut ticker = tokio::time::interval(Duration::from_secs(2));
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -202,16 +193,15 @@ async fn restore_model(
                 }
             },
             _ = ticker.tick() => {
-                tuning.sample(&mut window).await;
-                phase.progress(Some(format!("{detail} {}", tuning.detail())),
-                    transfer(written.load(Ordering::Relaxed), total, completed, files.len()));
+                phase.progress(Some(detail.clone()),
+                    transfer(received.load(Ordering::Relaxed).min(total), total, completed, files.len()));
             }
         }
     }
     phase
         .done(
             Some(format!(
-                "All model files are verified and available in {target}."
+                "Pinned Hugging Face model files verified in {target}."
             )),
             transfer(total, total, completed, files.len()),
         )
@@ -228,24 +218,10 @@ pub struct Engine {
 }
 
 impl Engine {
-    pub async fn verify_weights(
-        &self,
-        storage: &Storage,
-        reports: &mpsc::Sender<Report>,
-    ) -> Result<usize> {
+    pub async fn verify_weights(&self, reports: &mpsc::Sender<Report>) -> Result<usize> {
         let missing = stream::iter(&self.files)
             .map(|file| async move {
-                let path = self.root.join(&file.path);
-                let digest = file.sha256.clone();
-                let valid = tokio::task::spawn_blocking(move || -> Result<bool> {
-                    use sha2::{Digest, Sha256};
-                    let mut input = std::fs::File::open(path)?;
-                    let mut hash = Sha256::new();
-                    std::io::copy(&mut input, &mut hash)?;
-                    Ok(hex::encode(hash.finalize()) == digest)
-                })
-                .await?
-                .unwrap_or(false);
+                let valid = hub::verify_file(&self.root.join(&file.path), file).await?;
                 Ok::<_, anyhow::Error>((file, valid))
             })
             .buffered(4)
@@ -253,12 +229,12 @@ impl Engine {
             .try_collect::<Vec<_>>()
             .await?;
         if !missing.is_empty() {
+            let hub = Hub::new(self.baseline.model_in_ram)?;
             restore_model(
                 &missing,
-                storage,
+                &hub,
                 reports,
                 &self.root,
-                &BTreeMap::new(),
                 self.baseline.model_in_ram,
                 false,
             )
@@ -341,11 +317,9 @@ impl Engine {
 
 pub async fn start(
     config: &Config,
-    storage: &Storage,
     reports: &mpsc::Sender<Report>,
     root: &Path,
     manifest: Manifest,
-    urls: &BTreeMap<String, String>,
 ) -> Result<(Engine, Vec<Artifact>)> {
     let planning = Phase::start(
         reports,
@@ -380,31 +354,14 @@ pub async fn start(
         .iter()
         .copied()
         .partition(|file| !file.path.ends_with(".safetensors"));
+    let hub = Hub::new(plan.model_in_ram)?;
     let gate = weights::WeightGate::reset(root).await?;
     let (metadata_ready, metadata_received) = oneshot::channel();
     let model = async {
-        restore_model(
-            &metadata,
-            storage,
-            reports,
-            root,
-            urls,
-            plan.model_in_ram,
-            true,
-        )
-        .await?;
+        restore_model(&metadata, &hub, reports, root, plan.model_in_ram, true).await?;
         weights::check_index(root, &metadata, &shards).await?;
         let _ = metadata_ready.send(());
-        restore_model(
-            &shards,
-            storage,
-            reports,
-            root,
-            urls,
-            plan.model_in_ram,
-            false,
-        )
-        .await?;
+        restore_model(&shards, &hub, reports, root, plan.model_in_ram, false).await?;
         gate.publish()
             .await
             .context("publish verified weight barrier")

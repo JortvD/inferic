@@ -560,7 +560,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
             staging: false,
         },
         token: "fixture".into(),
-        reports: SlotReports::Inference(reports),
+        reports: SlotReports(reports),
         connected: true,
         generation: 0,
     });
@@ -796,8 +796,8 @@ fn previous_flash_next_manifest_requires_restaging() {
     manifest["revision"] = json!(artifacts::REVISION);
     app.store.put("manifest", &manifest).unwrap();
     assert_eq!(
-        serde_json::to_value(store::cached_manifest(&app.store).unwrap()).unwrap(),
-        manifest
+        store::cached_manifest(&app.store).unwrap().unwrap(),
+        artifacts::Manifest::hugging_face().unwrap()
     );
 }
 
@@ -822,7 +822,7 @@ impl LoopbackWorker {
                 staging: false,
             },
             token: TOKEN.into(),
-            reports: SlotReports::Inference(reports),
+            reports: SlotReports(reports),
             connected: false,
             generation: 0,
         });
@@ -1258,7 +1258,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     *app.slot.lock().unwrap() = Some(Slot {
         record,
         token: "worker-fixture".into(),
-        reports: SlotReports::Inference(reports),
+        reports: SlotReports(reports),
         connected: true,
         generation: 0,
     });
@@ -1454,7 +1454,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             staging: false,
         },
         token: "worker-fixture".into(),
-        reports: SlotReports::Inference(reports),
+        reports: SlotReports(reports),
         connected: true,
         generation: 0,
     });

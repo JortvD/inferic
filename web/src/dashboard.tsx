@@ -50,7 +50,7 @@ const labels: Record<string, string> = {
   reconnecting: "Reconnecting worker",
   waiting_for_vm_stop: "Waiting for previous VM to stop",
   ready: "Worker ready",
-  staging: "Staging artifacts",
+  staging: "Preparing Object Storage",
   object_storage_setup_required: "Object Storage setup required",
   cleaning_up: "Releasing worker",
   install_failed: "Setup failed",
@@ -139,7 +139,7 @@ export function Dashboard() {
     {loadError && <Notice tone="error">{loadError}</Notice>}
     <Card title="Response gateway" id="response-gateway" titleId="response-gateway-title"
       action={<Badge tone={status.artifact_ready ? "success" : "neutral"}>
-        {status.artifact_ready ? "Model ready" : status.installing ? "Staging model" : "Setup required"}
+        {status.artifact_ready ? "Setup complete" : status.installing ? "Preparing storage" : "Setup required"}
       </Badge>}>
       <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(15rem,0.65fr)]">
         <div className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3">

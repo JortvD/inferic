@@ -261,13 +261,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
         let (reports, mut events) = mpsc::unbounded_channel();
-        let (record, request) = open_slot(
-            app,
-            launch,
-            Allocation::Inference { offer, reports },
-            Some(&cloud.artifacts),
-        )
-        .await?;
+        let (record, request) = open_slot(app, launch, offer, reports, &cloud.artifacts).await?;
         let result = run_gpu(
             app,
             project.as_ref(),
@@ -296,31 +290,22 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     Ok(())
 }
 
-enum Allocation<'a> {
-    Staging(installer::StagingReporter),
-    Inference {
-        offer: &'a Offer,
-        reports: mpsc::UnboundedSender<SlotEvent>,
-    },
-}
-
 async fn open_slot(
     app: &Shared,
     launch: Launch,
-    allocation: Allocation<'_>,
-    artifacts: Option<&installer::ArtifactStore>,
+    offer: &Offer,
+    reports: mpsc::UnboundedSender<SlotEvent>,
+    artifacts: &installer::ArtifactStore,
 ) -> Result<(SlotRecord, InstanceRequest)> {
-    let staging = matches!(allocation, Allocation::Staging(_));
     let id = Uuid::new_v4();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let record = SlotRecord {
         id,
         project: launch.project_id.clone(),
-        staging,
+        staging: false,
     };
     let manifest = app.manifest.lock().unwrap().clone();
-    let bootstrap = if let (false, Some(artifacts), Some(manifest)) = (staging, artifacts, manifest)
-    {
+    let bootstrap = if let Some(manifest) = manifest {
         let path = worker::worker_binary_path();
         match tokio::time::timeout(
             Duration::from_secs(8),
@@ -341,31 +326,13 @@ async fn open_slot(
     } else {
         None
     };
-    let cloud_init = installer::bootstrap::user_data(
-        &app.origin,
-        id,
-        &token,
-        if staging {
-            WorkerMode::Stage
-        } else {
-            WorkerMode::Infer
-        },
-        bootstrap,
-    )?;
-    let reports = match allocation {
-        Allocation::Staging(reports) => {
-            app.store.put("slot", &record)?;
-            SlotReports::Staging(reports)
-        }
-        Allocation::Inference { offer, reports } => {
-            app.store.start_spot_worker(id, &record, offer)?;
-            SlotReports::Inference(reports)
-        }
-    };
+    let cloud_init =
+        installer::bootstrap::user_data(&app.origin, id, &token, WorkerMode::Infer, bootstrap)?;
+    app.store.start_spot_worker(id, &record, offer)?;
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
         token,
-        reports,
+        reports: SlotReports(reports),
         connected: false,
         generation: 0,
     });
@@ -375,11 +342,7 @@ async fn open_slot(
             id,
             launch,
             cloud_init,
-            boot_disk_gib: if staging {
-                installer::STAGING_BOOT_DISK_GIB
-            } else {
-                installer::BOOT_DISK_GIB
-            },
+            boot_disk_gib: installer::BOOT_DISK_GIB,
             minimum_vram_gb: installer::MINIMUM_VRAM_GB,
         },
     ))
@@ -585,87 +548,10 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
     }
     state(app, "staging", None);
     worker::require_worker_binary().await?;
-    let staging = cloud.staging()?;
-    staging.prepare_bucket().await?;
-    app.status
-        .lock()
-        .unwrap()
-        .staging_step(StageStep::CheckRelease, None);
-    if let Some(manifest) = cloud
-        .artifacts
-        .read_manifest()
-        .await
-        .context("read the Object Storage release manifest")?
-    {
-        save_manifest(app, manifest)?;
-        finish_staging(app);
-        return Ok(());
-    }
-    app.status
-        .lock()
-        .unwrap()
-        .staging_step(StageStep::PlanVm, None);
-    let launch = staging.plan_worker().await?;
-    let (reports, events) = installer::staging_channel();
-    let (record, request) = open_slot(app, launch, Allocation::Staging(reports), None).await?;
-    {
-        let mut status = app.status.lock().unwrap();
-        status.staging_step(StageStep::StartVm, None);
-        if let Some(run) = &mut status.staging {
-            run.cpu_preset = Some(request.launch.preset.clone());
-            run.disk_gib = Some(request.boot_disk_gib);
-        }
-    }
-    let result = async {
-        staging
-            .run_worker(&app.origin, &request, events, || {
-                let mut status = app.status.lock().unwrap();
-                if status
-                    .staging
-                    .as_ref()
-                    .is_some_and(|run| run.step == StageStep::StartVm)
-                {
-                    status.staging_step(StageStep::BootVm, None);
-                }
-            })
-            .await?;
-        app.status
-            .lock()
-            .unwrap()
-            .staging_step(StageStep::VerifyRelease, None);
-        cloud
-            .artifacts
-            .read_manifest()
-            .await?
-            .context("staging worker did not publish a verified manifest")
-    }
-    .await;
-    {
-        let mut status = app.status.lock().unwrap();
-        if let Err(error) = &result {
-            status.staging_failure(format!("{error:#}"), true);
-        }
-        status.staging_step(StageStep::ReleaseVm, None);
-    }
-    let release = cleanup(app, cloud, &record)
-        .await
-        .context("release the staging VM and boot disk");
-    if result.is_err() {
-        let mut status = app.status.lock().unwrap();
-        if let Err(error) = &release {
-            status.staging_failure(format!("{error:#}"), true);
-        } else {
-            status.finish_staging_phase();
-        }
-    }
-    let manifest = match (result, release) {
-        (Ok(manifest), Ok(())) => manifest,
-        (Err(staging), Err(cleanup)) => {
-            return Err(anyhow!("{staging:#}\nCleanup also failed. {cleanup:#}"));
-        }
-        (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
-    };
-    save_manifest(app, manifest)?;
+    cloud.staging()?.prepare_bucket().await?;
+    cloud.artifacts.ensure_checkpoint_expiry(app.owner).await?;
+    save_manifest(app, artifacts::Manifest::hugging_face()?)?;
+    app.checkpoints_ready.store(true, Ordering::Release);
     finish_staging(app);
     Ok(())
 }

@@ -4,6 +4,7 @@ mod control;
 mod docker;
 mod engine;
 mod gpu_checkpoint;
+mod hub;
 mod image_store;
 mod resources;
 mod runtime_image;
@@ -102,9 +103,9 @@ async fn service(
         staging::stage_progress(reports, inferic_protocol::StageStep::PrepareWorkspace, None).await;
     }
     tokio::fs::create_dir_all(root).await?;
-    let storage = storage::Storage::new(&config)?;
     if config.mode == WorkerMode::Stage {
-        let manifest = staging::stage(&config, &storage, reports, root).await?;
+        let storage = storage::Storage::new(config)?;
+        let manifest = staging::stage(config, &storage, reports, root).await?;
         reports.send(Report::Staged { manifest }).await?;
         while commands.recv().await.is_some() {}
         return Ok(());
@@ -129,16 +130,14 @@ async fn service(
         }
     };
     let mut used_early_descriptor = early.is_some();
-    let (manifest, urls, owner) = match early {
+    let (manifest, owner) = match early {
         Some(early) => {
             bootstrap.done(Some("Verified Object Storage descriptor. Starting artifacts independently of the gateway.".into()), None).await;
-            (early.manifest, early.urls, early.owner)
+            (early.manifest, early.owner)
         }
         None => {
             let Some(Command::Artifacts {
-                manifest,
-                urls,
-                owner,
+                manifest, owner, ..
             }) = commands.recv().await
             else {
                 anyhow::bail!("gateway did not send the artifact manifest")
@@ -149,12 +148,11 @@ async fn service(
                     None,
                 )
                 .await;
-            (manifest, urls, owner)
+            (manifest, owner)
         }
     };
     let cache = gpu_checkpoint::prepare(root).await?;
-    let (engine, weights_to_reclaim) =
-        engine::start(&config, &storage, reports, root, manifest, &urls).await?;
+    let (engine, weights_to_reclaim) = engine::start(config, reports, root, manifest).await?;
     tracing::info!(context = config.context, "worker is ready for inference");
     reports
         .send(Report::Ready {
@@ -245,7 +243,6 @@ async fn service(
                     mode,
                     config,
                     &engine,
-                    &storage,
                     reports,
                     &mut commands,
                     &mut notice,

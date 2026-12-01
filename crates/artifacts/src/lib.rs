@@ -52,6 +52,14 @@ impl Artifact {
 }
 
 impl Manifest {
+    /// LFS SHA-256 values come from the pinned Hub revision. The remaining
+    /// files were checked against their Git blob IDs before hashing.
+    pub fn hugging_face() -> Result<Self> {
+        let manifest: Self = serde_json::from_str(include_str!("../qwen38-fp8-hub.json"))?;
+        manifest.validate()?;
+        Ok(manifest)
+    }
+
     pub fn validate(&self) -> Result<()> {
         ensure!(
             self.release == RELEASE
@@ -108,6 +116,35 @@ pub fn valid_path(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_hub_snapshot_preserves_tool_image_and_mtp_files() {
+        let manifest = Manifest::hugging_face().unwrap();
+        assert_eq!(manifest.revision, REVISION);
+        for required in [
+            "model/chat_template.jinja",
+            "model/tokenizer.json",
+            "model/preprocessor_config.json",
+            "model/model.safetensors.index.json",
+            "model/mtp.safetensors",
+        ] {
+            assert!(manifest.files.iter().any(|file| file.path == required));
+        }
+        assert_eq!(
+            manifest
+                .files
+                .iter()
+                .filter(|file| file.path.ends_with(".safetensors"))
+                .count(),
+            66
+        );
+        assert!(
+            manifest
+                .files
+                .iter()
+                .all(|file| !file.path.starts_with("runtime"))
+        );
+    }
 
     #[test]
     fn staged_model_manifests_accept_both_pinned_image_encodings() {

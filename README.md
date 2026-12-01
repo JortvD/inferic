@@ -11,13 +11,13 @@ Inferic provides an OpenAI Responses endpoint for Codex and runs Qwen3.8-27B-FP8
 
 To serve the dashboard at `https://inferic.jortvd.com`, set `INFERIC_DASHBOARD_KEY` in `.env` to a separate password generated with `openssl rand -hex 32` and restart the gateway. Sign in with username `inferic` and that password. The same tunnel serves the dashboard, Codex, and the worker download and WebSocket routes. Workers use their own short-lived credentials.
 
-The compute account needs permissions for project and subnet discovery, regional compute and spot-policy management, and bucket creation in the home project. Use an Object Storage key with list, read, write, delete, multipart, and lifecycle read/write permissions in the home project. The gateway keeps that key on the Mac and gives workers time-limited, object-specific request URLs. Nebius subnets need outbound HTTPS to the gateway and Object Storage. The CPU staging subnet also needs outbound HTTPS to Docker Hub, Hugging Face, and the Ubuntu package mirror.
+The compute account needs permissions for project and subnet discovery, regional compute and spot-policy management, and bucket creation in the home project. Use an Object Storage key with read, write, delete, and lifecycle read/write permissions for the worker bootstrap and inference checkpoints. The gateway keeps the key on the Mac and issues time-limited, object-specific URLs. Worker subnets need outbound HTTPS to the gateway, Object Storage, Docker Hub, Hugging Face, and the Ubuntu package mirror.
 
-Choose the Object Storage project and create an AWS-compatible access key in the Nebius console. Review the setup, check the public gateway routes, and set your maximum GPU hourly price. **Start artifact staging** creates or reuses a private Enhanced Throughput bucket and starts a temporary CPU VM when needed. The wizard shows model download and upload progress, manifest verification, and VM cleanup. If staging fails, **Retry artifact staging** uses the saved settings and reuses uploaded objects. The first Codex request selects an eligible H200, H100, or RTX PRO 6000 spot offer under the configured cap by performance score per dollar. Set scores in **Worker settings**. Each GPU defaults to 1, and equal value favors the higher score. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
+**Complete setup** prepares the private checkpoint bucket. GPU workers download the pinned Qwen weights, configuration, and tokenizer directly from Hugging Face on cold startup. RAM-backed staging uses eight file jobs, up to 32 simultaneous connections, and up to 12 ranges per file. The worker verifies every file before vLLM loads the weights. If the RAM budget cannot fit the pinned snapshot, the worker reports the boot-disk fallback. Previously staged model objects are retained in the bucket.
 
-Upgrading from Flash Next reuses the existing bucket and stages the 27B bundle under a new release prefix. Existing Flash Next artifacts remain in the bucket.
+The first Codex request selects an eligible H200, H100, or RTX PRO 6000 spot offer under the configured cap by performance score per dollar. Set scores in **Worker settings**. Each GPU defaults to 1, and equal value favors the higher score. Four simultaneous generations share the worker. Up to sixteen requests can wait in the queue.
 
-Use **Drain and pause** before shutting down Compose and wait until the dashboard shows **Paused**. This releases the GPU and leaves the staged bucket available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
+Use **Drain and pause** before shutting down Compose and wait until the dashboard shows **Paused**. This releases the GPU and leaves the checkpoint bucket available for the next start. On restart, Inferic reconciles any previous VM, disk, and spot policy it still owns. Full transcripts expire after 24 hours. The dashboard exposes only timing and lifecycle data.
 
 Open **Workers** in the dashboard to browse launch attempts, including released workers and failures. Each worker has a detail page with its GPU, project, launch quote, startup timings, and lifecycle log. Inferic starts recording this history on the first launch after the update.
 
@@ -39,7 +39,7 @@ When upgrading from the environment-configured key, generate a new key in the da
 | --- | --- |
 | `inferic-gateway` | Codex Responses API, dashboard, SQLite, worker connections, and worker lease recovery. Builds the `inferic` gateway executable. |
 | `inferic-installer` | Provider setup, CPU staging coordination, worker bootstrap, and signed artifact access. |
-| `inferic-worker` | Linux guest executable for artifact staging and vLLM inference. |
+| `inferic-worker` | Linux guest executable for model download and vLLM inference. |
 | `inferic-provider` | Provider and project interfaces, normalized spot offers, launch plans, and instance status. |
 | `inferic-nebius` | Nebius authentication, tenant discovery, pricing, and compute and storage APIs. |
 | `inferic-protocol` | Worker bootstrap config and gateway-to-worker messages. |

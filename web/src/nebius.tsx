@@ -287,7 +287,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
         </Notice>
         <Field label="Object Storage project" hint={bucketProject
           ? "This installation already has an assigned storage project."
-          : "Inferic creates the private artifact bucket and starts the temporary CPU staging VM here."}>
+          : "Inferic creates the private checkpoint bucket in this project."}>
           <Select value={bucket} onChange={event => setBucket(event.target.value)} required disabled={Boolean(bucketProject)}>
             {discovery.projects.map(project => <option key={project.id} value={project.id}>
               {project.name || project.id} · {project.region}
@@ -314,32 +314,32 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
         <Facts rows={[
           ["Service account", <code>{discovery.service_account_id}</code>],
           ["Projects discovered", discovery.projects.length],
-          ["Artifact storage and staging VM", projectLabel],
+          ["Checkpoint storage", projectLabel],
         ]} />
         <GatewayCheck gateway={gateway} result={gatewayCheck} error={checkError} checking={checking} disabled={working}
           check={() => void checkGateway()} />
         <fieldset disabled={working} className="min-w-0 space-y-4">
           <div className="max-w-lg">
-            <Field label="Maximum spot price (USD per GPU-hour)" hint="When Codex sends its first request, Inferic launches a worker on the cheapest eligible spot GPU within this limit.">
+            <Field label="Maximum spot price (USD per GPU-hour)" hint="When Codex sends its first request, Inferic ranks eligible spot GPUs by performance per dollar within this limit.">
               <Input value={cap} onChange={event => setCap(event.target.value)} type="number" min="0.01" max="100"
                 step="0.01" placeholder="0.50" required />
             </Field>
           </div>
-          <p className={muted}>Starting setup creates or reuses a private bucket and may start a temporary CPU VM. Nebius bills storage and CPU time separately from GPU rental.</p>
-          <StepActions back={() => goTo(2)} submit={working ? "Starting setup…" : "Start artifact staging"} />
+          <p className={muted}>Setup creates or reuses a private checkpoint bucket. GPU workers fetch the pinned model from Hugging Face when they start.</p>
+          <StepActions back={() => goTo(2)} submit={working ? "Starting setup…" : "Complete setup"} />
         </fieldset>
       </form>}
 
       {active === 4 && (artifactReady ? <>
-        <Notice tone="success">The Qwen3.8-27B-FP8 model files are ready in Object Storage. The next Codex request can start a worker.</Notice>
+        <Notice tone="success">The checkpoint bucket is ready. The next Codex request can start a worker and download the pinned Qwen3.8-27B-FP8 model from Hugging Face.</Notice>
         {staging?.step === "ready" && <ArtifactStaging staging={staging} busy={false} detail={null} />}
         <a href="#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
       </> : <>
         {storageSetupRequired && !busy
-          ? <Notice>Nebius is connected. Start Object Storage setup to prepare the bucket and stage the model files.</Notice>
+          ? <Notice>Nebius is connected. Set up Object Storage for request checkpoints. GPU workers fetch the model from Hugging Face.</Notice>
           : <ArtifactStaging staging={staging} busy={busy || working || !canStartStaging} detail={detail} />}
         {canStartStaging && <Actions>
-          <Button variant="primary" onClick={() => void retry()} disabled={working}>{storageSetupRequired ? "Set up Object Storage" : "Retry artifact staging"}</Button>
+          <Button variant="primary" onClick={() => void retry()} disabled={working}>{storageSetupRequired ? "Set up Object Storage" : "Retry Object Storage setup"}</Button>
           <Button onClick={() => { setEditing(true); goTo(1); }} disabled={working}>Change credentials or price limit</Button>
         </Actions>}
       </>)}
@@ -407,7 +407,7 @@ function GatewayCheck({ gateway, result, error, checking, disabled, check }: {
   disabled: boolean;
   check: () => void;
 }) {
-  return <Notice title="Check the public gateway before staging">
+  return <Notice title="Check the public gateway before completing setup">
     <p>Nebius workers connect through <code>{gateway.replace(/\/v1$/, "")}</code>. Point your HTTPS tunnel at <code>http://127.0.0.1:8780</code> for a tunnel running on the Mac, or <code>http://gateway:8780</code> for Compose. Forward <code>/v1/*</code> and <code>/worker/*</code> and allow WebSocket upgrades.</p>
     <Button onClick={check} disabled={checking || disabled}>{checking ? "Checking…" : "Check gateway"}</Button>
     {result && (result.codex || result.worker ? <Notice tone="error">

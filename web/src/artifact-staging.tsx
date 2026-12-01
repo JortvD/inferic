@@ -120,12 +120,12 @@ export function ArtifactStaging({ staging, busy, detail }: { staging: StagingSta
   const completed = history?.filter(phase => phase.finished_at !== null && !phase.failed).length ?? 0;
   const current = phases.find(([step]) => step === staging?.step)?.[1];
   const totalElapsed = staging ? duration((busy ? Math.max(now, staging.updated_at) : staging.updated_at) - staging.started_at) : null;
-  const rows = phases.filter(([step]) => !ready || history?.some(phase => phase.step === step));
+  const rows = phases.filter(([step]) => step === "prepare_bucket" || history?.some(phase => phase.step === step));
   return <div className="space-y-4">
     <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4">
       <div className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1">
-        <p className="font-medium text-slate-900" role="status">{ready ? "Model release ready"
-          : failure && !busy ? "Artifact staging stopped"
+        <p className="font-medium text-slate-900" role="status">{ready ? "Worker setup complete"
+          : failure && !busy ? "Object Storage setup stopped"
           : current ?? "Waiting for the gateway to prepare the bucket"}</p>
         {totalElapsed && <p className="text-xs text-slate-700 tabular-nums">{totalElapsed} elapsed</p>}
       </div>
@@ -134,7 +134,7 @@ export function ArtifactStaging({ staging, busy, detail }: { staging: StagingSta
       </p>}
       {history && rows.length > 0 && <div className="space-y-1.5">
         <div className="text-xs text-slate-700">{completed} of {rows.length} phases complete</div>
-        <ProgressBar label="Staging phases complete" fraction={completed / rows.length} />
+        <ProgressBar label="Setup phases complete" fraction={completed / rows.length} />
       </div>}
       {staging && <p className="text-xs text-slate-600 tabular-nums">Last update {new Date(staging.updated_at * 1000).toLocaleTimeString()}</p>}
     </div>

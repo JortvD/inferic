@@ -15,7 +15,6 @@ use axum::{
 };
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
-use inferic_installer as installer;
 use inferic_protocol::{
     CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
     PendingFrame, Report, WORKER_MESSAGE_LIMIT,
@@ -49,35 +48,11 @@ pub(crate) struct SlotRecord {
 }
 
 #[derive(Clone)]
-pub(crate) enum SlotReports {
-    Staging(installer::StagingReporter),
-    Inference(mpsc::UnboundedSender<SlotEvent>),
-}
+pub(crate) struct SlotReports(pub(crate) mpsc::UnboundedSender<SlotEvent>);
 
 impl SlotReports {
-    async fn closed(&self) {
-        match self {
-            Self::Staging(reports) => reports.closed().await,
-            Self::Inference(reports) => reports.closed().await,
-        }
-    }
-
     pub(crate) fn failed(&self, message: String) {
-        match self {
-            Self::Staging(reports) => reports.send(installer::StagingEvent::Failed(message)),
-            Self::Inference(reports) => {
-                let _ = reports.send(SlotEvent::Failed(message));
-            }
-        }
-    }
-
-    fn disconnected(&self, reason: String) {
-        match self {
-            Self::Staging(reports) => reports.send(installer::StagingEvent::Disconnected),
-            Self::Inference(reports) => {
-                let _ = reports.send(SlotEvent::Disconnected(reason));
-            }
-        }
+        let _ = self.0.send(SlotEvent::Failed(message));
     }
 }
 
@@ -245,25 +220,6 @@ pub(crate) async fn worker_file(
             )
         })?
     };
-    if let Some(slot) = app
-        .slot
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|slot| slot.record.id == id)
-        && let SlotReports::Staging(reports) = &slot.reports
-    {
-        reports.binary_requested();
-        let mut status = app.status.lock().unwrap();
-        if status.staging.as_ref().is_some_and(|run| {
-            matches!(
-                run.step,
-                inferic_protocol::StageStep::StartVm | inferic_protocol::StageStep::BootVm
-            )
-        }) {
-            status.staging_step(inferic_protocol::StageStep::ConnectWorker, None);
-        }
-    }
     Ok((response_headers, bytes).into_response())
 }
 
@@ -482,7 +438,7 @@ pub(crate) async fn guest_exit(
 }
 
 async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
-    let (events, staging, generation) = {
+    let (events, generation) = {
         let mut slot = app.slot.lock().unwrap();
         let Some(slot) = slot
             .as_mut()
@@ -492,41 +448,24 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         };
         slot.connected = true;
         slot.generation += 1;
-        if slot.generation > 1
-            && let SlotReports::Inference(reports) = &slot.reports
-        {
-            let _ = reports.send(SlotEvent::StartupAttached);
+        if slot.generation > 1 {
+            let _ = slot.reports.0.send(SlotEvent::StartupAttached);
         }
-        (slot.reports.clone(), slot.record.staging, slot.generation)
+        (slot.reports.clone(), slot.generation)
     };
     let (send, mut commands) = mpsc::unbounded_channel();
     let worker = Arc::new(Worker::new(id, send));
-    if let SlotReports::Staging(reports) = &events {
-        reports.send(installer::StagingEvent::Connected);
-    } else {
-        record_spot(app.store.worker_connected(id));
-        let manifest = app.manifest.lock().unwrap().clone();
-        let Some(manifest) = manifest else {
-            events.failed("the gateway has no verified artifact manifest".into());
-            return;
-        };
-        let cloud = app.installed.lock().await.clone();
-        let urls = match cloud {
-            Some(cloud) => cloud
-                .artifacts
-                .download_urls(&manifest)
-                .unwrap_or_else(|error| {
-                    tracing::warn!(%error, "worker will request artifact URLs individually");
-                    Default::default()
-                }),
-            None => Default::default(),
-        };
-        let _ = worker.send.send(Command::Artifacts {
-            manifest,
-            urls,
-            owner: app.owner,
-        });
-    }
+    record_spot(app.store.worker_connected(id));
+    let manifest = app.manifest.lock().unwrap().clone();
+    let Some(manifest) = manifest else {
+        events.failed("the gateway has no verified artifact manifest".into());
+        return;
+    };
+    let _ = worker.send.send(Command::Artifacts {
+        manifest,
+        urls: Default::default(),
+        owner: app.owner,
+    });
     let (mut sink, mut source) = socket.split();
     let writer = async {
         let mut ping = tokio::time::interval(Duration::from_secs(15));
@@ -564,13 +503,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         return Some("Worker sent an invalid WebSocket report".into());
                     };
                     match report {
-                        Report::BenchmarkAvailable if !staging => {
+                        Report::BenchmarkAvailable => {
                             worker.benchmark_available.store(true, Ordering::Release);
                         }
-                        Report::Benchmark { id, event } if !staging => {
+                        Report::Benchmark { id, event } => {
                             crate::benchmarks::report(&app, &worker, id, event).await;
                         }
-                        Report::Resources { sample } if !staging => {
+                        Report::Resources { sample } => {
                             let reservation = app.benchmark.lock().unwrap();
                             if !reservation
                                 .current
@@ -581,10 +520,8 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             }
                         }
                         Report::Ready { context } => {
-                            if let SlotReports::Inference(reports) = &events
-                                && context == artifacts::CONTEXT_LIMIT
-                            {
-                                let _ = reports.send(SlotEvent::Connected(worker.clone()));
+                            if context == artifacts::CONTEXT_LIMIT {
+                                let _ = events.0.send(SlotEvent::Connected(worker.clone()));
                             } else {
                                 events.failed(
                                     "worker context window differs from the configured profile"
@@ -599,49 +536,23 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             bytes,
                             detail,
                         } => {
-                            if !staging {
-                                let mut label = phase.replace('_', " ");
-                                if let Some(detail) =
-                                    detail.as_deref().filter(|text| !text.is_empty())
-                                {
-                                    label.push_str(" · ");
-                                    label.extend(
-                                        detail.chars().filter(|c| !c.is_control()).take(512),
-                                    );
-                                }
-                                record_spot(app.store.worker_log(
-                                    id,
-                                    "phase",
-                                    &label,
-                                    Some(elapsed_ms),
-                                    bytes,
-                                ));
+                            let mut label = phase.replace('_', " ");
+                            if let Some(detail) = detail.as_deref().filter(|text| !text.is_empty())
+                            {
+                                label.push_str(" · ");
+                                label.extend(detail.chars().filter(|c| !c.is_control()).take(512));
                             }
+                            record_spot(app.store.worker_log(
+                                id,
+                                "phase",
+                                &label,
+                                Some(elapsed_ms),
+                                bytes,
+                            ));
                         }
-                        Report::WorkerPhase { update } if !staging => {
+                        Report::WorkerPhase { update } => {
                             record_spot(app.store.worker_phase(id, update));
                         }
-                        Report::StageProgress { step, transfer } if staging => {
-                            let mut status = app.status.lock().unwrap();
-                            if status.staging.as_ref().is_some_and(|run| {
-                                !matches!(
-                                    run.step,
-                                    inferic_protocol::StageStep::ReleaseVm
-                                        | inferic_protocol::StageStep::Ready
-                                )
-                            }) {
-                                status.staging_step(step, transfer);
-                            }
-                        }
-                        Report::StageProgress { .. } => {}
-                        Report::Staged { .. } => match &events {
-                            SlotReports::Staging(reports) => {
-                                reports.send(installer::StagingEvent::Published)
-                            }
-                            SlotReports::Inference(_) => {
-                                return Some("Inference worker sent a staging report".into());
-                            }
-                        },
                         Report::Failed {
                             id: None, message, ..
                         } => {
@@ -655,14 +566,14 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         } => {
                             deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
                         }
-                        Report::Draining { id } if !staging => {
+                        Report::Draining { id } => {
                             deliver(&worker, id, WorkerEvent::Draining).await;
                         }
                         Report::Frame {
                             id,
                             ordinal,
                             pending,
-                        } if !staging => {
+                        } => {
                             deliver(
                                 &worker,
                                 id,
@@ -674,13 +585,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             )
                             .await
                         }
-                        Report::InputSaved { id, object } if !staging => {
+                        Report::InputSaved { id, object } => {
                             deliver(&worker, id, WorkerEvent::InputSaved(object)).await
                         }
-                        Report::BatchSaved { id, batch } if !staging => {
+                        Report::BatchSaved { id, batch } => {
                             deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
                         }
-                        Report::Preempting if !staging => {
+                        Report::Preempting => {
                             preempting = true;
                             worker.stop_accepting();
                             app.checkpoint_keys
@@ -691,11 +602,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                     worker: Some(id),
                                     ..Default::default()
                                 });
-                            if let SlotReports::Inference(reports) = &events {
-                                let _ = reports.send(SlotEvent::Preempting);
-                            }
+                            let _ = events.0.send(SlotEvent::Preempting);
                         }
-                        Report::Handoff { gpu } if !staging => {
+                        Report::Handoff { gpu } => {
                             let gpu = gpu.filter(|snapshot| snapshot.worker == id);
                             let saved = gpu.is_some();
                             if let Some(gpu) = gpu {
@@ -729,9 +638,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                                         .await;
                                 }
                             }
-                            if let SlotReports::Inference(reports) = &events {
-                                let _ = reports.send(SlotEvent::Handoff(saved));
-                            }
+                            let _ = events.0.send(SlotEvent::Handoff(saved));
                             return None;
                         }
                         _ => return Some("Worker sent a report unexpected for its mode".into()),
@@ -750,7 +657,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
     let disconnect = tokio::select! {
         reason = writer => reason,
         reason = reader => reason,
-        _ = events.closed() => None,
+        _ = events.0.closed() => None,
     };
     app.metrics.worker_disconnected(id);
     let (pending, assigned) = worker.disconnect();
@@ -784,7 +691,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         }
     });
     if let Some(reason) = disconnect {
-        if !staging {
+        {
             record_spot(app.store.worker_log(
                 id,
                 "connection",
@@ -797,17 +704,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         if let Some(slot) = active
             .as_mut()
             .filter(|slot| slot.record.id == id && slot.generation == generation)
-            && !staging
             && !assigned
             && !preempting
         {
-            let SlotReports::Inference(reports) = &slot.reports else {
-                unreachable!()
-            };
             slot.connected = false;
-            let _ = reports.send(SlotEvent::StartupDetached(reason));
+            let _ = slot.reports.0.send(SlotEvent::StartupDetached(reason));
         } else {
-            events.disconnected(reason);
+            let _ = events.0.send(SlotEvent::Disconnected(reason));
         }
     }
 }

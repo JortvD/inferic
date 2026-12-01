@@ -84,12 +84,12 @@ impl ArtifactStore {
             url: self.bootstrap_url("GET", key, 900)?,
             sha256: digest.clone(),
         };
-        let urls = self.download_urls(&manifest)?;
+        manifest.validate()?;
         let descriptor = serde_json::to_vec(&BootstrapArtifacts {
             worker,
             owner,
             manifest,
-            urls,
+            urls: BTreeMap::new(),
         })?;
         let sha256 = hex::encode(Sha256::digest(&descriptor));
         let key = format!("bootstrap/{owner}/runs/{worker}");

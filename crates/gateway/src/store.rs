@@ -347,8 +347,14 @@ pub fn now() -> u64 {
 }
 
 pub fn cached_manifest(store: &Store) -> Result<Option<inferic_artifacts::Manifest>> {
-    Ok(store
+    store
         .get::<Value>("manifest")?
         .and_then(|value| serde_json::from_value::<inferic_artifacts::Manifest>(value).ok())
-        .filter(|manifest| manifest.validate().is_ok()))
+        .filter(|manifest| manifest.validate().is_ok())
+        .map(|previous| {
+            let mut manifest = inferic_artifacts::Manifest::hugging_face()?;
+            manifest.image = previous.image;
+            Ok(manifest)
+        })
+        .transpose()
 }

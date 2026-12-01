@@ -67,6 +67,15 @@ impl Store {
             )?;
         }
         upgrade.execute(
+            "UPDATE settings SET value='900' WHERE key='idle_secs' AND value='300'
+             AND NOT EXISTS(SELECT 1 FROM settings WHERE key='idle_default_900_migrated')",
+            [],
+        )?;
+        upgrade.execute(
+            "INSERT OR IGNORE INTO settings VALUES ('idle_default_900_migrated','true')",
+            [],
+        )?;
+        upgrade.execute(
             "CREATE INDEX IF NOT EXISTS request_timings_key ON request_timings(api_key_id)",
             [],
         )?;

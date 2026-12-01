@@ -45,7 +45,7 @@ async fn main() -> Result<()> {
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
-    let idle_secs = store.get("idle_secs")?.unwrap_or(300);
+    let idle_secs = store.get("idle_secs")?.unwrap_or(900);
     let paused = store.get("paused")?.unwrap_or(false);
     let manifest = store::cached_manifest(&store)?;
     let staging = if manifest.is_some() {

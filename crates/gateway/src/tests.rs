@@ -92,7 +92,7 @@ pub(super) fn app(dir: &TestDir) -> Shared {
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
-        idle_secs: Mutex::new(300),
+        idle_secs: Mutex::new(900),
         status: Mutex::new(Dashboard::default()),
     })
 }

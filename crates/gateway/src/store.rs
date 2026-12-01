@@ -195,7 +195,7 @@ impl Store {
     }
 
     pub fn timings(&self, page: u32, snapshot: Option<i64>) -> Result<RequestPage> {
-        const PAGE_SIZE: u32 = 20;
+        const PAGE_SIZE: u32 = 10;
         let db = self.0.lock().unwrap();
         let newest: i64 = db.query_row(
             "SELECT coalesce(max(rowid), 0) FROM request_timings",

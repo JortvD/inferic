@@ -50,7 +50,7 @@ const timingFields = [
 
 interface RequestPage { requests: RequestTiming[]; page: number; total: number; snapshot: number }
 
-const pageSize = 20;
+const pageSize = 10;
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 
 export function RecentRequests() {

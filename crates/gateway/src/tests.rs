@@ -804,7 +804,7 @@ fn idle_timeout_migrates_legacy_default_only_once() {
 }
 
 #[tokio::test]
-async fn request_pages_hold_twenty_and_exclude_arrivals_after_the_snapshot() {
+async fn request_pages_hold_ten_and_exclude_arrivals_after_the_snapshot() {
     let dir = TestDir::new();
     let app = app(&dir);
     let mut sorted = Vec::new();
@@ -824,19 +824,28 @@ async fn request_pages_hold_twenty_and_exclude_arrivals_after_the_snapshot() {
     let first: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
     assert_eq!(first["total"], 42);
-    assert_eq!(first["requests"].as_array().unwrap().len(), 20);
-    assert_eq!(first["requests"][19]["id"], sorted[22]);
+    assert_eq!(first["requests"].as_array().unwrap().len(), 10);
+    assert_eq!(first["requests"][9]["id"], sorted[32]);
     app.store.begin(Uuid::new_v4()).unwrap();
     let response = router
+        .clone()
         .oneshot(read(&format!("2&snapshot={}", first["snapshot"])))
         .await
         .unwrap();
     let second: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
     assert_eq!(second["total"], 42);
-    assert_eq!(second["requests"].as_array().unwrap().len(), 20);
-    assert_eq!(second["requests"][0]["id"], sorted[21]);
+    assert_eq!(second["requests"].as_array().unwrap().len(), 10);
+    assert_eq!(second["requests"][0]["id"], sorted[31]);
 
+    let response = router
+        .oneshot(read(&format!("5&snapshot={}", first["snapshot"])))
+        .await
+        .unwrap();
+    let last: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+    assert_eq!(last["requests"].as_array().unwrap().len(), 2);
+    assert_eq!(last["requests"][1]["id"], sorted[0]);
 }
 
 #[tokio::test]

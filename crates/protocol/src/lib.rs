@@ -149,6 +149,8 @@ pub struct WorkerPhase {
     pub title: String,
     pub status: PhaseStatus,
     pub elapsed_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured_start_ms: Option<u64>,
     pub detail: Option<String>,
     pub transfer: Option<Transfer>,
 }

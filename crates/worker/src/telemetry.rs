@@ -67,6 +67,7 @@ impl<'a> Phase<'a> {
             title: self.title.into(),
             status,
             elapsed_ms: self.start.elapsed().as_millis() as u64,
+            measured_start_ms: None,
             detail,
             transfer,
         }

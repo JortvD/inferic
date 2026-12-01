@@ -1,3 +1,5 @@
+mod startup;
+
 use crate::{
     Config,
     docker::{EngineDocker, IMAGE_TAG, ensure_docker, path},
@@ -360,8 +362,28 @@ pub async fn start(
             eager_weights: plan.model_in_ram,
             gpu_checkpoint,
         };
-        match start_engine(&docker, config.context, root, &client, deadline, profile).await {
-            Ok(()) => {
+        let mut milestones = startup::Startup::new(reports, key, &phase);
+        let result = start_engine(
+            &docker,
+            config.context,
+            root,
+            &client,
+            deadline,
+            profile,
+            &mut milestones,
+        )
+        .await;
+        milestones
+            .finish(
+                result
+                    .as_ref()
+                    .copied()
+                    .unwrap_or_else(|_| startup::now_ms()),
+                result.is_ok(),
+            )
+            .await;
+        match result {
+            Ok(_) => {
                 phase
                     .done(Some("The vLLM model endpoint is responding.".into()), None)
                     .await;
@@ -483,7 +505,8 @@ async fn start_engine(
     client: &Client,
     deadline: Instant,
     profile: EngineProfile,
-) -> Result<()> {
+    startup: &mut startup::Startup<'_>,
+) -> Result<u64> {
     let EngineProfile {
         fast,
         eager_weights,
@@ -566,35 +589,49 @@ async fn start_engine(
     if gpu_checkpoint {
         args.extend(["--kv-transfer-config", crate::gpu_checkpoint::TRANSFER]);
     }
+    startup.launch(startup::now_ms()).await;
     let container_id = docker.output(args).await?;
+    startup.container_started(startup::now_ms()).await;
     tracing::info!(
         container_id,
         fast_profile = fast,
         eager_weights,
         "vLLM container started, waiting for model loading"
     );
-    let url = format!("http://127.0.0.1:{PORT}/v1/models");
-    loop {
-        if let Ok(response) = client.get(&url).send().await
-            && let Ok(value) = response.json::<Value>().await
-            && value["data"][0]["max_model_len"] == context
-        {
-            break;
+    let wait = async {
+        let url = format!("http://127.0.0.1:{PORT}/v1/models");
+        loop {
+            if let Ok(response) = client.get(&url).send().await
+                && let Ok(value) = response.json::<Value>().await
+                && value["data"][0]["max_model_len"] == context
+            {
+                return Ok(startup::now_ms());
+            }
+            ensure!(
+                Instant::now() < deadline,
+                "vLLM did not become ready before the engine deadline"
+            );
+            ensure!(
+                docker
+                    .output(["inspect", "--format", "{{.State.Running}}", ENGINE_NAME])
+                    .await?
+                    == "true",
+                "vLLM container exited during startup"
+            );
+            tokio::time::sleep(Duration::from_secs(1)).await;
         }
-        ensure!(
-            Instant::now() < deadline,
-            "vLLM did not become ready before the engine deadline"
-        );
-        ensure!(
-            docker
-                .output(["inspect", "--format", "{{.State.Running}}", ENGINE_NAME])
-                .await?
-                == "true",
-            "vLLM container exited during startup"
-        );
-        tokio::time::sleep(Duration::from_secs(1)).await;
-    }
-    Ok(())
+    };
+    tokio::pin!(wait);
+    let mut poll = tokio::time::interval(Duration::from_secs(2));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let result = loop {
+        tokio::select! {
+            result = &mut wait => break result,
+            _ = poll.tick() => startup.sample(docker, &container_id).await,
+        }
+    };
+    startup.sample(docker, &container_id).await;
+    result
 }
 
 async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Result<()> {

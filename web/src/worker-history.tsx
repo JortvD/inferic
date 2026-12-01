@@ -186,11 +186,12 @@ function formatBytes(bytes: number) {
   return `${(bytes / 1024 ** scale).toFixed(scale < 3 ? 1 : 2)} ${units[scale - 1]}`;
 }
 
-function TransferProgress({ value, title, milliseconds, active }: {
+function TransferProgress({ value, title, milliseconds, active, shards }: {
   value: Transfer;
   title: string;
   milliseconds: number;
   active: boolean;
+  shards: boolean;
 }) {
   const { bytes, total_bytes: totalBytes, files, total_files: totalFiles } = value;
   const countsOnly = totalBytes === 0 && totalFiles > 0;
@@ -201,7 +202,7 @@ function TransferProgress({ value, title, milliseconds, active }: {
   return <div className="space-y-2 rounded-lg bg-slate-950/[0.035] px-3 py-2.5">
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
       <span className="font-semibold text-slate-800">
-        {countsOnly ? `${files} of ${totalFiles} checks passed` :
+        {countsOnly ? `${files} of ${totalFiles} ${shards ? "shards read" : "checks passed"}` :
           formatBytes(bytes) + (totalBytes > 0 ? " of " + formatBytes(totalBytes) : " transferred")}
       </span>
       {percentage !== null && <span className="font-semibold text-slate-800">{percentage}%</span>}
@@ -231,16 +232,28 @@ function PhaseDetail({ detail }: { detail: string }) {
 
 function WorkerTimeline({ phases }: { phases: Phase[] }) {
   const active = phases.filter(phase => phase.status === "running").length;
+  const isEngineStep = (phase: Phase) => phase.key.startsWith("engine_") && phase.key.includes("/");
+  const stepsByEngine = new Map<string, Phase[]>();
+  for (const step of phases.filter(isEngineStep)) {
+    const engine = step.key.split("/")[0];
+    const steps = stepsByEngine.get(engine) ?? [];
+    steps.push(step);
+    stepsByEngine.set(engine, steps);
+  }
+  const timeline = phases.filter(phase => !isEngineStep(phase)).flatMap(phase => [
+    phase,
+    ...(stepsByEngine.get(phase.key) ?? []).sort((a, b) => a.started_at_ms - b.started_at_ms),
+  ]);
   return <Card title="Worker timeline" titleId="worker-timeline-title"
     action={active > 0 ? <Badge tone="active">{active === 1 ? "1 phase active" : active + " phases active"}</Badge> : undefined}>
     {phases.length === 0 ? <p className={muted}>This worker was recorded before phase tracking. Its events are available below.</p> :
       <ol aria-label="Worker phases in start order" className="relative space-y-3 before:absolute before:inset-y-4 before:left-[5px] before:w-px before:bg-slate-200">
-        {phases.map(phase => {
+        {timeline.map(phase => {
           const { label, tone, marker, surface } = phaseStyles[phase.status];
           const live = phase.status === "running";
           const start = new Date(phase.started_at_ms);
           const duration = live ? Math.max(phase.elapsed_ms, Date.now() - phase.started_at_ms) : phase.elapsed_ms;
-          return <li key={phase.key} className="relative pl-6 sm:pl-7">
+          return <li key={phase.key} className={"relative pl-6 sm:pl-7" + (isEngineStep(phase) ? " ml-3 sm:ml-5" : "")}>
             <span aria-hidden="true" className={"absolute left-0 top-[1.15rem] size-3 rounded-full border " + marker} />
             <div className={"space-y-2.5 rounded-lg border px-3 py-3 sm:px-4 " + surface}>
               <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
@@ -253,7 +266,7 @@ function WorkerTimeline({ phases }: { phases: Phase[] }) {
               </div>
               {phase.detail && <PhaseDetail detail={phase.detail} />}
               {phase.transfer && <TransferProgress value={phase.transfer} title={phase.title}
-                milliseconds={phase.elapsed_ms} active={live} />}
+                milliseconds={phase.elapsed_ms} active={live} shards={phase.key.endsWith("/shards")} />}
             </div>
           </li>;
         })}

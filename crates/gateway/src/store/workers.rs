@@ -438,10 +438,15 @@ fn now_ms() -> u64 {
 fn save_phase(db: &rusqlite::Connection, id: &str, update: &WorkerPhase) -> Result<()> {
     db.execute(
         "INSERT INTO spot_worker_phases(worker_id, key, started_at_ms, body) VALUES (?, ?, ?, ?)
-         ON CONFLICT(worker_id, key) DO UPDATE SET body=json_set(excluded.body, '$.transfer',
+         ON CONFLICT(worker_id, key) DO UPDATE SET
+           started_at_ms=CASE WHEN ?5 THEN excluded.started_at_ms ELSE spot_worker_phases.started_at_ms END,
+           body=json_set(excluded.body, '$.transfer',
              coalesce(json_extract(excluded.body, '$.transfer'), json_extract(spot_worker_phases.body, '$.transfer')))
          WHERE json_extract(spot_worker_phases.body, '$.status')='running'",
-        params![id, update.key, now_ms().saturating_sub(update.elapsed_ms) as i64, serde_json::to_string(update)?],
+        params![id, update.key, {
+            let now = now_ms();
+            update.measured_start_ms.map_or_else(|| now.saturating_sub(update.elapsed_ms), |start| start.min(now)) as i64
+        }, serde_json::to_string(update)?, update.measured_start_ms.is_some()],
     )?;
     Ok(())
 }
@@ -469,6 +474,7 @@ fn lifecycle(
             title: title.into(),
             status,
             elapsed_ms: started.map_or(0, |started| now_ms().saturating_sub(started as u64)),
+            measured_start_ms: None,
             detail: detail.map(str::to_owned),
             transfer: None,
         },

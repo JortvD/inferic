@@ -266,18 +266,13 @@ impl EngineDocker {
     }
 
     pub async fn logs(&self, container: &str) -> Option<String> {
-        let output = tokio::time::timeout(
-            std::time::Duration::from_secs(3),
-            self.command()
-                .args(["logs", "--tail", "24", container])
-                .output(),
-        )
-        .await
-        .ok()?
-        .ok()?;
-        if !output.status.success() {
-            return None;
-        }
+        let output = self
+            .log_output(
+                container,
+                &["--tail", "24"],
+                std::time::Duration::from_secs(3),
+            )
+            .await?;
         let mut bytes = output.stdout;
         bytes.extend(output.stderr);
         Some(
@@ -285,6 +280,40 @@ impl EngineDocker {
                 .trim()
                 .to_owned(),
         )
+    }
+
+    pub async fn startup_logs(&self, container: &str) -> Option<String> {
+        let log = self
+            .log_output(
+                container,
+                &["--timestamps", "--tail", "200"],
+                std::time::Duration::from_secs(1),
+            )
+            .await?;
+        let mut text = String::from_utf8_lossy(&log.stdout).into_owned();
+        text.push('\n');
+        text.push_str(&String::from_utf8_lossy(&log.stderr));
+        Some(text)
+    }
+
+    async fn log_output(
+        &self,
+        container: &str,
+        options: &[&str],
+        timeout: std::time::Duration,
+    ) -> Option<std::process::Output> {
+        let output = tokio::time::timeout(
+            timeout,
+            self.command()
+                .arg("logs")
+                .args(options)
+                .arg(container)
+                .output(),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        output.status.success().then_some(output)
     }
 
     pub async fn output<'a>(&self, args: impl AsRef<[&'a str]>) -> Result<String> {

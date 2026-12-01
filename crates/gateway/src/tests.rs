@@ -1080,6 +1080,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         title: key.into(),
         status,
         elapsed_ms: 1000,
+        measured_start_ms: None,
         detail: None,
         transfer,
     };
@@ -1101,9 +1102,9 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
     app.store
         .worker_phase(id, phase("model", Running, transfer(75)))
         .unwrap();
-    app.store
-        .worker_phase(id, phase("model", Failed, None))
-        .unwrap();
+    let mut measured_failure = phase("model", Failed, None);
+    measured_failure.measured_start_ms = Some(1234);
+    app.store.worker_phase(id, measured_failure).unwrap();
     app.store
         .worker_phase(id, phase("runtime", Done, transfer(100)))
         .unwrap();
@@ -1183,6 +1184,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         ]
     );
     assert_eq!(phases[2]["status"], "failed");
+    assert_eq!(phases[2]["started_at_ms"], 1234);
     assert_eq!(phases[2]["transfer"]["bytes"], 75);
     assert_eq!(phases[3]["status"], "done");
     assert_eq!(phases[4]["status"], "interrupted");

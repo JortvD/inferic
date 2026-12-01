@@ -26,6 +26,7 @@ pub(crate) struct App {
     pub(crate) store: Store,
     pub(crate) benchmark: Mutex<crate::benchmarks::Reservation>,
     pub(crate) metrics: LiveMetrics,
+    pub(crate) replay: crate::replay::ReplayHub,
     pub(crate) encryption_key: [u8; 32],
     pub(crate) origin: String,
     pub(crate) owner: Uuid,

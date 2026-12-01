@@ -77,6 +77,7 @@ pub(super) fn app(dir: &TestDir) -> Shared {
         store,
         benchmark: Mutex::default(),
         metrics: metrics::LiveMetrics::default(),
+        replay: crate::replay::ReplayHub::default(),
         encryption_key: [0; 32],
         origin: "https://inferic.example.test".into(),
         owner: Uuid::new_v4(),
@@ -2831,22 +2832,34 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         let SlotEvent::Connected(ready) = events.recv().await.unwrap() else { panic!("ready"); };
         app.ready.send_replace(Some(ready.clone()));
         let mut streams = Vec::new();
+        let mut first_response_id = None;
         for cursor in [2, 3] {
-            let response = router.clone().oneshot(request()).await.unwrap();
+            let mut post = request();
+            if cursor == 2 {
+                post.headers_mut().insert("inferic-resume", "true".parse().unwrap());
+            }
+            let response = router.clone().oneshot(post).await.unwrap();
+            if cursor == 2 {
+                first_response_id = Some(response.headers()["inferic-response-id"].to_str().unwrap().to_owned());
+            }
             let Command::Reliable { sequence, message } = command(&mut socket, |command| {
                 matches!(command, Command::Reliable { message, .. } if matches!(**message, Command::Infer { .. }))
             }).await else { panic!("reliable command"); };
             let Command::Infer { id, attempt: 1, .. } = *message else { panic!("dispatch"); };
             assert_eq!(sequence, cursor);
-            streams.push((id, response.into_body().into_data_stream()));
+            streams.push((id, Some(response.into_body().into_data_stream())));
         }
         report(&mut socket, Report::ControlAck { sequence: 2 }).await;
         frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
-        let first = streams[0].1.next().await.unwrap().unwrap();
+        let first = streams[0].1.as_mut().unwrap().next().await.unwrap().unwrap();
         assert_eq!(sse_data(&first)[0]["delta"], "first");
         socket.close(None).await.unwrap();
         assert!(matches!(events.recv().await, Some(SlotEvent::ControlDetached(_))));
         assert!(app.ready.borrow().is_none());
+        drop(streams[0].1.take());
+        let resumed = router.clone().oneshot(reconnect_request(first_response_id.as_deref().unwrap(), TOKEN, 1)).await.unwrap();
+        assert_eq!(resumed.status(), StatusCode::OK);
+        streams[0].1 = Some(resumed.into_body().into_data_stream());
         let wrong = connect(Uuid::new_v4()).await.unwrap_err();
         assert!(matches!(wrong, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403));
         let (mut socket, _) = connect(runner).await.unwrap();
@@ -2860,6 +2873,7 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         assert!(Arc::ptr_eq(&ready, &reconnected));
         app.ready.send_replace(Some(reconnected));
         for (index, (id, stream)) in streams.iter_mut().enumerate() {
+            let stream = stream.as_mut().unwrap();
             frame_reliable(&mut socket, index as u64 + 2, *id, if index == 0 { 1 } else { 0 },
                 json!({"type":"response.completed","response":{"id":"fixture"}})).await;
             let bytes = stream.next().await.unwrap().unwrap();
@@ -2869,4 +2883,154 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         }
         server.abort();
     }).await.unwrap();
+}
+
+fn reconnect_request(response: &str, key: &str, cursor: usize) -> Request<Body> {
+    Request::get(format!("/v1/responses/{response}/events"))
+        .header("authorization", format!("Bearer {key}"))
+        .header("last-event-id", cursor)
+        .body(Body::empty())
+        .unwrap()
+}
+
+#[tokio::test]
+async fn opted_in_client_replays_live_and_terminal_events_under_the_same_key() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = public_router(app.clone());
+    let (active, mut commands) = worker(&app);
+    let mut post = request();
+    post.headers_mut()
+        .insert("inferic-resume", "true".parse().unwrap());
+    let response = router.clone().oneshot(post).await.unwrap();
+    let response_id = response.headers()["inferic-response-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("dispatch");
+    };
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(reconnect_request(&response_id, TOKEN, 0))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    let (other, _) = create_inference_key(&app);
+    assert_eq!(
+        router
+            .clone()
+            .oneshot(reconnect_request(&response_id, &other, 0))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
+    let mut original = response.into_body().into_data_stream();
+    frame(&active, id, 0, None, vec![text_delta("first")]).await;
+    let first = original.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&first).contains("id: 1"));
+    assert_eq!(sse_data(&first)[0]["delta"], "first");
+    drop(original);
+    assert_eq!(app.demand.load(Ordering::Acquire), 1);
+
+    frame(&active, id, 1, None, vec![text_delta("missed")]).await;
+    let response = router
+        .clone()
+        .oneshot(reconnect_request(&response_id, TOKEN, 1))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut resumed = response.into_body().into_data_stream();
+    let missed = resumed.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&missed).contains("id: 2"));
+    assert_eq!(sse_data(&missed)[0]["delta"], "missed");
+    frame(
+        &active,
+        id,
+        2,
+        None,
+        vec![json!({"type":"response.completed","response":{"id":"fixture"}})],
+    )
+    .await;
+    let terminal = resumed.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&terminal).contains("id: 3"));
+    assert_eq!(sse_data(&terminal)[0]["response"]["id"], response_id);
+    assert!(resumed.next().await.is_none());
+    drop(resumed);
+
+    let response = router
+        .clone()
+        .oneshot(reconnect_request(&response_id, TOKEN, 2))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        to_bytes(response.into_body(), 8192).await.unwrap(),
+        terminal
+    );
+    let key_id = app
+        .store
+        .authenticate_api_key(TOKEN)
+        .unwrap()
+        .unwrap()
+        .parse()
+        .unwrap();
+    app.store.revoke_api_key(key_id, None).unwrap();
+    assert_eq!(
+        router
+            .oneshot(reconnect_request(&response_id, TOKEN, 2))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+fn create_inference_key(app: &Shared) -> (String, Uuid) {
+    let created = app
+        .store
+        .create_api_key("another client", None, None)
+        .unwrap()
+        .unwrap();
+    (created.key, created.id)
+}
+
+#[tokio::test(start_paused = true)]
+async fn detached_resume_lease_cancels_the_original_generation_on_expiry() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (active, mut commands) = worker(&app);
+    let router = public_router(app.clone());
+    let mut post = request();
+    post.headers_mut()
+        .insert("inferic-resume", "true".parse().unwrap());
+    let response = router.clone().oneshot(post).await.unwrap();
+    let response_id = response.headers()["inferic-response-id"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("dispatch");
+    };
+    drop(response);
+    tokio::time::advance(Duration::from_secs(119)).await;
+    assert_eq!(app.demand.load(Ordering::Acquire), 1);
+    assert!(commands.try_recv().is_err());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert!(
+        matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if id == cancelled)
+    );
+    assert!(Arc::ptr_eq(app.ready.borrow().as_ref().unwrap(), &active));
+    assert_eq!(
+        router
+            .oneshot(reconnect_request(&response_id, TOKEN, 0))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::NOT_FOUND
+    );
 }

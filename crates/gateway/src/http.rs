@@ -14,6 +14,7 @@ pub(crate) fn public_router(app: Shared) -> Router {
     Router::new()
         .route("/v1/models", get(responses::models))
         .route("/v1/responses", post(responses::responses))
+        .route("/v1/responses/{id}/events", get(responses::resume))
         .route("/worker/{id}/connect", get(worker::connect))
         .route("/worker/{id}/exit", post(worker::guest_exit))
         .route("/worker/{id}/files/{name}", get(worker::worker_file))

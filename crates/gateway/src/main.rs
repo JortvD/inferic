@@ -7,6 +7,7 @@ mod gpu_scores;
 mod http;
 mod journal;
 mod metrics;
+mod replay;
 mod request_timing;
 mod responses;
 mod runtime;
@@ -82,6 +83,7 @@ async fn main() -> Result<()> {
         store,
         benchmark: Mutex::default(),
         metrics: metrics::LiveMetrics::default(),
+        replay: replay::ReplayHub::default(),
         encryption_key,
         origin,
         owner,
@@ -115,6 +117,7 @@ async fn main() -> Result<()> {
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         loop {
             tick.tick().await;
+            expiration.replay.expire();
             if let Err(error) = expiration.store.expire() {
                 tracing::error!(%error, "request timing expiry failed");
             }

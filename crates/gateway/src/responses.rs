@@ -3,13 +3,14 @@ use crate::{
     capacity::Permit,
     http::{ApiError, api_error, internal},
     journal::Journal,
+    replay::{AttachError, EventStream, Replay},
     request_timing::{RequestTiming, ms, useful},
-    store::timelines::{TimelineEvent, TimelineKind, response_id},
+    store::timelines::{TimelineEvent, TimelineKind, parse_response_id, response_id},
     worker::{Worker, WorkerEvent},
 };
 use axum::{
     Json,
-    extract::{FromRequest, Request, State},
+    extract::{FromRequest, Path, Request, State},
     http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         IntoResponse, Response,
@@ -31,7 +32,19 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use uuid::Uuid;
 
-type Events = mpsc::Sender<Result<Event, Infallible>>;
+enum Events {
+    Legacy(mpsc::Sender<Result<Event, Infallible>>),
+    Replay(Replay),
+}
+
+impl Events {
+    async fn closed(&self) {
+        match self {
+            Self::Legacy(sender) => sender.closed().await,
+            Self::Replay(replay) => replay.closed().await,
+        }
+    }
+}
 const DEADLINE: Duration = Duration::from_secs(600);
 
 pub async fn models(
@@ -43,6 +56,44 @@ pub async fn models(
         json!({"object":"list","data":[{"id":"inferic","object":"model","created":0,
         "owned_by":"inferic","max_model_len":CONTEXT_LIMIT}]}),
     ))
+}
+
+pub async fn resume(
+    State(app): State<Shared>,
+    Path(response): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let key_id = authorize(&headers, &app)?;
+    let id = parse_response_id(&response)
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Response is unavailable"))?;
+    let cursor = headers
+        .get("last-event-id")
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid Last-Event-ID"))
+        })
+        .transpose()?
+        .unwrap_or_default();
+    let stream = app
+        .replay
+        .attach(id, &key_id, cursor)
+        .map_err(|error| match error {
+            AttachError::Missing => api_error(StatusCode::NOT_FOUND, "Response is unavailable"),
+            AttachError::Active => {
+                api_error(StatusCode::CONFLICT, "Response already has a subscriber")
+            }
+            AttachError::Gone => {
+                api_error(StatusCode::GONE, "Requested events are no longer buffered")
+            }
+            AttachError::Cursor => api_error(
+                StatusCode::BAD_REQUEST,
+                "Last-Event-ID is beyond the response",
+            ),
+        })?;
+    Ok(sse_response(id, stream))
 }
 
 pub async fn responses(State(app): State<Shared>, body: Request) -> Response {
@@ -82,6 +133,16 @@ fn admit(
             }
         },
     };
+    let resumable = match headers.get("inferic-resume").map(|value| value.to_str()) {
+        None | Some(Ok("false")) => false,
+        Some(Ok("true")) => true,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "Inferic-Resume must be true or false",
+            ));
+        }
+    };
     if app.paused.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -101,19 +162,45 @@ fn admit(
         )
     })?;
     let id = Uuid::new_v4();
-    if !app.store.admit_request(id, &key_id).map_err(internal)? {
-        return Err(invalid_key());
+    let (output, events): (Events, EventStream) = if resumable {
+        let (replay, stream) = app.replay.create(id, key_id.clone()).ok_or_else(|| {
+            api_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Inferic's response replay registry is full",
+            )
+        })?;
+        (Events::Replay(replay), stream)
+    } else {
+        let (sender, receiver) = mpsc::channel(64);
+        (
+            Events::Legacy(sender),
+            Box::pin(ReceiverStream::new(receiver)),
+        )
+    };
+    let allowed = app
+        .store
+        .admit_request(id, &key_id)
+        .map_err(internal)
+        .and_then(|allowed| allowed.then_some(()).ok_or_else(invalid_key));
+    if let Err(error) = allowed {
+        if let Events::Replay(replay) = &output {
+            replay.discard();
+        }
+        return Err(error);
     }
     request["store"] = json!(false);
-    let (sender, receiver) = mpsc::channel(64);
     let demand = Demand::new(app.clone(), id, permit, policy);
     drop(reservation);
     let admitted = Instant::now();
     let mut timing = RequestTiming::default();
     timing.body_read_ms = ms(body_read - ingress);
     timing.admission_ms = ms(admitted - body_read);
-    tokio::spawn(run(demand, id, request, sender, ingress, admitted, timing));
-    let stream = Sse::new(ReceiverStream::new(receiver)).keep_alive(
+    tokio::spawn(run(demand, id, request, output, ingress, admitted, timing));
+    Ok(sse_response(id, events))
+}
+
+fn sse_response(id: Uuid, events: EventStream) -> Response {
+    let stream = Sse::new(events).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(10))
             .text("inferic"),
@@ -127,7 +214,7 @@ fn admit(
         "inferic-response-id",
         HeaderValue::from_str(&response_id(id)).expect("response IDs are HTTP header values"),
     );
-    Ok(response)
+    response
 }
 
 fn authorize(headers: &HeaderMap, app: &Shared) -> Result<String, ApiError> {
@@ -391,7 +478,9 @@ async fn run(
         Ok(Err(error)) => tracing::error!(%error, "could not record request outcome"),
         Err(error) => tracing::error!(%error, "request outcome persistence task stopped"),
     }
-    drop(output);
+    if let Events::Replay(replay) = &output {
+        replay.finish();
+    }
 }
 
 async fn stream(
@@ -706,11 +795,16 @@ async fn wait_worker(
 
 async fn send(output: &Events, event: &Value) -> Option<Instant> {
     let kind = event["type"].as_str().unwrap_or("error");
-    let event = Event::default().event(kind).data(event.to_string());
-    let permit = output.reserve().await.ok()?;
-    let queued = Instant::now();
-    permit.send(Ok(event));
-    Some(queued)
+    let data = event.to_string();
+    match output {
+        Events::Legacy(sender) => {
+            let permit = sender.reserve().await.ok()?;
+            let queued = Instant::now();
+            permit.send(Ok(Event::default().event(kind).data(data)));
+            Some(queued)
+        }
+        Events::Replay(replay) => replay.publish(kind, data),
+    }
 }
 
 fn timeout() -> String {

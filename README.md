@@ -61,7 +61,30 @@ To add a provider, implement `Provider` and `ComputeProject` in a separate adapt
 - `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
 - The [live qualification checklist](deploy/qualification.md) covers the named tunnel, real Codex, and Nebius timing and cross-region recovery.
 
-The gateway and worker are Rust. The worker stages a [patch against vLLM 0.34.0](worker/vllm-checkpoints.patch) to expose token checkpoints and restore its Responses parser. A replacement reconstructs the prompt and saved output prefix, uses a compatible GPU checkpoint when available, and samples the remaining suffix. Continuation depends on the original client connection surviving. The cold-start and replacement targets are three minutes and one minute respectively, measured to model output.
+The gateway and worker are Rust. The worker stages a [patch against vLLM 0.34.0](worker/vllm-checkpoints.patch) to expose token checkpoints and restore its Responses parser. A replacement reconstructs the prompt and saved output prefix, uses a compatible GPU checkpoint when available, and samples the remaining suffix. Opted-in clients can reconnect to the same response using the gateway's SSE replay. The cold-start and replacement targets are three minutes and one minute respectively, measured to model output.
+
+### Reconnect an SSE client
+
+Send `Inferic-Resume: true` on the Responses POST. Save the `Inferic-Response-Id` header and the SSE `id:` from each fully received event. If the connection ends, use the same API key to attach to the same response.
+
+```bash
+curl -N -H "Authorization: Bearer ${INFERIC_API_KEY}" \
+  -H 'Content-Type: application/json' -H 'Inferic-Resume: true' \
+  -D inferic-headers.txt https://inferic.jortvd.com/v1/responses \
+  -d '{"model":"inferic","stream":true,"input":"List three uses for a notebook."}'
+```
+
+For example, after receiving all of event 4, reconnect with its cursor.
+
+```bash
+response_id=$(awk 'tolower($1) == "inferic-response-id:" {sub("\r$", "", $2); print $2}' inferic-headers.txt)
+curl -N -H "Authorization: Bearer ${INFERIC_API_KEY}" -H 'Last-Event-ID: 4' \
+  "https://inferic.jortvd.com/v1/responses/${response_id}/events"
+```
+
+The gateway keeps a detached turn running for up to two minutes and retains terminal events for ten minutes, within its replay buffer limits. The reconnect endpoint returns `409` while a subscriber is active, `410` if the cursor is older than the retained events, and `404` if the response is unavailable. Event IDs start at 1. Omit the cursor or use 0 to ask for the first event.
+
+### Checkpoint policy
 
 Set `Inferic-Checkpoint-Policy` to `auto`, `recompute`, or `import` on a Responses POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. The import override collects timing and cache reuse measurements for qualification. Failed or incompatible imports fall back to prefix recomputation.
 

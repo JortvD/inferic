@@ -19,7 +19,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(30);
+const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(60);
 
 pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(
@@ -308,6 +308,7 @@ fn open_slot(
         token,
         reports,
         connected: false,
+        generation: 0,
     });
     Ok((
         record,
@@ -543,6 +544,7 @@ async fn run_gpu(
             .unwrap_or_else(|| format!("{provider_name} rejected the launch"))
     );
     let mut allocated = false;
+    let mut reconnect_deadline = None;
     let mut ready = false;
     let mut idle_since = Instant::now();
     let mut poll = tokio::time::interval(Duration::from_secs(5));
@@ -560,6 +562,7 @@ async fn run_gpu(
                 Some(SlotEvent::Connected(worker)) => {
                     allocated = true;
                     ready = true;
+                    reconnect_deadline = None;
                     idle_since = Instant::now();
                     app.ready.send_replace(Some(worker));
                     record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
@@ -567,6 +570,15 @@ async fn run_gpu(
                 }
                 Some(SlotEvent::Preempting) => return Ok("preempting"),
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
+                Some(SlotEvent::StartupDetached(reason)) => {
+                    ready = false;
+                    reconnect_deadline = Some(Instant::now() + STARTUP_RECONNECT_GRACE);
+                    state(app, "reconnecting", Some(reason));
+                }
+                Some(SlotEvent::StartupAttached) => {
+                    reconnect_deadline = None;
+                    state(app, "booting", Some("Worker control connection restored".into()));
+                }
                 Some(SlotEvent::Disconnected(reason)) => {
                     let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id).await;
                     return Err(anyhow!(diagnostic.unwrap_or(reason)));
@@ -603,6 +615,15 @@ async fn run_gpu(
             ready || Instant::now() < boot_deadline,
             "worker did not become ready"
         );
+        if reconnect_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id).await;
+            return Err(anyhow!(diagnostic.unwrap_or_else(|| {
+                "Worker startup reconnect window expired".into()
+            })));
+        }
+        if app.paused.load(Ordering::Acquire) {
+            return Ok("Worker stopped by the operator");
+        }
         let demand = app.demand.load(Ordering::Acquire);
         if demand > 0 {
             idle_since = Instant::now();
@@ -626,7 +647,7 @@ fn idle_stop_reason(
     if paused {
         Some("Worker stopped by the operator")
     } else if !ready && idle >= STARTUP_RECONNECT_GRACE {
-        Some("No inference requests arrived during the 30-second startup reconnect window")
+        Some("No inference requests arrived during the 60-second startup reconnect window")
     } else if ready && idle >= limit {
         Some("Worker reached the idle timeout")
     } else {

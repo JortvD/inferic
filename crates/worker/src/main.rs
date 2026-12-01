@@ -1,4 +1,5 @@
 mod checkpoint;
+mod control;
 mod docker;
 mod engine;
 mod gpu_checkpoint;
@@ -9,11 +10,10 @@ mod storage;
 mod telemetry;
 
 use anyhow::{Context, Result, ensure};
-use futures::{SinkExt, StreamExt, TryStreamExt, stream};
+use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
     CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, GuestExit,
-    PendingFrame, Report, WORKER_COMMAND_LIMIT, WORKER_CONFIG_PATH, WorkerConfig as Config,
-    WorkerMode,
+    PendingFrame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
 use serde_json::Value;
 use std::{
@@ -27,10 +27,6 @@ use tokio::{
     sync::{Mutex, Notify, mpsc, watch},
     task::JoinHandle,
     time::{Instant, timeout_at},
-};
-use tokio_tungstenite::{
-    connect_async_with_config,
-    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 use uuid::Uuid;
 
@@ -57,27 +53,6 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     tracing::info!(worker_id = %config.id, model = %config.model, "connecting worker to gateway");
-    let address = format!(
-        "{}/worker/{}/connect",
-        config.origin.replacen("https://", "wss://", 1),
-        config.id
-    );
-    let mut request = address.into_client_request()?;
-    request
-        .headers_mut()
-        .insert("authorization", format!("Bearer {}", config.token).parse()?);
-    let socket_config = WebSocketConfig::default()
-        .max_message_size(Some(WORKER_COMMAND_LIMIT))
-        .max_frame_size(Some(WORKER_COMMAND_LIMIT));
-    let (socket, _) = tokio::time::timeout(
-        Duration::from_secs(30),
-        connect_async_with_config(request, Some(socket_config), false),
-    )
-    .await
-    .context("worker WebSocket connection timed out")?
-    .context("connect worker WebSocket")?;
-    tracing::info!("worker connected to gateway");
-    let (mut writer, mut reader) = socket.split();
     let (reports, mut outgoing) = mpsc::channel::<Report>(128);
     let (commands, incoming) = mpsc::channel::<Command>(16);
     let (notice, notified) = watch::channel(None);
@@ -86,90 +61,35 @@ async fn main() -> Result<()> {
         let reports = reports.clone();
         tokio::spawn(async move { resources::sample(&reports).await });
     }
+    let (attached, mut attachment) = watch::channel(false);
     let runner = async {
-        if let Err(error) = service(config, &reports, incoming, notified).await {
-            tracing::error!(error = %format_args!("{error:#}"), "worker failed");
-            let _ = reports
-                .send(Report::Failed {
-                    id: None,
-                    message: format!("{error:#}"),
-                    retryable: false,
-                })
-                .await;
-            return Err(error);
+        if !inference {
+            attachment.wait_for(|connected| *connected).await?;
         }
-        Ok(())
+        service(&config, &reports, incoming, notified).await
     };
-    let network = async {
-        let mut ping = tokio::time::interval(Duration::from_secs(15));
-        let mut last_read = tokio::time::Instant::now();
-        #[cfg(unix)]
-        let mut termination =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-        #[cfg(unix)]
-        let mut preempted = false;
-        loop {
-            tokio::select! {
-                _ = async {
-                    #[cfg(unix)]
-                    if !preempted {
-                        termination.recv().await;
-                        return;
-                    }
-                    std::future::pending::<()>().await;
-                } => {
-                    #[cfg(unix)]
-                    { preempted = true; }
-                    if !inference {
-                        break;
-                    }
-                    tracing::info!("received SIGTERM; starting shutdown handoff");
-                    let _ = notice.send(Some(Instant::now()));
-                    writer.send(Message::Text(serde_json::to_string(&Report::Preempting)?.into())).await?;
-                }
-                _ = ping.tick() => {
-                    ensure!(last_read.elapsed() < Duration::from_secs(35), "worker controller stopped responding");
-                    writer.send(Message::Ping(Default::default())).await?;
-                }
-                message = reader.next() => {
-                    last_read = tokio::time::Instant::now();
-                    match message.transpose()? {
-                        Some(Message::Text(message)) => commands.send(serde_json::from_str(&message)?).await?,
-                        Some(Message::Ping(_)) => writer.flush().await?,
-                        Some(Message::Close(_)) | None if inference => {
-                            anyhow::bail!("gateway WebSocket closed before worker handoff");
-                        }
-                        Some(Message::Close(_)) | None => break,
-                        _ => {}
-                    }
-                }
-                report = outgoing.recv() => {
-                    let Some(report) = report else { break; };
-                    let runner_failed_report = matches!(report, Report::Failed { id: None, .. });
-                    let handed_off = matches!(report, Report::Handoff { .. });
-                    writer.send(Message::Text(serde_json::to_string(&report)?.into())).await?;
-                    if runner_failed_report {
-                        anyhow::bail!("worker stopped after reporting a fatal service error");
-                    }
-                    if handed_off { break; }
-                }
-            }
-        }
-        Ok::<_, anyhow::Error>(())
-    };
-    tokio::pin!(runner);
-    tokio::pin!(network);
+    let network = control::run(&config, &commands, &mut outgoing, &notice, &attached);
+    tokio::pin!(runner, network);
     tokio::select! {
         result = &mut network => result,
         result = &mut runner => {
-            let network = network.await;
-            result.and(network)
+            if let Err(error) = &result {
+                tracing::error!(error = %format_args!("{error:#}"), "worker failed");
+                let report = Report::Failed {
+                    id: None,
+                    message: format!("{error:#}"),
+                    retryable: false,
+                };
+                let _ = reports.try_send(report);
+            }
+            let _ = tokio::time::timeout(Duration::from_secs(2), &mut network).await;
+            result
         }
     }
 }
 
 async fn service(
-    config: Config,
+    config: &Config,
     reports: &mpsc::Sender<Report>,
     mut commands: mpsc::Receiver<Command>,
     mut notice: watch::Receiver<Option<Instant>>,

@@ -532,6 +532,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
         token: "fixture".into(),
         reports: SlotReports::Inference(reports),
         connected: true,
+        generation: 0,
     });
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
     let Command::Infer { id, .. } = receive(&mut commands).await else {
@@ -550,7 +551,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
         events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     ));
-    assert_eq!(first.disconnect(), 0);
+    assert_eq!(first.disconnect(), (0, true));
     let (sender, _) = mpsc::unbounded_channel();
     assert!(!first.register(Uuid::new_v4(), sender));
     drop(response);
@@ -770,6 +771,7 @@ impl LoopbackWorker {
             token: TOKEN.into(),
             reports: SlotReports::Inference(reports),
             connected: false,
+            generation: 0,
         });
         let mut request = format!("ws://{address}/worker/{id}/connect")
             .into_client_request()
@@ -843,7 +845,7 @@ impl LoopbackWorker {
         self.socket.close(None).await.unwrap();
         assert!(matches!(
             self.events.recv().await,
-            Some(SlotEvent::Disconnected(_))
+            Some(SlotEvent::Disconnected(_) | SlotEvent::StartupDetached(_))
         ));
     }
 }
@@ -1115,6 +1117,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         token: "worker-fixture".into(),
         reports: SlotReports::Inference(reports),
         connected: true,
+        generation: 0,
     });
     let exit_report = |token: &str, status: &str| {
         Request::post(format!("/worker/{id}/exit"))
@@ -1310,6 +1313,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         token: "worker-fixture".into(),
         reports: SlotReports::Inference(reports),
         connected: true,
+        generation: 0,
     });
     let sampler = tokio::spawn(metrics::sample(app.clone()));
     tokio::task::yield_now().await;

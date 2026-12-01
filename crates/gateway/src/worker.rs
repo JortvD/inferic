@@ -35,6 +35,7 @@ pub(crate) struct Slot {
     pub(crate) token: String,
     pub(crate) reports: SlotReports,
     pub(crate) connected: bool,
+    pub(crate) generation: u64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -80,6 +81,8 @@ impl SlotReports {
 pub(crate) enum SlotEvent {
     Connected(Arc<Worker>),
     Disconnected(String),
+    StartupDetached(String),
+    StartupAttached,
     Preempting,
     Handoff(bool),
     Failed(String),
@@ -93,6 +96,7 @@ pub(crate) struct Worker {
 
 struct WorkerRequests {
     accepting: bool,
+    assigned: bool,
     pending: HashMap<Uuid, mpsc::UnboundedSender<WorkerEvent>>,
 }
 
@@ -103,6 +107,7 @@ impl Worker {
             send,
             requests: Mutex::new(WorkerRequests {
                 accepting: true,
+                assigned: false,
                 pending: HashMap::new(),
             }),
         }
@@ -113,6 +118,7 @@ impl Worker {
         if !requests.accepting {
             return false;
         }
+        requests.assigned = true;
         requests.pending.insert(id, sender);
         true
     }
@@ -125,12 +131,12 @@ impl Worker {
         self.requests.lock().unwrap().accepting = false;
     }
 
-    pub(crate) fn disconnect(&self) -> usize {
+    pub(crate) fn disconnect(&self) -> (usize, bool) {
         let mut requests = self.requests.lock().unwrap();
         requests.accepting = false;
         let count = requests.pending.len();
         requests.pending.clear();
-        count
+        (count, requests.assigned)
     }
 }
 
@@ -436,7 +442,7 @@ pub(crate) async fn guest_exit(
 }
 
 async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
-    let (events, staging) = {
+    let (events, staging, generation) = {
         let mut slot = app.slot.lock().unwrap();
         let Some(slot) = slot
             .as_mut()
@@ -445,7 +451,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             return;
         };
         slot.connected = true;
-        (slot.reports.clone(), slot.record.staging)
+        slot.generation += 1;
+        if slot.generation > 1
+            && let SlotReports::Inference(reports) = &slot.reports
+        {
+            let _ = reports.send(SlotEvent::StartupAttached);
+        }
+        (slot.reports.clone(), slot.record.staging, slot.generation)
     };
     let (send, mut commands) = mpsc::unbounded_channel();
     let worker = Arc::new(Worker::new(id, send));
@@ -494,6 +506,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             }
         }
     };
+    let mut preempting = false;
     let reader = async {
         loop {
             let message = match tokio::time::timeout(Duration::from_secs(35), source.next()).await {
@@ -597,6 +610,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
                         }
                         Report::Preempting if !staging => {
+                            preempting = true;
                             worker.stop_accepting();
                             app.checkpoint_keys
                                 .lock()
@@ -668,7 +682,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         _ = events.closed() => None,
     };
     app.metrics.worker_disconnected(id);
-    let pending = worker.disconnect();
+    let (pending, assigned) = worker.disconnect();
     {
         let mut registry = app.checkpoint_keys.lock().unwrap();
         if !registry.values().any(|state| state.snapshots.contains(&id))
@@ -678,7 +692,10 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         }
     }
     app.ready.send_if_modified(|ready| {
-        if ready.as_ref().is_some_and(|ready| ready.id == id) {
+        if ready
+            .as_ref()
+            .is_some_and(|ready| Arc::ptr_eq(ready, &worker))
+        {
             ready.take();
             true
         } else {
@@ -695,7 +712,22 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                 None,
             ));
         }
-        events.disconnected(reason);
+        let mut active = app.slot.lock().unwrap();
+        if let Some(slot) = active
+            .as_mut()
+            .filter(|slot| slot.record.id == id && slot.generation == generation)
+            && !staging
+            && !assigned
+            && !preempting
+        {
+            let SlotReports::Inference(reports) = &slot.reports else {
+                unreachable!()
+            };
+            slot.connected = false;
+            let _ = reports.send(SlotEvent::StartupDetached(reason));
+        } else {
+            events.disconnected(reason);
+        }
     }
 }
 

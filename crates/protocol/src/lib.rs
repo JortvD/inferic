@@ -116,6 +116,9 @@ pub enum Command {
     Cancel {
         id: Uuid,
     },
+    Completed {
+        id: Uuid,
+    },
     Consumed {
         id: Uuid,
         end: u64,

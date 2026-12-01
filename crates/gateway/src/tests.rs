@@ -632,6 +632,14 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     while let Some(event) = body.next().await {
         visible.extend(sse_data(&event.unwrap()));
     }
+    assert!(matches!(
+        receive(&mut second_commands).await,
+        Command::Consumed { .. }
+    ));
+    assert!(
+        matches!(receive(&mut second_commands).await, Command::Completed { id: completed } if completed == id)
+    );
+    assert!(!app.checkpoint_keys.lock().unwrap().contains_key(&id));
     assert_eq!(visible.len(), 6);
     assert_eq!(visible[1]["item"]["id"], visible[3]["item_id"]);
     assert_eq!(visible[1]["item"]["call_id"], visible[4]["item"]["call_id"]);

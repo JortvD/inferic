@@ -260,7 +260,7 @@ async fn service(
             Command::Infer { id, .. } => {
                 reports.send(Report::Draining { id }).await?;
             }
-            Command::Cancel { id } => {
+            Command::Cancel { id } | Command::Completed { id } => {
                 if let Some((task, _)) = tasks.0.remove(&id) {
                     task.abort();
                 }
@@ -371,7 +371,7 @@ impl Inference {
                 .last()
                 .is_some_and(|chunk| chunk.finish_reason.is_some());
             input["inferic_prefix"] = serde_json::to_value(prefix)?;
-            generate(
+            let (ordinal, frame) = generate(
                 &self.client,
                 &self.reports,
                 id,
@@ -380,40 +380,43 @@ impl Inference {
                 next,
                 &mut writer,
             )
-            .await
+            .await?;
+            let cached_tokens = frame.events.last().and_then(|terminal| {
+                terminal["response"]["usage"]["input_tokens_details"]["cached_tokens"].as_u64()
+            });
+            self.reports
+                .send(Report::Frame {
+                    id,
+                    ordinal,
+                    pending: PendingFrame { frame, bytes: 0 },
+                })
+                .await?;
+            if restoring_gpu && let Some(tokens) = cached_tokens {
+                report_phase(
+                    &self.reports,
+                    "resumed_prompt_cache",
+                    Duration::ZERO,
+                    None,
+                    Some(format!("{tokens} cached prompt tokens")),
+                )
+                .await;
+            }
+            // The gateway owns the outcome. Keep both checkpoint futures alive until
+            // it accepts the terminal event or cancels this attempt.
+            std::future::pending::<Result<()>>().await
         };
         let backup = async {
             if needs_backup {
-                let object = self
-                    .storage
-                    .put(id, &request)
-                    .await
-                    .context(checkpoint::Failure)?;
-                self.reports.send(Report::InputSaved { id, object }).await?;
+                match self.storage.put(id, &request).await {
+                    Ok(object) => self.reports.send(Report::InputSaved { id, object }).await?,
+                    Err(error) => {
+                        tracing::warn!(request = %id, %error, "input checkpoint was not saved")
+                    }
+                }
             }
             Ok::<_, anyhow::Error>(())
         };
-        let ((ordinal, frame), ()) = tokio::try_join!(stream, backup)?;
-        let cached_tokens = frame.events.last().and_then(|terminal| {
-            terminal["response"]["usage"]["input_tokens_details"]["cached_tokens"].as_u64()
-        });
-        self.reports
-            .send(Report::Frame {
-                id,
-                ordinal,
-                pending: PendingFrame { frame, bytes: 0 },
-            })
-            .await?;
-        if restoring_gpu && let Some(tokens) = cached_tokens {
-            report_phase(
-                &self.reports,
-                "resumed_prompt_cache",
-                Duration::ZERO,
-                None,
-                Some(format!("{tokens} cached prompt tokens")),
-            )
-            .await;
-        }
+        tokio::try_join!(stream, backup)?;
         Ok(())
     }
 
@@ -655,7 +658,6 @@ async fn generate(
                         "vLLM returned a response without token checkpoints"
                     );
                     events.push(event);
-                    writer.finish().await.context(checkpoint::Failure)?;
                     return Ok((
                         ordinal,
                         Frame {

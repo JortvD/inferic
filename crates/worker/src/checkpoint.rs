@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
+use futures::{StreamExt, stream};
 use inferic_protocol::{
     CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
     Report, WORKER_MESSAGE_LIMIT,
@@ -314,38 +315,62 @@ async fn upload(
     storage: Storage,
     reports: mpsc::Sender<Report>,
     id: Uuid,
-    mut queue: mpsc::Receiver<Entry>,
+    queue: mpsc::Receiver<Entry>,
 ) -> Result<()> {
-    while let Some(entry) = queue.recv().await {
-        let first = entry.ordinal;
-        let mut bytes = entry.pending.bytes;
-        let mut entries = vec![entry];
-        let deadline = Instant::now() + BATCH_DELAY;
-        while bytes < BATCH_BYTES {
-            let entry = tokio::select! {
-                biased;
-                _ = sleep_until(deadline) => None,
-                entry = queue.recv() => entry,
-            };
-            let Some(entry) = entry else { break };
-            ensure!(
-                entry.ordinal == first + entries.len() as u64,
-                "checkpoint batch gap"
-            );
-            bytes += entry.pending.bytes;
-            entries.push(entry);
-        }
-        let frames: Vec<_> = entries.iter().map(|entry| &entry.pending.frame).collect();
-        let object = storage.put(id, &frames).await?;
-        let batch = CheckpointBatch {
-            first,
-            end: first + frames.len() as u64,
-            object,
-        };
+    // Storage operations overlap, and results are emitted in ordinal order even
+    // if the second PUT finishes first. Every batch holds the same entry credits.
+    let batches = stream::unfold(queue, |mut queue| async move {
+        next_batch(&mut queue).await.map(|entries| (entries, queue))
+    });
+    futures::pin_mut!(batches);
+    let mut writes = batches
+        .map(|entries| {
+            let storage = &storage;
+            async move {
+                let first = entries[0].ordinal;
+                ensure!(
+                    entries
+                        .iter()
+                        .enumerate()
+                        .all(|(i, entry)| entry.ordinal == first + i as u64),
+                    "checkpoint batch gap"
+                );
+                let frames: Vec<_> = entries.iter().map(|entry| &entry.pending.frame).collect();
+                let object = storage.put(id, &frames).await?;
+                let batch = CheckpointBatch {
+                    first,
+                    end: first + frames.len() as u64,
+                    object,
+                };
+                Ok::<_, anyhow::Error>((batch, entries))
+            }
+        })
+        .buffered(2);
+    while let Some(result) = writes.next().await {
+        let (batch, entries) = result?;
         reports.send(Report::BatchSaved { id, batch }).await?;
         // Return credits after the gateway's acknowledgement is queued ahead of new frames.
+        drop(entries);
     }
     Ok(())
+}
+
+async fn next_batch(queue: &mut mpsc::Receiver<Entry>) -> Option<Vec<Entry>> {
+    let entry = queue.recv().await?;
+    let mut bytes = entry.pending.bytes;
+    let mut entries = vec![entry];
+    let deadline = Instant::now() + BATCH_DELAY;
+    while bytes < BATCH_BYTES {
+        let entry = tokio::select! {
+            biased;
+            _ = sleep_until(deadline) => None,
+            entry = queue.recv() => entry,
+        };
+        let Some(entry) = entry else { break };
+        bytes += entry.pending.bytes;
+        entries.push(entry);
+    }
+    Some(entries)
 }
 
 #[cfg(test)]

@@ -482,8 +482,14 @@ async fn stream(
                         "response.completed" | "response.incomplete" | "response.failed" | "error"
                     )
                 ) {
-                    timing.complete(ingress, queued, event);
                     attempt.finished = true;
+                    crate::worker::purge_checkpoints(app, id);
+                    let _ = attempt.worker.send.send(Command::Completed { id });
+                    timing.complete(ingress, queued, event);
+                    if let Some(begin) = recovery_started.take() {
+                        timing.recovery_ms = Some(ms(queued - begin));
+                        timing.recoveries += 1;
+                    }
                     return Ok(match event["type"].as_str() {
                         Some("response.completed") => "Completed",
                         Some("response.incomplete") => "Incomplete",

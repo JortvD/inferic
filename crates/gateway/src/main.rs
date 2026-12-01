@@ -11,6 +11,7 @@ mod request_timing;
 mod responses;
 mod runtime;
 mod store;
+mod warm_schedule;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -62,6 +63,10 @@ async fn main() -> Result<()> {
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
     let capacity: capacity::CapacitySettings = store.get(capacity::SETTING)?.unwrap_or_default();
     capacity.validate().map_err(anyhow::Error::msg)?;
+    let warm_schedule = store
+        .get::<warm_schedule::ScheduleSettings>(warm_schedule::SETTING)?
+        .unwrap_or_default()
+        .build()?;
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(900);
@@ -96,6 +101,7 @@ async fn main() -> Result<()> {
         checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
+        warm_schedule: Mutex::new(warm_schedule),
         status: Mutex::new(Dashboard {
             staging,
             ..Dashboard::default()

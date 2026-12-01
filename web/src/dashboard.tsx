@@ -40,7 +40,17 @@ export interface CapacitySettings {
   };
 }
 
+export interface WarmSchedule {
+  enabled: boolean;
+  timezone: string;
+  weekdays: number[];
+  start: string;
+  end: string;
+}
+
 export interface Status {
+  schedule: WarmSchedule;
+  schedule_status: { active: boolean; next_change_ms: number | null };
   gateway: string;
   current_worker: CurrentWorker | null;
   worker: {
@@ -206,6 +216,12 @@ function AdminDashboard({ gateway }: { gateway: string }) {
     </p>}
     {worker.detail && <p className={"mt-3 " + muted}>{worker.detail}</p>}
     {worker.retry_at_ms != null && <SpotRetry at={worker.retry_at_ms} />}
+    {status.schedule.enabled && <p className={"mt-1 " + muted}>
+      {status.paused ? "Warm schedule paused" : status.schedule_status.active ? "Warm window active" : "Outside warm hours"}
+      {!status.paused && status.schedule_status.next_change_ms != null &&
+        ` · ${status.schedule_status.active ? "Closes" : "Opens"} ${new Date(status.schedule_status.next_change_ms)
+          .toLocaleString(undefined, { timeZone: status.schedule.timezone, weekday: "short", hour: "numeric", minute: "2-digit", timeZoneName: "short" })}`}
+    </p>}
   </>;
 
   return <Page>

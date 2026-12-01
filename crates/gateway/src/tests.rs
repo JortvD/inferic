@@ -96,6 +96,7 @@ pub(super) fn app(dir: &TestDir) -> Shared {
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(900),
+        warm_schedule: Mutex::new(crate::warm_schedule::ScheduleSettings::default().build().unwrap()),
         status: Mutex::new(Dashboard::default()),
     })
 }

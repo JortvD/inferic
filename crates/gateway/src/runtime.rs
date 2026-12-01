@@ -219,7 +219,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         )?;
         app.checkpoints_ready.store(true, Ordering::Release);
     }
-    if app.demand.load(Ordering::Acquire) == 0 {
+    if !app.needs_worker() {
         if app.paused.load(Ordering::Acquire) {
             if app.draining.lock().unwrap().is_some() || app.store.cleanup_blocks_launch()? {
                 state(app, "cleaning_up", None);
@@ -257,7 +257,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
         while app.store.cleanup_blocks_launch()? {
-            if app.demand.load(Ordering::Acquire) == 0 {
+            if !app.needs_worker() {
                 return Ok(());
             }
             state(
@@ -270,7 +270,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 _ = sleep(Duration::from_secs(2)) => {}
             }
         }
-        if app.demand.load(Ordering::Acquire) == 0 {
+        if !app.needs_worker() {
             break;
         }
         let offer = &candidate.offer;
@@ -321,7 +321,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             return Ok(());
         }
     }
-    if launch_failed && app.demand.load(Ordering::Acquire) > 0 {
+    if launch_failed && app.needs_worker() {
         capacity_wait(app, "Eligible offers did not produce a ready worker");
     }
     Ok(())
@@ -368,7 +368,7 @@ async fn open_slot(
     // A settings save may finish during bootstrap preparation. Commit the launch
     // using the same installed-provider lock that the settings handler uses.
     let installed = app.installed.lock().await;
-    if !is_current(&installed, cloud) || app.demand.load(Ordering::Acquire) == 0 {
+    if !is_current(&installed, cloud) || !app.needs_worker() {
         return Ok(None);
     }
     let capacity = app.capacity.lock().unwrap().worker;
@@ -807,7 +807,7 @@ async fn run_gpu(
         let demand = app.demand.load(Ordering::Acquire);
         let reason = if demand == 0 && app.paused.load(Ordering::Acquire) {
             Some("Worker released after gateway pause")
-        } else if demand > 0 || reservation.current.is_some() {
+        } else if demand > 0 || reservation.current.is_some() || app.scheduled_worker() {
             idle_since = Instant::now();
             None
         } else {

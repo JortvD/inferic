@@ -101,6 +101,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/placement", get(placement).post(save_placement))
         .route("/api/worker/settings", post(settings))
+        .route("/api/worker/schedule", post(save_warm_schedule))
         .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/workers", get(workers))
@@ -275,7 +276,16 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
             app.demand.load(Ordering::Relaxed),
         )
     };
+    let (schedule, schedule_status) = {
+        let schedule = app.warm_schedule.lock().unwrap();
+        (
+            schedule.settings.clone(),
+            schedule.status(jiff::Timestamp::now()),
+        )
+    };
     Ok(Json(json!({
+        "schedule": schedule,
+        "schedule_status": schedule_status,
         "gateway": format!("{}/v1", app.origin),
         "current_worker": current_worker(&app)?,
         "worker": worker,
@@ -633,6 +643,24 @@ async fn settings(
         .put("idle_secs", &value.idle_seconds)
         .map_err(internal)?;
     *app.idle_secs.lock().unwrap() = value.idle_seconds;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_warm_schedule(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<crate::warm_schedule::ScheduleSettings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let schedule = settings
+        .build()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let mut current = app.warm_schedule.lock().unwrap();
+    app.store
+        .put(crate::warm_schedule::SETTING, &schedule.settings)
+        .map_err(internal)?;
+    *current = schedule;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

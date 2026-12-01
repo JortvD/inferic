@@ -19,6 +19,7 @@ inferic-artifacts.workspace = true
 inferic-installer.workspace = true
 inferic-protocol.workspace = true
 inferic-provider.workspace = true
+jiff = { version = "0.2.46", default-features = false, features = ["tzdb-zoneinfo", "tzdb-concatenated"] }
 libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true

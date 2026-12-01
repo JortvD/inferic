@@ -16,7 +16,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{Notify, watch};
 use uuid::Uuid;
@@ -45,10 +45,24 @@ pub(crate) struct App {
     pub(crate) checkpoints_ready: AtomicBool,
     pub(crate) staging_requested: AtomicBool,
     pub(crate) idle_secs: Mutex<u64>,
+    pub(crate) warm_schedule: Mutex<crate::warm_schedule::Schedule>,
     pub(crate) status: Mutex<Dashboard>,
 }
 
 impl App {
+    pub(crate) fn scheduled_worker(&self) -> bool {
+        self.scheduled_worker_at(jiff::Timestamp::now())
+    }
+
+    fn scheduled_worker_at(&self, now: jiff::Timestamp) -> bool {
+        !self.paused.load(Ordering::Acquire)
+            && self.warm_schedule.lock().unwrap().status(now).active
+    }
+
+    pub(crate) fn needs_worker(&self) -> bool {
+        self.demand.load(Ordering::Acquire) > 0 || self.scheduled_worker()
+    }
+
     pub(crate) fn current_worker_id(&self) -> Option<Uuid> {
         let slot_id = |slot: &Mutex<Option<Slot>>| {
             slot.lock()
@@ -282,6 +296,33 @@ mod tests {
         assert_eq!(status.phases[0].transfer.unwrap().reused_bytes, 42);
         assert!(status.phases[1].finished_at.is_some());
         assert!(!status.phases[1].failed);
+    }
+
+    #[test]
+    fn manual_pause_overrides_warm_schedule() {
+        let dir = crate::tests::TestDir::new();
+        let app = crate::tests::app(&dir);
+        let settings: crate::warm_schedule::ScheduleSettings = serde_json::from_value(
+            serde_json::json!({"enabled":true, "timezone":"Europe/Amsterdam",
+                "weekdays":[1,2,3,4,5], "start":"08:00", "end":"18:00"}),
+        )
+        .unwrap();
+        app.store
+            .put(crate::warm_schedule::SETTING, &settings)
+            .unwrap();
+        *app.warm_schedule.lock().unwrap() = app
+            .store
+            .get::<crate::warm_schedule::ScheduleSettings>(crate::warm_schedule::SETTING)
+            .unwrap()
+            .unwrap()
+            .build()
+            .unwrap();
+        let monday = "2026-03-30T06:00:00Z".parse().unwrap();
+        assert!(app.scheduled_worker_at(monday));
+        app.paused.store(true, Ordering::Release);
+        assert!(!app.scheduled_worker_at(monday));
+        app.demand.store(1, Ordering::Release);
+        assert!(app.needs_worker());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { useStatus, type CapacitySettings } from "./dashboard";
+import { useStatus, type CapacitySettings, type WarmSchedule } from "./dashboard";
 import { NebiusSetup } from "./nebius";
 import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
 
@@ -83,9 +83,46 @@ export function WorkerSettings() {
         <Button type="submit" disabled={working}>Save GPU scores</Button>
       </form>
     </Card>
+    <WarmScheduleForm schedule={status.schedule} working={working} save={settings => void act("/api/worker/schedule", settings)} />
     <CapacityForm capacity={status.capacity} working={working} save={settings => void act("/api/worker/capacity", settings)} />
     <PlacementSettings configured={status.configured} />
   </>;
+}
+
+function WarmScheduleForm({ schedule, working, save }: {
+  schedule: WarmSchedule;
+  working: boolean;
+  save: (schedule: WarmSchedule) => void;
+}) {
+  const weekdays = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+  return <Card title="Warm schedule">
+    <form className="space-y-4" key={JSON.stringify(schedule)} onSubmit={event => {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      save({
+        enabled: values.has("enabled"),
+        timezone: String(values.get("timezone")).trim(),
+        weekdays: values.getAll("day").map(Number),
+        start: String(values.get("start")),
+        end: String(values.get("end")),
+      });
+    }}>
+      <label className="flex items-center gap-2 text-sm"><input type="checkbox" name="enabled"
+        defaultChecked={schedule.enabled} /> Keep one spot worker warm on a schedule</label>
+      <div className="grid gap-3 sm:grid-cols-3">
+        <Field label="Timezone"><Input name="timezone" defaultValue={schedule.timezone} required /></Field>
+        <Field label="Start"><Input type="time" name="start" defaultValue={schedule.start} required /></Field>
+        <Field label="End"><Input type="time" name="end" defaultValue={schedule.end} required /></Field>
+      </div>
+      <fieldset className="flex flex-wrap gap-3">
+        <legend className="mb-1 text-sm font-medium">Days</legend>
+        {weekdays.map((day, i) => <label className="flex items-center gap-1.5 text-sm" key={day}>
+          <input type="checkbox" name="day" value={i + 1} defaultChecked={schedule.weekdays.includes(i + 1)} />{day}
+        </label>)}
+      </fieldset>
+      <Button type="submit" disabled={working}>Save warm schedule</Button>
+    </form>
+  </Card>;
 }
 
 function CapacityForm({ capacity, working, save }: {

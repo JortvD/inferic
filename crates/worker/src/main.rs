@@ -1,3 +1,4 @@
+mod benchmark;
 mod checkpoint;
 mod control;
 mod docker;
@@ -176,15 +177,19 @@ async fn service(
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
-    let engine_exit = engine::wait_for_exit(&engine.docker);
+    let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
-    tokio::pin!(engine_exit, reclaim);
+    tokio::pin!(reclaim);
     let mut reclaim_pending = true;
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
         let command = tokio::select! {
             error = &mut engine_exit => return Err(error),
-            _ = &mut reclaim, if reclaim_pending => { reclaim_pending = false; continue; }
+            _ = &mut reclaim, if reclaim_pending => {
+                reclaim_pending = false;
+                reports.send(Report::BenchmarkAvailable).await?;
+                continue;
+            }
             command = commands.recv() => match command {
                 Some(command) => command,
                 None => return Ok(()),
@@ -231,6 +236,56 @@ async fn service(
             }
         };
         match command {
+            Command::BenchmarkStart { id, mode }
+                if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
+            {
+                drop(engine_exit);
+                benchmark::service(
+                    id,
+                    mode,
+                    config,
+                    &engine,
+                    &storage,
+                    reports,
+                    &mut commands,
+                    &mut notice,
+                )
+                .await?;
+                outgoing = *notice.borrow_and_update();
+                if outgoing.is_some() {
+                    reports.send(Report::Handoff { gpu: None }).await?;
+                    return Ok(());
+                }
+                engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
+            }
+            Command::BenchmarkStart { id, .. } => {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                reports
+                    .send(Report::Benchmark {
+                        id,
+                        event: inferic_protocol::benchmark::Event {
+                            sequence: 1,
+                            utc_ms: now,
+                            offset_ms: 0,
+                            candidate: None,
+                            phase: "prepare".into(),
+                            evidence: inferic_protocol::benchmark::Evidence::Terminal(
+                                inferic_protocol::benchmark::Terminal {
+                                    status: inferic_protocol::benchmark::Status::Failed,
+                                    restored: true,
+                                    reason: Some(
+                                        "Worker lost benchmark eligibility before launch".into(),
+                                    ),
+                                },
+                            ),
+                        },
+                    })
+                    .await?;
+            }
+            Command::BenchmarkAck { .. } | Command::BenchmarkCancel { .. } => {}
             Command::Infer {
                 id,
                 request,

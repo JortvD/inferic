@@ -257,7 +257,12 @@ mod tests {
         assert!(resolve("mtp_adaptive", baseline, Some(1)).is_none());
         let adaptive = resolve("mtp_adaptive", baseline, Some(3)).unwrap();
         assert_eq!(adaptive.speculation, Speculation::Adaptive(3));
-        assert!(adaptive.flags().iter().any(|argument| argument.contains(""rejection_sample_method":"standard"")));
+        assert!(
+            adaptive
+                .flags()
+                .iter()
+                .any(|argument| argument.contains(r#""rejection_sample_method":"standard""#))
+        );
         assert!(resolve("--enforce-eager", baseline, None).is_none());
     }
 }

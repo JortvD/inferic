@@ -1,3 +1,4 @@
+pub(crate) mod benchmarks;
 mod keys;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage};
@@ -55,6 +56,7 @@ impl Store {
         ",
         )?;
         db.execute_batch(workers::SCHEMA)?;
+        db.execute_batch(benchmarks::SCHEMA)?;
         let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upgrade.execute_batch(keys::SCHEMA)?;
         let key_column: bool = upgrade.query_row(
@@ -107,6 +109,11 @@ impl Store {
         tx.execute(
             "UPDATE request_timings SET outcome='Gateway restarted' WHERE outcome IS NULL",
             [],
+        )?;
+        tx.execute(
+            "UPDATE benchmark_runs SET status='interrupted', reason='Gateway restarted', ended_ms=?
+             WHERE ended_ms IS NULL",
+            [benchmarks::utc_ms()],
         )?;
         tx.commit()?;
         Ok(Self(Mutex::new(db)))

@@ -267,6 +267,30 @@ impl Engine {
         Ok(missing.len())
     }
 
+    pub async fn check_serving(
+        &self,
+        context: u32,
+        reports: &mpsc::Sender<Report>,
+        client: &Client,
+    ) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let info: Value = client
+                .get(format!("http://127.0.0.1:{PORT}/v1/models"))
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            ensure!(
+                info["data"][0]["max_model_len"] == context,
+                "serving context limit changed"
+            );
+            readiness_checks(reports, "benchmark_serving", client).await
+        })
+        .await
+        .context("serving readiness safety timeout")?
+    }
+
     pub async fn restart(
         &self,
         config: &Config,
@@ -739,6 +763,8 @@ async fn start_engine(
         "HF_HUB_OFFLINE=1",
         "-e",
         "VLLM_NO_USAGE_STATS=1",
+        "-e",
+        "VLLM_LOG_STATS_INTERVAL=2",
         "-e",
         "VLLM_USE_DEEP_GEMM=0",
         "-v",

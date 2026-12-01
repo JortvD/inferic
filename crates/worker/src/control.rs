@@ -24,6 +24,7 @@ pub(super) async fn run(
     let inference = config.mode == WorkerMode::Infer;
     let mut phases: Vec<inferic_protocol::WorkerPhase> = Vec::new();
     let mut ready = None;
+    let mut benchmark_available = false;
     let mut resources = None;
     let mut assigned = false;
     let mut artifacts_sent = false;
@@ -49,7 +50,7 @@ pub(super) async fn run(
                     if let Report::Failed { id: None, message, .. } = report {
                         anyhow::bail!("{message}");
                     }
-                    remember_startup(report, &mut phases, &mut ready, &mut resources);
+                    remember_startup(report, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
                 }
                 _ = async {
                     #[cfg(unix)]
@@ -67,6 +68,9 @@ pub(super) async fn run(
             }
             if let Some(sample) = resources {
                 send_report(&mut connected, &Report::Resources { sample }).await?;
+            }
+            if benchmark_available {
+                send_report(&mut connected, &Report::BenchmarkAvailable).await?;
             }
             if let Some(context) = ready {
                 send_report(&mut connected, &Report::Ready { context }).await?;
@@ -103,7 +107,7 @@ pub(super) async fn run(
                                     if artifacts_sent { continue; }
                                     artifacts_sent = true;
                                 }
-                                if matches!(command, Command::Infer { .. }) {
+                                if matches!(command, Command::Infer { .. } | Command::BenchmarkStart { .. }) {
                                     assigned = true;
                                     phases.clear();
                                 }
@@ -120,7 +124,7 @@ pub(super) async fn run(
                         let stop = matches!(report, Report::Handoff { .. } | Report::Failed { id: None, .. });
                         if inference && !assigned {
                             if let Some(snapshot) = startup_snapshot(&report) {
-                                remember_startup(snapshot, &mut phases, &mut ready, &mut resources);
+                                remember_startup(snapshot, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
                             }
                         }
                         send_report(&mut connected, &report).await?;
@@ -197,6 +201,7 @@ fn startup_snapshot(report: &Report) -> Option<Report> {
         }),
         Report::Resources { sample } => Some(Report::Resources { sample: *sample }),
         Report::Ready { context } => Some(Report::Ready { context: *context }),
+        Report::BenchmarkAvailable => Some(Report::BenchmarkAvailable),
         _ => None,
     }
 }
@@ -206,9 +211,11 @@ fn remember_startup(
     phases: &mut Vec<inferic_protocol::WorkerPhase>,
     ready: &mut Option<u32>,
     resources: &mut Option<inferic_protocol::WorkerResources>,
+    benchmark_available: &mut bool,
 ) {
     match report {
         Report::Ready { context } => *ready = Some(context),
+        Report::BenchmarkAvailable => *benchmark_available = true,
         Report::Resources { sample } => *resources = Some(sample),
         Report::WorkerPhase { update } => {
             if let Some(previous) = phases.iter_mut().find(|phase| phase.key == update.key) {

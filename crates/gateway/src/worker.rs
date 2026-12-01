@@ -24,7 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::sync::mpsc;
@@ -92,6 +95,7 @@ pub(crate) struct Worker {
     pub(crate) id: Uuid,
     pub(crate) send: mpsc::UnboundedSender<Command>,
     requests: Mutex<WorkerRequests>,
+    pub(crate) benchmark_available: AtomicBool,
 }
 
 struct WorkerRequests {
@@ -105,11 +109,19 @@ impl Worker {
         Self {
             id,
             send,
+            benchmark_available: AtomicBool::new(false),
             requests: Mutex::new(WorkerRequests {
                 accepting: true,
                 assigned: false,
                 pending: HashMap::new(),
             }),
+        }
+    }
+
+    pub(crate) fn benchmark_eligible(&self) -> bool {
+        self.benchmark_available.load(Ordering::Acquire) && !self.send.is_closed() && {
+            let requests = self.requests.lock().unwrap();
+            requests.accepting && requests.pending.is_empty()
         }
     }
 
@@ -552,8 +564,21 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         return Some("Worker sent an invalid WebSocket report".into());
                     };
                     match report {
+                        Report::BenchmarkAvailable if !staging => {
+                            worker.benchmark_available.store(true, Ordering::Release);
+                        }
+                        Report::Benchmark { id, event } if !staging => {
+                            crate::benchmarks::report(&app, &worker, id, event).await;
+                        }
                         Report::Resources { sample } if !staging => {
-                            app.metrics.worker_sample(id, sample);
+                            let reservation = app.benchmark.lock().unwrap();
+                            if !reservation
+                                .current
+                                .as_ref()
+                                .is_some_and(|(_, worker)| worker.id == id)
+                            {
+                                app.metrics.worker_sample(id, sample);
+                            }
                         }
                         Report::Ready { context } => {
                             if let SlotReports::Inference(reports) = &events
@@ -729,6 +754,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
     };
     app.metrics.worker_disconnected(id);
     let (pending, assigned) = worker.disconnect();
+    crate::benchmarks::worker_lost(
+        &app,
+        id,
+        if preempting {
+            "Provider preemption"
+        } else {
+            "Worker control connection lost"
+        },
+    );
+
     {
         let mut registry = app.checkpoint_keys.lock().unwrap();
         if !registry.values().any(|state| state.snapshots.contains(&id))

@@ -82,6 +82,7 @@ def emit_profile(worker):
     spec = getattr(runner, "speculative_config", None)
     payload = {
         "graph_mode": getattr(graph_mode, "name", None),
+        "compile_mode": getattr(config.compilation_config.mode, "name", None),
         "capture_token_counts": sorted(manager.captured_token_counts()) if manager else [],
         "attention_backends": sorted({group.backend.__name__
                                       for groups_per_cache in (groups or ())

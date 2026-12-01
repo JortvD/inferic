@@ -1,5 +1,7 @@
 //! Types shared by the gateway and the Linux worker.
 
+pub mod benchmark;
+
 use inferic_artifacts::Manifest;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -105,6 +107,17 @@ pub struct CheckpointAccess {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
+    BenchmarkStart {
+        id: Uuid,
+        mode: benchmark::Mode,
+    },
+    BenchmarkCancel {
+        id: Uuid,
+    },
+    BenchmarkAck {
+        id: Uuid,
+        sequence: u64,
+    },
     Infer {
         id: Uuid,
         request: Option<Value>,
@@ -215,6 +228,11 @@ pub struct GuestExit {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
+    BenchmarkAvailable,
+    Benchmark {
+        id: Uuid,
+        event: benchmark::Event,
+    },
     Resources {
         sample: WorkerResources,
     },

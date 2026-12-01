@@ -284,6 +284,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             Ok(reason) => (*reason).to_owned(),
             Err(error) => format!("{error:#}"),
         };
+        crate::benchmarks::worker_lost(app, record.id, &outcome);
         enqueue_cleanup(app, &record, &outcome, result.is_err())?;
         if let Err(error) = result {
             record_attempt(app, &placement, error.to_string());
@@ -827,8 +828,12 @@ async fn run_gpu(
         if app.paused.load(Ordering::Acquire) {
             return Ok("Worker stopped by the operator");
         }
+        let reservation = app.benchmark.lock().unwrap();
+        if let Some(released) = reservation.idle_since {
+            idle_since = idle_since.max(released);
+        }
         let demand = app.demand.load(Ordering::Acquire);
-        if demand > 0 {
+        if demand > 0 || reservation.current.is_some() {
             idle_since = Instant::now();
         } else if let Some(reason) = idle_stop_reason(
             ready,
@@ -836,6 +841,9 @@ async fn run_gpu(
             idle_since.elapsed(),
             Duration::from_secs(*app.idle_secs.lock().unwrap()),
         ) {
+            if let Some(worker) = app.ready.borrow().as_ref() {
+                worker.stop_accepting();
+            }
             return Ok(reason);
         }
     }

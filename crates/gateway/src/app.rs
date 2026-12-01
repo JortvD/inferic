@@ -20,6 +20,7 @@ use uuid::Uuid;
 pub(crate) type Shared = Arc<App>;
 pub(crate) struct App {
     pub(crate) store: Store,
+    pub(crate) benchmark: Mutex<crate::benchmarks::Reservation>,
     pub(crate) metrics: LiveMetrics,
     pub(crate) encryption_key: [u8; 32],
     pub(crate) origin: String,

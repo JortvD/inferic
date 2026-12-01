@@ -36,6 +36,18 @@ fn dashboard_routes(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
+        .route(
+            "/api/benchmarks",
+            get(crate::benchmarks::list).post(crate::benchmarks::start),
+        )
+        .route(
+            "/api/benchmarks/{id}/cancel",
+            post(crate::benchmarks::cancel),
+        )
+        .route(
+            "/api/benchmarks/{id}/events",
+            get(crate::benchmarks::events),
+        )
         .route("/api/keys", get(api_keys).post(create_api_key))
         .route("/api/keys/{id}", post(edit_api_key))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
@@ -307,7 +319,7 @@ async fn admin_loopback(request: axum::extract::Request, next: axum::middleware:
     next.run(request).await
 }
 
-fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
+pub(crate) fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {
     if let Some(origin) = headers.get("origin").and_then(|value| value.to_str().ok()) {
         let host = headers.get("host").and_then(|value| value.to_str().ok());
         if origin

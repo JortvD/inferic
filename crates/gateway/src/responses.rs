@@ -61,6 +61,10 @@ fn admit(
     body_read: Instant,
 ) -> Result<Response, ApiError> {
     let key_id = authorize(&headers, &app)?;
+    let reservation = app.benchmark.lock().unwrap();
+    if let Some((id, _)) = &reservation.current {
+        return Ok(crate::benchmarks::rejection(&app, *id));
+    }
     validate(&request)?;
     if app.paused.load(Ordering::Acquire) || app.manifest.lock().unwrap().is_none() {
         return Err(api_error(
@@ -80,7 +84,8 @@ fn admit(
     }
     request["store"] = json!(false);
     let (sender, receiver) = mpsc::channel(64);
-    let demand = Demand::new(app, id, permit);
+    let demand = Demand::new(app.clone(), id, permit);
+    drop(reservation);
     let admitted = Instant::now();
     let mut timing = RequestTiming::default();
     timing.body_read_ms = ms(body_read - ingress);

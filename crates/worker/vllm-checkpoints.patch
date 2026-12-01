@@ -20,7 +20,29 @@
  from vllm.parser import Parser, ParserManager
  from vllm.renderers import TokenizeParams
  from vllm.renderers.chat_utils import (
-@@ -531,6 +532,7 @@
+@@ -377,10 +378,12 @@
+         lora_request = self._maybe_get_adapters(request)
+         model_name = self.models.model_name(lora_request)
+
++        inferic_render_start = time.monotonic()
+         render_result = await self._render_resolved_response_inputs(
+             request,
+             prev_response,
+         )
++        inferic_render_ms = (time.monotonic() - inferic_render_start) * 1000
+         if isinstance(render_result, ErrorResponse):
+             return render_result
+         messages = render_result.messages
+@@ -490,6 +493,8 @@
+                         response_parser=response_parser,
+                     )
+
++            context._inferic_render_ms = inferic_render_ms
++
+             reasoning_parser_kwargs = None
+             if (
+                 context.response_parser is not None
+@@ -531,6 +536,7 @@
                  reasoning_parser_kwargs=reasoning_parser_kwargs,
                  reasoning_ended=True if request._grammar_from_parser else None,
                  max_tool_calls=request.max_tool_calls,
@@ -28,7 +50,7 @@
              )
              generators.append(generator)
  
-@@ -655,7 +657,38 @@
+@@ -655,7 +661,38 @@
          reasoning_parser_kwargs: dict[str, Any] | None = None,
          reasoning_ended: bool | None = None,
          max_tool_calls: int | None = None,
@@ -67,7 +89,7 @@
          max_model_len = self.model_config.max_model_len
          cache_salt = cast(str | None, engine_input.get("cache_salt"))
  
-@@ -687,6 +720,9 @@
+@@ -687,6 +724,9 @@
              )
  
              async for res in generator:
@@ -77,11 +99,11 @@
                  context.request_metrics = res.metrics
                  context.append_output(res)
                  # NOTE(woosuk): The stop condition is handled by the engine.
-@@ -1254,6 +1290,16 @@
+@@ -1254,6 +1294,17 @@
              finish_reason = output.finish_reason
              delta_text = output.text
              delta_token_ids = as_list(output.token_ids)
-+            metrics = ctx.request_metrics
++            metrics = getattr(ctx, "request_metrics", None)
 +            queued = getattr(metrics, "queued_ts", 0)
 +            scheduled = getattr(metrics, "scheduled_ts", 0)
 +            first_token = getattr(metrics, "first_token_ts", 0)
@@ -89,12 +111,13 @@
 +            checkpoint = InfericCheckpoint(
 +                tokens=delta_token_ids, text=delta_text,
 +                finish_reason=output.finish_reason, stop_reason=output.stop_reason, **timing,
++                render_ms=getattr(ctx, "_inferic_render_ms", None),
 +            )
 +            replaying = getattr(ctx, "_inferic_replaying", False)
  
              if ctx.response_parser:
                  delta_message = ctx.response_parser.parse_delta(
-@@ -1267,6 +1313,8 @@
+@@ -1267,6 +1318,8 @@
                  delta_message = DeltaMessage(content=output.text)
  
              if not delta_message:
@@ -103,7 +126,7 @@
                  continue
              delta_message = maybe_filter_parallel_tool_calls(delta_message, request)
  
-@@ -1277,13 +1325,19 @@
+@@ -1277,13 +1330,19 @@
  
                  if processor.needs_transition(target_state, tool_call):
                      for event in processor.close_current():
@@ -128,7 +151,7 @@
  
 --- /dev/null
 +++ b/entrypoints/openai/responses/inferic_checkpoint.py
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +from pydantic import BaseModel
 +
 +class InfericCheckpoint(BaseModel):
@@ -137,6 +160,7 @@
 +    text: str
 +    finish_reason: str | None
 +    stop_reason: int | str | None
++    render_ms: float | None = None
 +    queue_ms: float | None = None
 +    prefill_ms: float | None = None
 +

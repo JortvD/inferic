@@ -74,6 +74,7 @@ pub(super) fn app(dir: &TestDir) -> Shared {
     store.seed_api_key(TOKEN, None).unwrap();
     Arc::new(App {
         store,
+        benchmark: Mutex::default(),
         metrics: metrics::LiveMetrics::default(),
         encryption_key: [0; 32],
         origin: "https://inferic.example.test".into(),
@@ -1505,4 +1506,233 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert!(points.last().unwrap()["worker"].is_null());
     sampler.abort();
+}
+
+fn benchmark_start(mode: &str) -> Request<Body> {
+    Request::post("/api/benchmarks")
+        .header("host", "127.0.0.1:8781")
+        .header("content-type", "application/json")
+        .body(Body::from(json!({"mode": mode}).to_string()))
+        .unwrap()
+}
+
+fn benchmark_event(
+    sequence: u64,
+    phase: &str,
+    candidate: Option<&str>,
+    evidence: protocol::benchmark::Evidence,
+) -> protocol::benchmark::Event {
+    protocol::benchmark::Event {
+        sequence,
+        utc_ms: 1730000000000 + sequence,
+        offset_ms: sequence,
+        candidate: candidate.map(str::to_owned),
+        phase: phase.into(),
+        evidence,
+    }
+}
+
+#[tokio::test]
+async fn reservation_and_inference_admission_are_mutually_exclusive() {
+    use protocol::benchmark::{Evidence, Mode, Status, Terminal};
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let api = public_router(app.clone());
+    let admin = admin_router(app.clone());
+    assert_eq!(
+        admin
+            .clone()
+            .oneshot(benchmark_start("simple"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    worker.benchmark_available.store(true, Ordering::Release);
+    let inference = api.clone().oneshot(request()).await.unwrap();
+    let Command::Infer {
+        id: inference_id, ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected inference");
+    };
+    assert_eq!(
+        admin
+            .clone()
+            .oneshot(benchmark_start("simple"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::CONFLICT
+    );
+    drop(inference);
+    assert!(matches!(receive(&mut commands).await, Command::Cancel { id } if id == inference_id));
+    while app.demand.load(Ordering::Acquire) != 0 {
+        tokio::task::yield_now().await;
+    }
+    let (first, second) = tokio::join!(
+        admin.clone().oneshot(benchmark_start("simple")),
+        admin.clone().oneshot(benchmark_start("deep")),
+    );
+    let first = first.unwrap();
+    assert_eq!(first.status(), StatusCode::ACCEPTED);
+    assert_eq!(second.unwrap().status(), StatusCode::CONFLICT);
+    let Command::BenchmarkStart {
+        id,
+        mode: Mode::Simple,
+    } = receive(&mut commands).await
+    else {
+        panic!("expected exactly one same-worker benchmark");
+    };
+    let busy = api.oneshot(request()).await.unwrap();
+    assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(busy.headers()["retry-after"], "30");
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    assert_eq!(app.store.timings(1, None).unwrap().total, 1);
+    let hardware = benchmark_event(
+        1,
+        "prepare",
+        None,
+        Evidence::Hardware(json!({"gpus":[{"name":"Observed GPU"}]})),
+    );
+    crate::benchmarks::report(&app, &worker, id, hardware.clone()).await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::BenchmarkAck { sequence: 1, .. }
+    ));
+    crate::benchmarks::report(&app, &worker, id, hardware).await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::BenchmarkAck { sequence: 1, .. }
+    ));
+    let requests = app.store.benchmark_records(id, 0, 100, None).unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].event["kind"], "rejection");
+    let response = admin
+        .clone()
+        .oneshot(
+            Request::post(format!("/api/benchmarks/{id}/cancel"))
+                .header("host", "127.0.0.1:8781")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert!(matches!(receive(&mut commands).await,Command::BenchmarkCancel{id:run} if run==id));
+    assert!(app.benchmark.lock().unwrap().current.is_some());
+    let cancelled = benchmark_event(
+        2,
+        "finished",
+        None,
+        Evidence::Terminal(Terminal {
+            status: Status::Cancelled,
+            reason: Some("Cancelled by operator".into()),
+            restored: true,
+        }),
+    );
+    crate::benchmarks::report(&app, &worker, id, cancelled).await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::BenchmarkAck { sequence: 2, .. }
+    ));
+    assert!(app.benchmark.lock().unwrap().current.is_none());
+    assert!(app.benchmark.lock().unwrap().idle_since.is_some());
+    assert_eq!(
+        app.store.benchmark_run(id).unwrap().unwrap().status,
+        "cancelled"
+    );
+    assert!(worker.benchmark_eligible());
+}
+
+#[tokio::test]
+async fn benchmark_restoration_failure_fences_the_worker_and_retains_committed_data() {
+    use protocol::benchmark::{Evidence, Status, Terminal};
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    worker.benchmark_available.store(true, Ordering::Release);
+    assert_eq!(
+        admin_router(app.clone())
+            .oneshot(benchmark_start("deep"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let Command::BenchmarkStart { id, .. } = receive(&mut commands).await else {
+        panic!()
+    };
+    let terminal = benchmark_event(
+        2,
+        "finished",
+        None,
+        Evidence::Terminal(Terminal {
+            status: Status::Failed,
+            restored: false,
+            reason: None,
+        }),
+    );
+    crate::benchmarks::report(&app, &worker, id, terminal.clone()).await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::BenchmarkAck { sequence: 0, .. }
+    ));
+    assert!(app.benchmark.lock().unwrap().current.is_some());
+    crate::benchmarks::report(
+        &app,
+        &worker,
+        id,
+        benchmark_event(
+            1,
+            "restoring",
+            None,
+            Evidence::Log(json!({"source":"runner","excerpt":"Restarting"})),
+        ),
+    )
+    .await;
+    crate::benchmarks::report(&app, &worker, id, terminal).await;
+    assert_eq!(
+        app.store.benchmark_run(id).unwrap().unwrap().status,
+        "failed"
+    );
+    assert!(app.ready.borrow().is_none());
+    assert!(!worker.benchmark_eligible());
+    assert_eq!(
+        app.store.benchmark_records(id, 0, 50, None).unwrap().len(),
+        2
+    );
+}
+
+#[test]
+fn gateway_restart_keeps_benchmark_events_and_marks_the_unacknowledged_tail_unknown() {
+    use protocol::benchmark::{Evidence, Mode};
+    let dir = TestDir::new();
+    let db = dir.0.join("restart.sqlite");
+    let id = Uuid::new_v4();
+    let worker = Uuid::new_v4();
+    let store = store::Store::open(&db).unwrap();
+    store.benchmark_create(id, worker, Mode::Simple).unwrap();
+    let report = benchmark_event(
+        1,
+        "screen",
+        Some("baseline"),
+        Evidence::Resource(json!({"gpu":null,"missing":"driver unavailable"})),
+    );
+    assert_eq!(store.benchmark_append(id, worker, &report).unwrap(), 1);
+    assert_eq!(store.benchmark_append(id, worker, &report).unwrap(), 1);
+    drop(store);
+    let store = store::Store::open(&db).unwrap();
+    let row = serde_json::to_value(store.benchmark_run(id).unwrap()).unwrap();
+    assert_eq!(row["status"], "interrupted");
+    assert_eq!(row["last_ack"], 1);
+    assert_eq!(row["reason"], "Gateway restarted");
+    assert_eq!(
+        store
+            .benchmark_records(id, 0, 10, Some("resource"))
+            .unwrap()
+            .len(),
+        1
+    );
 }

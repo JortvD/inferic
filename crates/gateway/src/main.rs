@@ -1,5 +1,6 @@
 mod admin;
 mod app;
+mod benchmarks;
 mod http;
 mod journal;
 mod metrics;
@@ -57,6 +58,7 @@ async fn main() -> Result<()> {
     let install = store.unseal::<NebiusSetup>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,
+        benchmark: Mutex::default(),
         metrics: metrics::LiveMetrics::default(),
         encryption_key,
         origin,

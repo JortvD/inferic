@@ -993,8 +993,22 @@ async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Re
                         while response.chunk().await?.is_some() {}
                         return Ok::<_, anyhow::Error>(event["response"].clone());
                     }
-                    Some("response.failed" | "response.incomplete" | "error") => {
-                        anyhow::bail!("readiness stream reported an unsuccessful turn")
+                    Some("response.incomplete")
+                        if !tool
+                            && visible
+                            && checkpoint
+                            && event["response"]["incomplete_details"]["reason"]
+                                == "max_output_tokens" =>
+                    {
+                        while response.chunk().await?.is_some() {}
+                        return Ok::<_, anyhow::Error>(event["response"].clone());
+                    }
+                    Some(kind @ ("response.failed" | "response.incomplete" | "error")) => {
+                        let exhausted = event["response"]["incomplete_details"]["reason"]
+                            == "max_output_tokens";
+                        anyhow::bail!(
+                            "readiness stream ended with {kind} (output limit reached: {exhausted}, text or tool output seen: {visible}, checkpoint seen: {checkpoint})"
+                        )
                     }
                     _ => {}
                 }
@@ -1013,9 +1027,9 @@ async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Re
     );
     let image = request(
         json!({"input":[{"role":"user","content":[
-        {"type":"input_text","text":"What color is this image?"},
+        {"type":"input_text","text":"Name the image color in one word."},
         {"type":"input_image","detail":"auto","image_url":format!("data:image/png;base64,{PNG}")}]}]}),
-        48,
+        96,
     );
     let completed = AtomicUsize::new(0);
     let report = |name| progress(name, completed.fetch_add(1, Ordering::Relaxed) + 1);
@@ -1087,7 +1101,12 @@ mod tests {
                         (json!({"type":"message"}), json!({"type":"response.output_text.delta", "delta":"blue"}))
                     };
                     let checkpoint = json!({"type":"inferic.checkpoint","tokens":[1]});
-                    let terminal = json!({"type":"response.completed","response":{"output":[output]}});
+                    let terminal = if input["input"].is_array() {
+                        json!({"type":"response.incomplete","response":{"output":[output],
+                            "incomplete_details":{"reason":"max_output_tokens"}}})
+                    } else {
+                        json!({"type":"response.completed","response":{"output":[output]}})
+                    };
                     format!("data: {event}\n\ndata: {checkpoint}\n\ndata: {terminal}\n\n")
                 }
             }),

@@ -1052,6 +1052,9 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
             json!({"type":"response.completed","response":{"id":"temporary","output":[item,call],
                 "usage":{"input_tokens":10,"output_tokens":2,"total_tokens":12}}}),
         ]).await;
+        assert!(
+            matches!(second.receive().await, Command::Completed { id: accepted } if accepted == id)
+        );
         let Command::Infer {
             id, request, tail, ..
         } = second.receive().await
@@ -1095,6 +1098,9 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
                 ],
             )
             .await;
+        assert!(
+            matches!(second.receive().await, Command::Completed { id: accepted } if accepted == id)
+        );
         while app.demand.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

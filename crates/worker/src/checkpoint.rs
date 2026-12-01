@@ -3,7 +3,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use inferic_protocol::{
     CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
-    Report, WORKER_MESSAGE_LIMIT,
+    Report, WORKER_MESSAGE_LIMIT, WaitKind,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
@@ -40,6 +40,7 @@ pub struct Storage {
     pub attempt: Uuid,
     owner: Uuid,
     reports: Option<mpsc::Sender<Report>>,
+    upload_waits: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Storage {
@@ -51,7 +52,14 @@ impl Storage {
             attempt: config.id,
             owner,
             reports: Some(reports),
+            upload_waits: Arc::default(),
         })
+    }
+
+    pub fn with_reports(mut self, reports: mpsc::Sender<Report>) -> Self {
+        self.reports = Some(reports);
+        self.upload_waits = Arc::default();
+        self
     }
 
     async fn report_usage(
@@ -130,7 +138,7 @@ impl Storage {
             bytes: bytes.len(),
             sha256,
         };
-        retry(OPERATION_BUDGET, || async {
+        let upload = retry(OPERATION_BUDGET, || async {
             let url = self.url(id, &object, true).await?;
             let response = self
                 .client
@@ -149,7 +157,14 @@ impl Storage {
                     .map_err(reqwest::Error::without_url)?;
             }
             Ok(())
-        })
+        });
+        watched_wait(
+            self.reports.as_ref(),
+            id,
+            WaitKind::CheckpointUpload,
+            Some(&self.upload_waits),
+            upload,
+        )
         .await?;
         Ok(object)
     }
@@ -308,8 +323,22 @@ impl Writer {
             "checkpoint frame exceeds worker message limit"
         );
         let pending = PendingFrame { frame, bytes };
-        self.flow.reserve(ordinal, bytes).await?;
-        let entry = self.reserve(ordinal, pending.clone()).await?;
+        watched_wait(
+            Some(reports),
+            id,
+            WaitKind::CheckpointAcknowledgement,
+            None,
+            self.flow.reserve(ordinal, bytes),
+        )
+        .await?;
+        let entry = watched_wait(
+            Some(reports),
+            id,
+            WaitKind::CheckpointCredits,
+            None,
+            self.reserve(ordinal, pending.clone()),
+        )
+        .await?;
         reports
             .send(Report::Frame {
                 id,
@@ -354,6 +383,45 @@ impl Writer {
         (&mut self.task).await??;
         Ok(())
     }
+}
+
+async fn watched_wait<T>(
+    reports: Option<&mpsc::Sender<Report>>,
+    id: Uuid,
+    kind: WaitKind,
+    concurrent: Option<&std::sync::atomic::AtomicUsize>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    use std::sync::atomic::Ordering;
+    let Some(reports) = reports else {
+        return future.await;
+    };
+    tokio::pin!(future);
+    tokio::select! {
+        biased;
+        result = &mut future => return result,
+        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+    }
+    if concurrent.is_none_or(|waits| waits.fetch_add(1, Ordering::AcqRel) == 0) {
+        let _ = reports
+            .send(Report::RequestWait {
+                id,
+                kind,
+                active: true,
+            })
+            .await;
+    }
+    let result = future.await;
+    if concurrent.is_none_or(|waits| waits.fetch_sub(1, Ordering::AcqRel) == 1) {
+        let _ = reports
+            .send(Report::RequestWait {
+                id,
+                kind,
+                active: false,
+            })
+            .await;
+    }
+    result
 }
 
 impl Drop for Writer {
@@ -479,6 +547,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
         let storage = Storage {
             reports: None,
+            upload_waits: Arc::default(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),
@@ -589,6 +658,7 @@ mod tests {
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
         let storage = Storage {
             reports: None,
+            upload_waits: Arc::default(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),

@@ -276,16 +276,43 @@ impl Engine {
         reports: &mpsc::Sender<Report>,
         client: &Client,
     ) -> Result<()> {
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let phase = Phase::start(
+        self.restart_with_phase(
+            config,
+            profile,
             reports,
-            "benchmark_engine",
-            "Restart benchmark engine",
-            None,
-            None,
+            client,
+            ("benchmark_engine", "Restart benchmark engine"),
         )
-        .await;
-        let mut startup = startup::Startup::new(reports, "benchmark_engine", &phase);
+        .await
+    }
+
+    pub async fn restart_serving(
+        &self,
+        config: &Config,
+        reports: &mpsc::Sender<Report>,
+        client: &Client,
+    ) -> Result<()> {
+        self.restart_with_phase(
+            config,
+            self.baseline.clone(),
+            reports,
+            client,
+            ("recovery_engine", "Restart inference engine"),
+        )
+        .await
+    }
+
+    async fn restart_with_phase(
+        &self,
+        config: &Config,
+        profile: EngineProfile,
+        reports: &mpsc::Sender<Report>,
+        client: &Client,
+        (key, title): (&'static str, &'static str),
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let phase = Phase::start(reports, key, title, None, None).await;
+        let mut startup = startup::Startup::new(reports, key, &phase);
         let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
             if let Err(error) = self.docker.output(["rm", "-f", ENGINE_NAME]).await
                 && !error.to_string().contains("No such container")
@@ -305,7 +332,7 @@ impl Engine {
             )
             .await?;
             startup.finish(ready, true).await;
-            readiness_checks(reports, "benchmark_engine", client).await
+            readiness_checks(reports, key, client).await
         })
         .await
         .context("benchmark engine startup safety timeout")?;
@@ -541,7 +568,11 @@ async fn start_profiles(
     ]
     .into_iter()
     .map(|(key, title, profile)| {
-        (key, title, profile.with_capacity(config.capacity, gpu_memory))
+        (
+            key,
+            title,
+            profile.with_capacity(config.capacity, gpu_memory),
+        )
     })
     .peekable();
     let selected =

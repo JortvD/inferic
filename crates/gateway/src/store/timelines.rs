@@ -30,6 +30,8 @@ pub(crate) enum TimelineKind {
     GpuCheckpointSaved,
     AttemptFailed,
     Recovering,
+    WaitStarted,
+    WaitEnded,
     Recovered,
     Terminal,
 }

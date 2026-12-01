@@ -21,6 +21,16 @@ const labels: Record<string, string> = {
   recovering: "Recovery started",
   recovered: "Output resumed",
   terminal: "Turn ended",
+  wait_started: "Started waiting",
+  wait_ended: "Wait ended",
+};
+
+const waitLabels: Record<string, string> = {
+  worker_reconnect: "Reconnecting to worker",
+  engine_recovery: "Restarting the inference engine",
+  checkpoint_credits: "Waiting for checkpoint buffer credits",
+  checkpoint_upload: "Uploading a checkpoint",
+  checkpoint_acknowledgement: "Waiting for a frame acknowledgement",
 };
 
 const launchLabels: Record<string, string> = {
@@ -37,6 +47,7 @@ export function RequestTimeline({ id, running, workerLinks }: {
   const [timeline, setTimeline] = useState<Timeline | null>(null);
   const [error, setError] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
+  const [now, setNow] = useState(Date.now);
   const responseId = "resp_" + id.replaceAll("-", "");
 
   useEffect(() => {
@@ -63,6 +74,18 @@ export function RequestTimeline({ id, running, workerLinks }: {
     const interval = running ? window.setInterval(refresh, 3_000) : undefined;
     return () => { controller.abort(); window.clearInterval(interval); };
   }, [id, running]);
+
+  const waiting = new Map<string, number>();
+  for (const event of timeline?.entries ?? []) {
+    if (["dispatched", "retried", "replaced", "terminal"].includes(event.kind)) waiting.clear();
+    if (event.code && event.kind === "wait_started") waiting.set(event.code, event.at_ms);
+    if (event.code && event.kind === "wait_ended") waiting.delete(event.code);
+  }
+  useEffect(() => {
+    if (!running) return;
+    const interval = window.setInterval(() => setNow(Date.now()), 1_000);
+    return () => window.clearInterval(interval);
+  }, [running]);
 
   const rows = [
     ...(timeline?.entries ?? []).map(event => ({
@@ -99,6 +122,11 @@ export function RequestTimeline({ id, running, workerLinks }: {
       <code className="break-all text-xs">{responseId}</code>
       <Button onClick={() => void copyDiagnostics()} disabled={!timeline}>Copy diagnostics</Button>
     </div>
+    {running && !!waiting.size && <ul aria-label="Current waits" className="space-y-1 text-sm text-amber-900">
+      {[...waiting].map(([reason, since]) => <li key={reason}>
+        {waitLabels[reason] ?? reason} · {Math.max(0, Math.floor((now - since) / 1000))}s
+      </li>)}
+    </ul>}
     {copyStatus && <p className={muted} role="status">{copyStatus}</p>}
     {error && <Notice tone="error">{error}</Notice>}
     {!timeline && !error && <p className={muted}>Loading timeline…</p>}

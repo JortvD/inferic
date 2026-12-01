@@ -388,6 +388,7 @@ async fn open_slot(
         reports: SlotReports(reports),
         connected: false,
         generation: 0,
+        control: None,
     });
     {
         let mut status = app.status.lock().unwrap();
@@ -423,7 +424,9 @@ fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, failed: bool
         .as_ref()
         .is_some_and(|slot| slot.record.id == record.id)
     {
-        slot.take();
+        if let Some(control) = slot.take().and_then(|slot| slot.control) {
+            control.disconnect();
+        }
     }
     Ok(())
 }
@@ -720,6 +723,22 @@ async fn run_gpu(
                     return Ok("preempting");
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
+                Some(SlotEvent::EngineRecovering) => {
+                    ready = false;
+                    reconnect_deadline = None;
+                    state(app, "engine_recovering", Some("Restarting the inference engine on the current VM".into()));
+                }
+                Some(SlotEvent::ControlDetached(reason)) => {
+                    app.ready.send_if_modified(|ready| {
+                        if ready.as_ref().is_some_and(|worker| worker.id == id) {
+                            ready.take();
+                            true
+                        } else { false }
+                    });
+                    ready = false;
+                    reconnect_deadline = Some(Instant::now() + Duration::from_secs(inferic_protocol::control::ACTIVE_GRACE_SECS));
+                    state(app, "reconnecting", Some(reason));
+                }
                 Some(SlotEvent::StartupDetached(reason)) => {
                     ready = false;
                     reconnect_deadline = Some(Instant::now() + STARTUP_RECONNECT_GRACE);
@@ -797,7 +816,7 @@ async fn run_gpu(
             let diagnostic =
                 observe_disconnected_vm(app, project, provider_name, request.id, provider_id).await;
             return Err(anyhow!(diagnostic.unwrap_or_else(|| {
-                "Worker startup reconnect window expired".into()
+                "Worker control reconnect window expired".into()
             })));
         }
         let reservation = app.benchmark.lock().unwrap();

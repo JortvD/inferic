@@ -1,6 +1,7 @@
 //! Types shared by the gateway and the Linux worker.
 
 pub mod benchmark;
+pub mod control;
 
 use inferic_artifacts::Manifest;
 use serde::{Deserialize, Serialize};
@@ -147,6 +148,13 @@ pub struct CheckpointAccess {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
+    ControlAck {
+        sequence: u64,
+    },
+    Reliable {
+        sequence: u64,
+        message: Box<Command>,
+    },
     BenchmarkStart {
         id: Uuid,
         mode: benchmark::Mode,
@@ -160,6 +168,8 @@ pub enum Command {
     },
     Infer {
         id: Uuid,
+        #[serde(default)]
+        attempt: u32,
         request: Option<Arc<Value>>,
         input: Option<CheckpointObject>,
         batches: Vec<CheckpointBatch>,
@@ -267,9 +277,49 @@ pub struct GuestExit {
     pub status: String,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WaitKind {
+    WorkerReconnect,
+    EngineRecovery,
+    CheckpointCredits,
+    CheckpointUpload,
+    CheckpointAcknowledgement,
+}
+
+impl WaitKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::WorkerReconnect => "worker_reconnect",
+            Self::EngineRecovery => "engine_recovery",
+            Self::CheckpointCredits => "checkpoint_credits",
+            Self::CheckpointUpload => "checkpoint_upload",
+            Self::CheckpointAcknowledgement => "checkpoint_acknowledgement",
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
+    Attempt {
+        id: Uuid,
+        attempt: u32,
+        message: Box<Report>,
+    },
+    EngineRecovering,
+    RequestWait {
+        id: Uuid,
+        kind: WaitKind,
+        active: bool,
+    },
+    ControlAck {
+        sequence: u64,
+    },
+    Reliable {
+        sequence: u64,
+        message: Box<Report>,
+    },
     BenchmarkAvailable,
     Benchmark {
         id: Uuid,
@@ -333,4 +383,20 @@ pub enum Report {
     Staged {
         manifest: Manifest,
     },
+}
+
+impl Report {
+    pub fn inference_request(&self) -> Option<Uuid> {
+        match self {
+            Self::Attempt { id, .. }
+            | Self::Frame { id, .. }
+            | Self::InputSaved { id, .. }
+            | Self::BatchSaved { id, .. }
+            | Self::CheckpointUsage { id, .. }
+            | Self::Draining { id }
+            | Self::RequestWait { id, .. }
+            | Self::Failed { id: Some(id), .. } => Some(*id),
+            _ => None,
+        }
+    }
 }

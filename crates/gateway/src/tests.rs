@@ -982,6 +982,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
         reports: SlotReports(reports),
         connected: true,
         generation: 0,
+        control: None,
     });
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
     let Command::Infer { id, .. } = receive(&mut commands).await else {
@@ -1325,6 +1326,7 @@ impl LoopbackWorker {
             reports: SlotReports(reports),
             connected: false,
             generation: 0,
+            control: None,
         });
         let mut request = format!("ws://{address}/worker/{id}/connect")
             .into_client_request()
@@ -1761,6 +1763,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         reports: SlotReports(reports),
         connected: true,
         generation: 0,
+        control: None,
     });
     let exit_report = |token: &str, status: &str| {
         Request::post(format!("/worker/{id}/exit"))
@@ -1991,6 +1994,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         reports: SlotReports(reports),
         connected: true,
         generation: 0,
+        control: None,
     });
     let sampler = tokio::spawn(metrics::sample(app.clone()));
     tokio::task::yield_now().await;
@@ -2689,4 +2693,180 @@ async fn capacity_settings_validate_and_persist_new_limits() {
     assert_eq!(saved.worker.max_num_seqs, 14);
     assert_eq!(saved.worker.max_num_batched_tokens, 4096);
     assert_eq!(saved.worker.kv_cache_gib, 40);
+}
+
+#[tokio::test]
+async fn request_local_failure_retries_without_disturbing_its_sibling() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (active, mut commands) = worker(&app);
+    let router = public_router(app.clone());
+    let first = router.clone().oneshot(request()).await.unwrap();
+    let Command::Infer {
+        id: first_id,
+        attempt: 1,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("first dispatch");
+    };
+    let second = router.oneshot(request()).await.unwrap();
+    let Command::Infer {
+        id: second_id,
+        attempt: 1,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("second dispatch");
+    };
+    assert_ne!(first_id, second_id);
+    deliver(
+        &active,
+        first_id,
+        WorkerEvent::Failed {
+            message: "temporary".into(),
+            retryable: true,
+        },
+    )
+    .await;
+    assert!(matches!(receive(&mut commands).await, Command::Cancel { id } if id == first_id));
+    let Command::Infer { id, attempt: 2, .. } = receive(&mut commands).await else {
+        panic!("same-worker retry");
+    };
+    assert_eq!(id, first_id);
+    for id in [first_id, second_id] {
+        frame(
+            &active,
+            id,
+            0,
+            None,
+            vec![json!({"type":"response.completed","response":{"id":"fixture"}})],
+        )
+        .await;
+    }
+    let (a, b) = tokio::join!(
+        to_bytes(first.into_body(), 8192),
+        to_bytes(second.into_body(), 8192)
+    );
+    assert!(String::from_utf8_lossy(&a.unwrap()).contains("response.completed"));
+    assert!(String::from_utf8_lossy(&b.unwrap()).contains("response.completed"));
+    assert!(Arc::ptr_eq(app.ready.borrow().as_ref().unwrap(), &active));
+}
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_streams() {
+    use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
+    async fn command(socket: &mut FixtureSocket, matches: impl Fn(&Command) -> bool) -> Command {
+        while let Some(message) = socket.next().await {
+            match message.unwrap() {
+                Message::Text(text) => {
+                    let command = serde_json::from_str::<Command>(&text).unwrap();
+                    if matches(&command) {
+                        return command;
+                    }
+                }
+                Message::Ping(_) => socket.flush().await.unwrap(),
+                _ => {}
+            }
+        }
+        panic!("no command before disconnect");
+    }
+    async fn report(socket: &mut FixtureSocket, report: Report) {
+        socket
+            .send(Message::Text(
+                serde_json::to_string(&report).unwrap().into(),
+            ))
+            .await
+            .unwrap();
+    }
+    async fn frame_reliable(
+        socket: &mut FixtureSocket,
+        sequence: u64,
+        id: Uuid,
+        ordinal: u64,
+        event: Value,
+    ) {
+        report(
+            socket,
+            Report::Reliable {
+                sequence,
+                message: Box::new(Report::Attempt {
+                    id,
+                    attempt: 1,
+                    message: Box::new(Report::Frame {
+                        id,
+                        ordinal,
+                        pending: pending(None, vec![event]),
+                    }),
+                }),
+            },
+        )
+        .await;
+    }
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let id = Uuid::new_v4();
+        let runner = Uuid::new_v4();
+        let (reports, mut events) = mpsc::unbounded_channel();
+        *app.slot.lock().unwrap() = Some(Slot {
+            record: SlotRecord { id, project: "fixture".into(), staging: false }, token: TOKEN.into(),
+            reports: SlotReports(reports), connected: false, generation: 0, control: None,
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let router = public_router(app.clone());
+        let server_router = router.clone();
+        let server = tokio::spawn(async move { axum::serve(listener, server_router).await.unwrap() });
+        let connect = |runner: Uuid| {
+            let mut request = format!("ws://{address}/worker/{id}/connect").into_client_request().unwrap();
+            request.headers_mut().insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+            request.headers_mut().insert(protocol::control::SESSION_HEADER, runner.to_string().parse().unwrap());
+            tokio_tungstenite::connect_async(request)
+        };
+        let (mut socket, _) = connect(runner).await.unwrap();
+        assert!(matches!(command(&mut socket, |_| true).await, Command::Reliable { sequence: 1, .. }));
+        report(&mut socket, Report::Ready { context: CONTEXT_LIMIT }).await;
+        let SlotEvent::Connected(ready) = events.recv().await.unwrap() else { panic!("ready"); };
+        app.ready.send_replace(Some(ready.clone()));
+        let mut streams = Vec::new();
+        for cursor in [2, 3] {
+            let response = router.clone().oneshot(request()).await.unwrap();
+            let Command::Reliable { sequence, message } = command(&mut socket, |command| {
+                matches!(command, Command::Reliable { message, .. } if matches!(**message, Command::Infer { .. }))
+            }).await else { panic!("reliable command"); };
+            let Command::Infer { id, attempt: 1, .. } = *message else { panic!("dispatch"); };
+            assert_eq!(sequence, cursor);
+            streams.push((id, response.into_body().into_data_stream()));
+        }
+        report(&mut socket, Report::ControlAck { sequence: 2 }).await;
+        frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
+        let first = streams[0].1.next().await.unwrap().unwrap();
+        assert_eq!(sse_data(&first)[0]["delta"], "first");
+        socket.close(None).await.unwrap();
+        assert!(matches!(events.recv().await, Some(SlotEvent::ControlDetached(_))));
+        assert!(app.ready.borrow().is_none());
+        let wrong = connect(Uuid::new_v4()).await.unwrap_err();
+        assert!(matches!(wrong, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403));
+        let (mut socket, _) = connect(runner).await.unwrap();
+        let replay = command(&mut socket, |command| matches!(command, Command::Reliable { .. })).await;
+        assert!(matches!(replay, Command::Reliable { sequence: 3, message }
+            if matches!(*message, Command::Infer { id, .. } if id == streams[1].0)));
+        report(&mut socket, Report::ControlAck { sequence: 3 }).await;
+        frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
+        report(&mut socket, Report::Ready { context: CONTEXT_LIMIT }).await;
+        let SlotEvent::Connected(reconnected) = events.recv().await.unwrap() else { panic!("reconnect ready"); };
+        assert!(Arc::ptr_eq(&ready, &reconnected));
+        app.ready.send_replace(Some(reconnected));
+        for (index, (id, stream)) in streams.iter_mut().enumerate() {
+            frame_reliable(&mut socket, index as u64 + 2, *id, if index == 0 { 1 } else { 0 },
+                json!({"type":"response.completed","response":{"id":"fixture"}})).await;
+            let bytes = stream.next().await.unwrap().unwrap();
+            let events = sse_data(&bytes);
+            assert_eq!(events[0]["type"], "response.completed");
+            assert!(stream.next().await.is_none());
+        }
+        server.abort();
+    }).await.unwrap();
 }

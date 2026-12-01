@@ -1,7 +1,10 @@
 use super::Config;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
-use inferic_protocol::{Command, Report, WORKER_COMMAND_LIMIT, WorkerMode};
+use inferic_protocol::{
+    Command, Report, WORKER_COMMAND_LIMIT, WorkerMode,
+    control::{ACTIVE_GRACE_SECS, Outbox, SESSION_HEADER},
+};
 use std::time::Duration;
 use tokio::{
     sync::{mpsc, watch},
@@ -25,8 +28,12 @@ pub(super) async fn run(
     let mut phases: Vec<inferic_protocol::WorkerPhase> = Vec::new();
     let mut ready = None;
     let mut benchmark_available = false;
+    let mut engine_recovering = false;
     let mut resources = None;
+    let runner = inference.then(uuid::Uuid::new_v4);
     let mut assigned = false;
+    let mut applied_commands = 0;
+    let mut reports = Outbox::default();
     let mut artifacts_sent = false;
     let mut preempted = false;
     let mut reconnect = false;
@@ -40,12 +47,12 @@ pub(super) async fn run(
     let mut termination =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     loop {
-        let connection = connect_worker(config, deadline);
+        let connection = connect_worker(config, runner, deadline);
         tokio::pin!(connection);
         let mut connected = loop {
             tokio::select! {
                 result = &mut connection => break result?,
-                report = outgoing.recv() => {
+                report = outgoing.recv(), if !assigned => {
                     let Some(report) = report else { return Ok(()) };
                     if let Report::Failed { id: None, message, .. } = report {
                         anyhow::bail!("{message}");
@@ -63,6 +70,12 @@ pub(super) async fn run(
         tracing::info!(reconnect, "worker control connection established");
         attached.send_replace(true);
         let session = async {
+            if applied_commands > 0 {
+                send_report(&mut connected, &Report::ControlAck { sequence: applied_commands }).await?;
+            }
+            for message in reports.replay() {
+                send_control(&mut connected, Message::Text(message.into())).await?;
+            }
             for update in &phases {
                 send_report(&mut connected, &Report::WorkerPhase { update: update.clone() }).await?;
             }
@@ -74,6 +87,8 @@ pub(super) async fn run(
             }
             if let Some(context) = ready {
                 send_report(&mut connected, &Report::Ready { context }).await?;
+            } else if engine_recovering {
+                send_report(&mut connected, &Report::EngineRecovering).await?;
             }
             let mut ping = tokio::time::interval(Duration::from_secs(15));
             let mut last_read = Instant::now();
@@ -102,16 +117,34 @@ pub(super) async fn run(
                         last_read = Instant::now();
                         match message.transpose()? {
                             Some(Message::Text(message)) => {
-                                let command = serde_json::from_str::<Command>(&message)?;
-                                if matches!(command, Command::Artifacts { .. }) {
-                                    if artifacts_sent { continue; }
-                                    artifacts_sent = true;
+                                let (command, sequence) = match serde_json::from_str::<Command>(&message)? {
+                                    Command::ControlAck { sequence } if inference => {
+                                        ensure!(reports.acknowledge(sequence), "Gateway acknowledged an unsent worker report");
+                                        continue;
+                                    }
+                                    Command::Reliable { sequence, message } if inference => {
+                                        if sequence <= applied_commands {
+                                            send_report(&mut connected, &Report::ControlAck { sequence: applied_commands }).await?;
+                                            continue;
+                                        }
+                                        ensure!(sequence == applied_commands + 1, "Gateway command replay is out of order");
+                                        (*message, Some(sequence))
+                                    }
+                                    command => (command, None),
+                                };
+                                let duplicate_artifacts = matches!(command, Command::Artifacts { .. }) && artifacts_sent;
+                                if !duplicate_artifacts {
+                                    if matches!(command, Command::Artifacts { .. }) { artifacts_sent = true; }
+                                    if matches!(command, Command::Infer { .. } | Command::BenchmarkStart { .. }) {
+                                        assigned = true;
+                                        phases.clear();
+                                    }
+                                    commands.send(command).await?;
                                 }
-                                if matches!(command, Command::Infer { .. } | Command::BenchmarkStart { .. }) {
-                                    assigned = true;
-                                    phases.clear();
+                                if let Some(sequence) = sequence {
+                                    applied_commands = sequence;
+                                    send_report(&mut connected, &Report::ControlAck { sequence }).await?;
                                 }
-                                commands.send(command).await?;
                             }
                             Some(Message::Ping(_)) => tokio::time::timeout(Duration::from_secs(5), connected.flush()).await??,
                             Some(Message::Close(_)) | None if inference => anyhow::bail!("gateway WebSocket closed before worker handoff"),
@@ -122,32 +155,82 @@ pub(super) async fn run(
                     report = outgoing.recv() => {
                         let Some(report) = report else { return Ok(()) };
                         let stop = matches!(report, Report::Handoff { .. } | Report::Failed { id: None, .. });
-                        if inference && !assigned {
-                            if let Some(snapshot) = startup_snapshot(&report) {
-                                remember_startup(snapshot, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
-                            }
+                        if matches!(report, Report::EngineRecovering) {
+                            engine_recovering = true;
+                            ready = None;
+                            benchmark_available = false;
+                        } else if matches!(report, Report::Ready { .. }) {
+                            engine_recovering = false;
                         }
-                        send_report(&mut connected, &report).await?;
+                        if inference
+                            && (!assigned || matches!(report, Report::Ready { .. } | Report::BenchmarkAvailable))
+                            && let Some(snapshot) = startup_snapshot(&report)
+                        {
+                            remember_startup(snapshot, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
+                        }
+                        if inference && replayable(&report) {
+                            let sequence = reports.next();
+                            let message = serde_json::to_string(&Report::Reliable { sequence, message: Box::new(report) })?;
+                            if !reports.push(sequence, message.clone()) {
+                                anyhow::bail!(ReplayExhausted);
+                            }
+                            send_control(&mut connected, Message::Text(message.into())).await?;
+                        } else {
+                            send_report(&mut connected, &report).await?;
+                        }
                         if stop { return Ok(()); }
                     }
                 }
             }
         }.await;
+        attached.send_replace(false);
         match session {
-            Err(error) if inference && !assigned && !preempted => {
-                tracing::warn!(%error, "worker control connection lost during startup");
+            Err(error) if inference && !preempted && !error.is::<ReplayExhausted>() => {
+                tracing::warn!(%error, assigned, "worker control connection lost");
                 reconnect = true;
-                deadline = Instant::now() + STARTUP_RECONNECT;
+                deadline = Instant::now()
+                    + if assigned {
+                        Duration::from_secs(ACTIVE_GRACE_SECS)
+                    } else {
+                        STARTUP_RECONNECT
+                    };
             }
             result => return result,
         }
     }
 }
 
+#[derive(Debug)]
+struct ReplayExhausted;
+
+impl std::fmt::Display for ReplayExhausted {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.write_str("worker report replay budget exhausted")
+    }
+}
+impl std::error::Error for ReplayExhausted {}
+
+fn replayable(report: &Report) -> bool {
+    matches!(
+        report,
+        Report::Attempt { .. }
+            | Report::Frame { .. }
+            | Report::InputSaved { .. }
+            | Report::BatchSaved { .. }
+            | Report::CheckpointUsage { .. }
+            | Report::Draining { .. }
+            | Report::Failed { id: Some(_), .. }
+    )
+}
+
 type ControlSocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
-async fn connect_worker(config: &Config, deadline: Instant) -> Result<ControlSocket> {
+async fn connect_worker(
+    config: &Config,
+    runner: Option<uuid::Uuid>,
+    deadline: Instant,
+) -> Result<ControlSocket> {
     let address = format!(
         "{}/worker/{}/connect",
         config.origin.replacen("https://", "wss://", 1),
@@ -159,6 +242,11 @@ async fn connect_worker(config: &Config, deadline: Instant) -> Result<ControlSoc
         request
             .headers_mut()
             .insert("authorization", format!("Bearer {}", config.token).parse()?);
+        if let Some(runner) = runner {
+            request
+                .headers_mut()
+                .insert(SESSION_HEADER, runner.to_string().parse()?);
+        }
         let socket_config = WebSocketConfig::default()
             .max_message_size(Some(WORKER_COMMAND_LIMIT))
             .max_frame_size(Some(WORKER_COMMAND_LIMIT));

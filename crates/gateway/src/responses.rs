@@ -266,7 +266,7 @@ impl Attempt {
         {
             let mut checkpoints = app.checkpoint_keys.lock().unwrap();
             let state = checkpoints.get_mut(&id)?;
-            if !worker.register(id, sender) {
+            if !worker.register_attempt(id, number, sender) {
                 return None;
             }
             state.worker = Some(worker.id);
@@ -285,6 +285,7 @@ impl Attempt {
             .send
             .send(Command::Infer {
                 id,
+                attempt: number,
                 request,
                 input: journal.input.clone(),
                 batches: journal.batches.clone(),
@@ -388,6 +389,8 @@ async fn stream(
     let mut previous_worker = None;
     let mut last_attempt_worker = None;
     let mut attempt_number = 0;
+    let mut local_retry_used = false;
+    let mut engine_recovery = false;
     let mut journal = Journal::new(id, &app.metrics);
     let mut request = Some(Arc::new(request));
     loop {
@@ -419,6 +422,11 @@ async fn stream(
         };
         let record = |kind| TimelineEvent::new(kind).attempt(worker_id, attempt_number);
         app.store.record_timeline(id, record(dispatch));
+        if engine_recovery {
+            app.store
+                .record_timeline(id, record(TimelineKind::WaitEnded).code("engine_recovery"));
+            engine_recovery = false;
+        }
         let mut checkpoint_saved = false;
         timing
             .worker_wait_ms
@@ -529,6 +537,28 @@ async fn stream(
                     recovery_started.get_or_insert_with(Instant::now);
                     break;
                 }
+                WorkerEvent::Wait { kind, active } => {
+                    app.store.record_timeline(
+                        id,
+                        record(if active {
+                            TimelineKind::WaitStarted
+                        } else {
+                            TimelineKind::WaitEnded
+                        })
+                        .code(kind.code()),
+                    );
+                    continue;
+                }
+                WorkerEvent::EngineRestart => {
+                    app.store.record_timeline(
+                        id,
+                        record(TimelineKind::WaitStarted).code("engine_recovery"),
+                    );
+                    engine_recovery = true;
+                    previous_worker = None;
+                    recovery_started.get_or_insert_with(Instant::now);
+                    break;
+                }
                 WorkerEvent::Failed {
                     retryable: true,
                     message,
@@ -537,27 +567,15 @@ async fn stream(
                         id,
                         record(TimelineKind::Recovering).code("worker_retryable_failure"),
                     );
-                    app.ready.send_if_modified(|ready| {
-                        if ready
-                            .as_ref()
-                            .is_some_and(|worker| Some(worker.id) == previous_worker)
-                        {
-                            ready.take();
-                            true
-                        } else {
-                            false
-                        }
-                    });
-                    if let Some(slot) = app
-                        .slot
-                        .lock()
-                        .unwrap()
-                        .as_ref()
-                        .filter(|slot| Some(slot.record.id) == previous_worker)
-                    {
-                        slot.reports.failed(message);
+                    if local_retry_used {
+                        app.store.record_timeline(
+                            id,
+                            record(TimelineKind::AttemptFailed).code("request_retry_exhausted"),
+                        );
+                        return Err(message);
                     }
-                    app.wake.notify_one();
+                    local_retry_used = true;
+                    previous_worker = None;
                     recovery_started.get_or_insert_with(Instant::now);
                     break;
                 }

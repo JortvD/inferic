@@ -17,7 +17,8 @@ use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
     CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
-    PendingFrame, Report, WORKER_MESSAGE_LIMIT,
+    PendingFrame, Report, WORKER_MESSAGE_LIMIT, WaitKind,
+    control::{Outbox, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -29,7 +30,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use uuid::Uuid;
 
 pub(crate) struct Slot {
@@ -38,6 +39,7 @@ pub(crate) struct Slot {
     pub(crate) reports: SlotReports,
     pub(crate) connected: bool,
     pub(crate) generation: u64,
+    pub(crate) control: Option<Arc<ControlSession>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -60,6 +62,8 @@ pub(crate) enum SlotEvent {
     Connected(Arc<Worker>),
     Disconnected(String),
     StartupDetached(String),
+    ControlDetached(String),
+    EngineRecovering,
     StartupAttached,
     Preempting,
     Handoff(bool),
@@ -73,10 +77,36 @@ pub(crate) struct Worker {
     pub(crate) benchmark_available: AtomicBool,
 }
 
+pub(crate) struct ControlSession {
+    runner: Option<Uuid>,
+    worker: Arc<Worker>,
+    commands: tokio::sync::Mutex<mpsc::UnboundedReceiver<Command>>,
+    outbox: Mutex<Outbox>,
+    reports_applied: watch::Sender<u64>,
+}
+
+impl ControlSession {
+    fn new(id: Uuid, runner: Option<Uuid>) -> Self {
+        let (send, commands) = mpsc::unbounded_channel();
+        Self {
+            runner,
+            worker: Arc::new(Worker::new(id, send)),
+            commands: tokio::sync::Mutex::new(commands),
+            outbox: Mutex::default(),
+            reports_applied: watch::channel(0).0,
+        }
+    }
+
+    pub(crate) fn disconnect(&self) {
+        self.worker.disconnect();
+    }
+}
+
 struct WorkerRequests {
     accepting: bool,
+    online: bool,
     assigned: bool,
-    pending: HashMap<Uuid, mpsc::UnboundedSender<WorkerEvent>>,
+    pending: HashMap<Uuid, (u32, mpsc::UnboundedSender<WorkerEvent>)>,
 }
 
 impl Worker {
@@ -87,6 +117,7 @@ impl Worker {
             benchmark_available: AtomicBool::new(false),
             requests: Mutex::new(WorkerRequests {
                 accepting: true,
+                online: true,
                 assigned: false,
                 pending: HashMap::new(),
             }),
@@ -96,22 +127,51 @@ impl Worker {
     pub(crate) fn benchmark_eligible(&self) -> bool {
         self.benchmark_available.load(Ordering::Acquire) && !self.send.is_closed() && {
             let requests = self.requests.lock().unwrap();
-            requests.accepting && requests.pending.is_empty()
+            requests.accepting && requests.online && requests.pending.is_empty()
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn register(&self, id: Uuid, sender: mpsc::UnboundedSender<WorkerEvent>) -> bool {
+        self.register_attempt(id, 0, sender)
+    }
+
+    pub(crate) fn register_attempt(
+        &self,
+        id: Uuid,
+        attempt: u32,
+        sender: mpsc::UnboundedSender<WorkerEvent>,
+    ) -> bool {
         let mut requests = self.requests.lock().unwrap();
-        if !requests.accepting {
+        if !requests.accepting || !requests.online {
             return false;
         }
         requests.assigned = true;
-        requests.pending.insert(id, sender);
+        requests.pending.insert(id, (attempt, sender));
         true
     }
 
     pub(crate) fn unregister(&self, id: Uuid) {
         self.requests.lock().unwrap().pending.remove(&id);
+    }
+
+    fn current_attempt(&self, id: Uuid, attempt: u32) -> bool {
+        self.requests
+            .lock()
+            .unwrap()
+            .pending
+            .get(&id)
+            .is_some_and(|(current, _)| *current == attempt)
+    }
+
+    fn announce(&self, make_event: impl Fn() -> WorkerEvent) {
+        for (_, sender) in self.requests.lock().unwrap().pending.values() {
+            let _ = sender.send(make_event());
+        }
+    }
+
+    fn online(&self, online: bool) {
+        self.requests.lock().unwrap().online = online;
     }
 
     pub(crate) fn stop_accepting(&self) {
@@ -121,6 +181,7 @@ impl Worker {
     pub(crate) fn disconnect(&self) -> (usize, bool) {
         let mut requests = self.requests.lock().unwrap();
         requests.accepting = false;
+        requests.online = false;
         let count = requests.pending.len();
         requests.pending.clear();
         (count, requests.assigned)
@@ -136,6 +197,11 @@ pub(crate) enum WorkerEvent {
     InputSaved(CheckpointObject),
     BatchSaved(CheckpointBatch),
     CacheSaved(Arc<GpuCheckpoint>),
+    EngineRestart,
+    Wait {
+        kind: WaitKind,
+        active: bool,
+    },
     Draining,
     Failed {
         message: String,
@@ -394,6 +460,30 @@ pub(crate) async fn connect(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     authorize_worker(&app, id, &headers)?;
+    let runner = headers
+        .get(SESSION_HEADER)
+        .map(|value| {
+            value
+                .to_str()
+                .ok()
+                .and_then(|value| Uuid::try_parse(value).ok())
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid worker control session"))
+        })
+        .transpose()?;
+    if app
+        .slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .filter(|slot| slot.record.id == id)
+        .and_then(|slot| slot.control.as_ref())
+        .is_some_and(|control| control.runner != runner)
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Worker control session does not match",
+        ));
+    }
     if app
         .slot
         .lock()
@@ -409,7 +499,7 @@ pub(crate) async fn connect(
     Ok(ws
         .max_message_size(WORKER_MESSAGE_LIMIT)
         .max_frame_size(WORKER_MESSAGE_LIMIT)
-        .on_upgrade(move |socket| worker_socket(app, id, socket)))
+        .on_upgrade(move |socket| worker_socket(app, id, runner, socket)))
 }
 
 pub(crate) async fn guest_exit(
@@ -449,8 +539,17 @@ pub(crate) async fn guest_exit(
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
-    let (events, generation) = {
+async fn send_worker(
+    sink: &mut futures::stream::SplitSink<WebSocket, Message>,
+    command: &Command,
+) -> Result<()> {
+    sink.send(Message::Text(serde_json::to_string(command)?.into()))
+        .await?;
+    Ok(())
+}
+
+async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebSocket) {
+    let (events, generation, control, fresh) = {
         let mut slot = app.slot.lock().unwrap();
         let Some(slot) = slot
             .as_mut()
@@ -458,36 +557,90 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         else {
             return;
         };
+        if slot
+            .control
+            .as_ref()
+            .is_some_and(|control| control.runner != runner)
+        {
+            return;
+        }
+        let fresh = slot.control.is_none();
+        let control = slot
+            .control
+            .clone()
+            .unwrap_or_else(|| Arc::new(ControlSession::new(id, runner)));
+        if runner.is_some() {
+            slot.control = Some(control.clone());
+        }
         slot.connected = true;
         slot.generation += 1;
-        if slot.generation > 1 {
+        if slot.generation > 1 && !control.worker.requests.lock().unwrap().assigned {
             let _ = slot.reports.0.send(SlotEvent::StartupAttached);
         }
-        (slot.reports.clone(), slot.generation)
+        (slot.reports.clone(), slot.generation, control, fresh)
     };
-    let (send, mut commands) = mpsc::unbounded_channel();
-    let worker = Arc::new(Worker::new(id, send));
+    let worker = control.worker.clone();
     record_spot(app.store.worker_connected(id));
     let manifest = app.manifest.lock().unwrap().clone();
     let Some(manifest) = manifest else {
         events.failed("the gateway has no verified artifact manifest".into());
         return;
     };
-    let _ = worker.send.send(Command::Artifacts {
-        manifest,
-        urls: Default::default(),
-        owner: app.owner,
-    });
+    if fresh {
+        let _ = worker.send.send(Command::Artifacts {
+            manifest,
+            urls: Default::default(),
+            owner: app.owner,
+        });
+    }
     let (mut sink, mut source) = socket.split();
     let writer = async {
+        let mut commands = control.commands.lock().await;
+        let mut reports = control.reports_applied.subscribe();
+        if runner.is_some() {
+            let applied = *reports.borrow_and_update();
+            if applied > 0
+                && send_worker(&mut sink, &Command::ControlAck { sequence: applied })
+                    .await
+                    .is_err()
+            {
+                return Some("Gateway could not acknowledge worker replay".into());
+            }
+            let replay = control
+                .outbox
+                .lock()
+                .unwrap()
+                .replay()
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            for message in replay {
+                if sink.send(Message::Text(message.into())).await.is_err() {
+                    return Some("Gateway could not replay worker commands".into());
+                }
+            }
+        }
         let mut ping = tokio::time::interval(Duration::from_secs(15));
         loop {
             let message = tokio::select! {
                 _ = ping.tick() => Message::Ping(Default::default()),
+                result = reports.changed(), if runner.is_some() => {
+                    result.ok()?;
+                    let sequence = *reports.borrow_and_update();
+                    Message::Text(serde_json::to_string(&Command::ControlAck { sequence }).ok()?.into())
+                }
                 command = commands.recv() => {
                     let command = command?;
-                    let Ok(encoded) = serde_json::to_string(&command) else {
-                        return Some("Gateway could not encode a worker command".into());
+                    let encoded = if runner.is_some() {
+                        let mut outbox = control.outbox.lock().unwrap();
+                        let sequence = outbox.next();
+                        let encoded = serde_json::to_string(&Command::Reliable { sequence, message: Box::new(command) }).ok()?;
+                        if !outbox.push(sequence, encoded.clone()) {
+                            events.failed("Worker command replay budget exhausted".into());
+                            return None;
+                        }
+                        encoded
+                    } else {
+                        serde_json::to_string(&command).ok()?
                     };
                     Message::Text(encoded.into())
                 }
@@ -514,7 +667,64 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                     let Ok(report) = serde_json::from_str::<Report>(&message) else {
                         return Some("Worker sent an invalid WebSocket report".into());
                     };
+                    let (report, applied) = match report {
+                        Report::ControlAck { sequence } if runner.is_some() => {
+                            if !control.outbox.lock().unwrap().acknowledge(sequence) {
+                                return Some("Worker acknowledged an unsent command".into());
+                            }
+                            continue;
+                        }
+                        Report::Reliable { sequence, message } if runner.is_some() => {
+                            let last = *control.reports_applied.borrow();
+                            if sequence <= last {
+                                continue;
+                            }
+                            if sequence != last + 1 {
+                                return Some("Worker report replay is out of order".into());
+                            }
+                            (*message, Some(sequence))
+                        }
+                        report => (report, None),
+                    };
+                    let report = match report {
+                        Report::Attempt {
+                            id,
+                            attempt,
+                            message,
+                        } => {
+                            if !worker.current_attempt(id, attempt)
+                                || message.inference_request() != Some(id)
+                                || matches!(*message, Report::Attempt { .. })
+                            {
+                                if let Some(sequence) = applied {
+                                    control.reports_applied.send_replace(sequence);
+                                }
+                                continue;
+                            }
+                            *message
+                        }
+                        report => report,
+                    };
                     match report {
+                        Report::EngineRecovering => {
+                            worker.online(false);
+                            app.ready.send_if_modified(|ready| {
+                                if ready
+                                    .as_ref()
+                                    .is_some_and(|candidate| Arc::ptr_eq(candidate, &worker))
+                                {
+                                    ready.take();
+                                    true
+                                } else {
+                                    false
+                                }
+                            });
+                            let _ = events.0.send(SlotEvent::EngineRecovering);
+                            worker.announce(|| WorkerEvent::EngineRestart);
+                        }
+                        Report::RequestWait { id, kind, active } => {
+                            deliver(&worker, id, WorkerEvent::Wait { kind, active }).await;
+                        }
                         Report::BenchmarkAvailable => {
                             worker.benchmark_available.store(true, Ordering::Release);
                         }
@@ -526,6 +736,11 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         }
                         Report::Ready { context } => {
                             if context == artifacts::CONTEXT_LIMIT {
+                                worker.online(true);
+                                worker.announce(|| WorkerEvent::Wait {
+                                    kind: WaitKind::WorkerReconnect,
+                                    active: false,
+                                });
                                 let _ = events.0.send(SlotEvent::Connected(worker.clone()));
                             } else {
                                 events.failed(
@@ -685,6 +900,9 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         }
                         _ => return Some("Worker sent a report unexpected for its mode".into()),
                     }
+                    if let Some(sequence) = applied {
+                        control.reports_applied.send_replace(sequence);
+                    }
                 }
                 Message::Close(frame) => {
                     return Some(match frame {
@@ -702,6 +920,52 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
         _ = events.0.closed() => None,
     };
     app.metrics.worker_disconnected(id);
+    worker.online(false);
+    let benchmarking = app
+        .benchmark
+        .lock()
+        .unwrap()
+        .current
+        .as_ref()
+        .is_some_and(|(_, reserved)| reserved.id == id);
+    if let Some(reason) = disconnect.as_ref()
+        && !benchmarking
+        && !preempting
+        && runner.is_some()
+    {
+        let mut slot = app.slot.lock().unwrap();
+        if let Some(slot) = slot
+            .as_mut()
+            .filter(|slot| slot.record.id == id && slot.generation == generation)
+        {
+            slot.connected = false;
+            let assigned = worker.requests.lock().unwrap().assigned;
+            app.ready.send_if_modified(|ready| {
+                if ready
+                    .as_ref()
+                    .is_some_and(|ready| Arc::ptr_eq(ready, &worker))
+                {
+                    ready.take();
+                    true
+                } else {
+                    false
+                }
+            });
+            if assigned {
+                worker.announce(|| WorkerEvent::Wait {
+                    kind: WaitKind::WorkerReconnect,
+                    active: true,
+                });
+            }
+            let event = if assigned {
+                SlotEvent::ControlDetached(reason.clone())
+            } else {
+                SlotEvent::StartupDetached(reason.clone())
+            };
+            let _ = events.0.send(event);
+            return;
+        }
+    }
     let (pending, assigned) = worker.disconnect();
     crate::benchmarks::worker_lost(
         &app,
@@ -747,6 +1011,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
             .as_mut()
             .filter(|slot| slot.record.id == id && slot.generation == generation)
             && !assigned
+            && !benchmarking
             && !preempting
         {
             slot.connected = false;
@@ -758,7 +1023,13 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
 }
 
 pub(crate) async fn deliver(worker: &Worker, id: Uuid, event: WorkerEvent) {
-    let sender = worker.requests.lock().unwrap().pending.get(&id).cloned();
+    let sender = worker
+        .requests
+        .lock()
+        .unwrap()
+        .pending
+        .get(&id)
+        .map(|(_, sender)| sender.clone());
     if let Some(sender) = sender {
         let _ = sender.send(event);
     }

@@ -89,6 +89,7 @@ const labels: Record<string, string> = {
   allocating: "Allocating worker",
   booting: "Starting worker",
   reconnecting: "Reconnecting worker",
+  engine_recovering: "Restarting the inference engine",
   waiting_for_vm_stop: "Waiting for previous VM to stop",
   ready: "Worker ready",
   staging: "Preparing Object Storage",

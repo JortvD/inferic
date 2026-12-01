@@ -183,10 +183,38 @@ async fn service(
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
     tokio::pin!(reclaim);
     let mut reclaim_pending = true;
+    let mut restart_used = false;
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
         let command = tokio::select! {
-            error = &mut engine_exit => return Err(error),
+            error = &mut engine_exit => {
+                if restart_used || outgoing.is_some() {
+                    return Err(error);
+                }
+                restart_used = true;
+                reclaim_pending = false;
+                for (_, (task, _)) in tasks.0.drain() {
+                    task.abort();
+                }
+                reports.send(Report::EngineRecovering).await?;
+                let restart = async {
+                    engine.verify_weights(reports).await?;
+                    engine.restart_serving(config, reports, &inference.client).await
+                };
+                let limit = tokio::time::timeout(Duration::from_secs(120), restart);
+                tokio::pin!(limit);
+                loop {
+                    tokio::select! {
+                        result = &mut limit => { result.context("engine recovery exceeded two minutes")??; break; }
+                        command = commands.recv() => if command.is_none() { return Ok(()); },
+                        _ = notice.changed() => return Err(error.context("engine recovery was interrupted by shutdown")),
+                    }
+                }
+                engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
+                reports.send(Report::Ready { context: config.context }).await?;
+                reports.send(Report::BenchmarkAvailable).await?;
+                continue;
+            },
             _ = &mut reclaim, if reclaim_pending => {
                 reclaim_pending = false;
                 reports.send(Report::BenchmarkAvailable).await?;
@@ -288,9 +316,13 @@ async fn service(
                     })
                     .await?;
             }
+            Command::ControlAck { .. } | Command::Reliable { .. } => {
+                anyhow::bail!("unexpected worker control envelope")
+            }
             Command::BenchmarkAck { .. } | Command::BenchmarkCancel { .. } => {}
             Command::Infer {
                 id,
+                attempt: number,
                 request,
                 input,
                 batches,
@@ -301,7 +333,11 @@ async fn service(
                 if let Some((previous, _)) = previous {
                     previous.abort();
                 }
-                let inference = inference.clone();
+                let mut inference = inference.clone();
+                let outgoing_reports = inference.reports.clone();
+                let (scoped, mut attempt_reports) = mpsc::channel(16);
+                inference.reports = scoped.clone();
+                inference.storage = inference.storage.with_reports(scoped);
                 let flow = checkpoint::Flow::new();
                 let attempt = InferenceRequest {
                     id,
@@ -312,11 +348,35 @@ async fn service(
                     gpu,
                     flow: flow.clone(),
                 };
-                let task = tokio::spawn(inference.execute(attempt));
+                let task = tokio::spawn(async move {
+                    let forward = async {
+                        while let Some(message) = attempt_reports.recv().await {
+                            let report = if message.inference_request() == Some(id) {
+                                Report::Attempt {
+                                    id,
+                                    attempt: number,
+                                    message: Box::new(message),
+                                }
+                            } else {
+                                message
+                            };
+                            if outgoing_reports.send(report).await.is_err() {
+                                break;
+                            }
+                        }
+                    };
+                    tokio::join!(inference.execute(attempt), forward);
+                });
                 tasks.0.insert(id, (task, flow));
             }
-            Command::Infer { id, .. } => {
-                reports.send(Report::Draining { id }).await?;
+            Command::Infer { id, attempt, .. } => {
+                reports
+                    .send(Report::Attempt {
+                        id,
+                        attempt,
+                        message: Box::new(Report::Draining { id }),
+                    })
+                    .await?;
             }
             Command::Cancel { id } | Command::Completed { id } => {
                 if let Some((task, _)) = tasks.0.remove(&id) {

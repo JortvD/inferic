@@ -266,94 +266,81 @@ pub async fn start(
     ]
     .into_iter()
     .peekable();
-    let gpu_checkpoint = loop {
-        let (key, title, fast, gpu_checkpoint) =
-            profiles.next().expect("at least one engine profile");
-        let phase = Phase::start(
+    let gpu_checkpoint =
+        loop {
+            let (key, title, fast, gpu_checkpoint) =
+                profiles.next().expect("at least one engine profile");
+            let phase = Phase::start(
             reports,
             key,
             title,
-            Some("Load weights, initialize CUDA, and wait for the model endpoint.".into()),
+            Some(if fast {
+                "Fast startup with multimodal profiling skipped. Image inputs remain enabled."
+            } else {
+                "Fallback startup with full multimodal profiling."
+            }.into()),
             None,
         )
         .await;
-        let profile = EngineProfile {
-            fast,
-            eager_weights: plan.model_in_ram,
-            gpu_checkpoint,
-        };
-        let mut milestones = startup::Startup::new(reports, key, &phase);
-        let result = start_engine(
-            &docker,
-            config.context,
-            root,
-            &patch_mounts,
-            &config.image,
-            &client,
-            deadline,
-            profile,
-            &mut milestones,
-        )
-        .await;
-        milestones
-            .finish(
-                result
-                    .as_ref()
-                    .copied()
-                    .unwrap_or_else(|_| startup::now_ms()),
-                result.is_ok(),
+            let profile = EngineProfile {
+                fast,
+                eager_weights: plan.model_in_ram,
+                gpu_checkpoint,
+            };
+            let mut milestones = startup::Startup::new(reports, key, &phase);
+            let result = start_engine(
+                &docker,
+                config.context,
+                root,
+                &patch_mounts,
+                &config.image,
+                &client,
+                deadline,
+                profile,
+                &mut milestones,
             )
             .await;
-        match result {
-            Ok(_) => {
-                phase
-                    .done(Some("The vLLM model endpoint is responding.".into()), None)
-                    .await;
-                break gpu_checkpoint;
-            }
-            Err(error) => {
-                let error = engine_error(&docker, error).await;
-                let retry = profiles.peek().is_some() && Instant::now() < deadline;
-                if retry {
+            milestones
+                .finish(
+                    result
+                        .as_ref()
+                        .copied()
+                        .unwrap_or_else(|_| startup::now_ms()),
+                    result.is_ok(),
+                )
+                .await;
+            let result = match result {
+                Ok(_) => readiness_checks(reports, key, &client).await,
+                Err(error) => Err(error),
+            };
+            match result {
+                Ok(()) => {
                     phase
-                        .failed(&anyhow::anyhow!(
-                            "{error:#}
-Trying the next startup profile."
-                        ))
+                        .done(
+                            Some("The vLLM model endpoint passed readiness checks.".into()),
+                            None,
+                        )
                         .await;
-                } else {
-                    phase.failed(&error).await;
-                    return Err(error);
+                    break gpu_checkpoint;
                 }
-                let _ = docker.output(["rm", "-f", ENGINE_NAME]).await;
+                Err(error) => {
+                    let error = engine_error(&docker, error).await;
+                    let retry = profiles.peek().is_some() && Instant::now() < deadline;
+                    if retry {
+                        phase
+                            .failed(&anyhow::anyhow!(
+                                "{error:#}
+Trying the next startup profile."
+                            ))
+                            .await;
+                    } else {
+                        phase.failed(&error).await;
+                        return Err(error);
+                    }
+                    let _ = docker.output(["rm", "-f", ENGINE_NAME]).await;
+                }
             }
-        }
-    };
-    let checks = Phase::start(
-        reports,
-        "probes",
-        "Run inference readiness checks",
-        Some("Verify text generation, function calls, and inline images.".into()),
-        transfer(0, 0, 0, 3),
-    )
-    .await;
-    if let Err(error) = probe(&client, &responses_url(), |name, count| {
-        checks.progress(Some(format!("{name} passed.")), transfer(0, 0, count, 3));
-    })
-    .await
-    {
-        let error = engine_error(&docker, error)
-            .await
-            .context("vLLM startup probes failed");
-        checks.failed(&error).await;
-        return Err(error);
-    }
-    checks
-        .done(
-            Some("Text, function calls, and inline images passed.".into()),
-            transfer(0, 0, 3, 3),
-        )
-        .await;
+        };
     if docker.in_ram() {
         tracing::info!("keeping vLLM image layers in tmpfs while its container is running");
     }
@@ -403,6 +390,37 @@ pub async fn reclaim(
                 .await
         }
     }
+}
+
+async fn readiness_checks(
+    reports: &mpsc::Sender<Report>,
+    key: &str,
+    client: &Client,
+) -> Result<()> {
+    let checks = Phase::start(
+        reports,
+        &format!("{key}/probes"),
+        "Run inference readiness checks",
+        Some("Verify text generation, function calls, and inline images.".into()),
+        transfer(0, 0, 0, 3),
+    )
+    .await;
+    if let Err(error) = probe(client, &responses_url(), |name, count| {
+        checks.progress(Some(format!("{name} passed.")), transfer(0, 0, count, 3));
+    })
+    .await
+    {
+        let error = error.context("vLLM startup probes failed");
+        checks.failed(&error).await;
+        return Err(error);
+    }
+    checks
+        .done(
+            Some("Text, function calls, and inline images passed.".into()),
+            transfer(0, 0, 3, 3),
+        )
+        .await;
+    Ok(())
 }
 
 async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Error {
@@ -530,6 +548,9 @@ async fn start_engine(
         "--limit-mm-per-prompt",
         r#"{"image":4,"video":0,"audio":0}"#,
     ]);
+    if fast {
+        args.push("--skip-mm-profiling");
+    }
     if gpu_checkpoint {
         args.extend(["--kv-transfer-config", crate::gpu_checkpoint::TRANSFER]);
     }

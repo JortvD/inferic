@@ -44,16 +44,51 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     worker::require_worker_binary().await?;
     let cloud = Arc::new(installer::connect(app.owner, input.clone()).await?);
     let inventory = cloud.inventory().await?;
+    let mut installed = app.installed.lock().await;
     app.store.seal(&app.encryption_key, "provider", &input)?;
     app.status
         .lock()
         .unwrap()
         .update_offers(cloud.provider.name(), &inventory.placements);
-    *app.installed.lock().await = Some(cloud);
+    *installed = Some(cloud);
     app.checkpoints_ready.store(false, Ordering::Release);
     app.staging_requested.store(true, Ordering::Release);
     app.wake.notify_one();
     Ok(())
+}
+
+fn is_current(
+    installed: &Option<Arc<installer::Installation>>,
+    cloud: &Arc<installer::Installation>,
+) -> bool {
+    installed
+        .as_ref()
+        .is_some_and(|current| Arc::ptr_eq(current, cloud))
+}
+
+async fn publish_current_offers(
+    app: &Shared,
+    cloud: &Arc<installer::Installation>,
+    placements: &[inferic_provider::Placement],
+) -> bool {
+    let installed = app.installed.lock().await;
+    if !is_current(&installed, cloud) {
+        return false;
+    }
+    app.status
+        .lock()
+        .unwrap()
+        .update_offers(cloud.provider.name(), placements);
+    true
+}
+
+pub async fn refresh_cloud_offers(app: &Shared, cloud: &Arc<installer::Installation>) {
+    match cloud.inventory().await {
+        Ok(inventory) => {
+            publish_current_offers(app, cloud, &inventory.placements).await;
+        }
+        Err(error) => tracing::debug!(%error, "could not refresh dashboard offers"),
+    }
 }
 
 pub async fn refresh_offers(app: Shared) {
@@ -65,21 +100,7 @@ pub async fn refresh_offers(app: Shared) {
         let Some(cloud) = app.installed.lock().await.clone() else {
             continue;
         };
-        match cloud.inventory().await {
-            Ok(inventory) => {
-                let current = app.installed.lock().await;
-                if current
-                    .as_ref()
-                    .is_some_and(|value| Arc::ptr_eq(value, &cloud))
-                {
-                    app.status
-                        .lock()
-                        .unwrap()
-                        .update_offers(cloud.provider.name(), &inventory.placements);
-                }
-            }
-            Err(error) => tracing::debug!(%error, "could not refresh dashboard offers"),
-        }
+        refresh_cloud_offers(&app, &cloud).await;
     }
 }
 
@@ -215,10 +236,9 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     state(app, "looking_for_spot", None);
     let mut inventory = cloud.inventory().await?;
     crate::gpu_scores::Scores::load(&app.store)?.rank(&mut inventory.placements);
-    app.status
-        .lock()
-        .unwrap()
-        .update_offers(cloud.provider.name(), &inventory.placements);
+    if !publish_current_offers(app, &cloud, &inventory.placements).await {
+        return Ok(());
+    }
     if inventory.placements.is_empty() {
         state(
             app,
@@ -262,10 +282,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 continue;
             }
         };
-        app.status.lock().unwrap().placement = Some(json!(offer));
-        state(app, "allocating", None);
         let (reports, mut events) = mpsc::unbounded_channel();
-        let (record, request) = open_slot(app, launch, offer, reports, &cloud.artifacts).await?;
+        let Some((record, request)) = open_slot(app, launch, offer, reports, &cloud).await? else {
+            return Ok(());
+        };
         let result = run_gpu(
             app,
             project.as_ref(),
@@ -299,8 +319,8 @@ async fn open_slot(
     launch: Launch,
     offer: &Offer,
     reports: mpsc::UnboundedSender<SlotEvent>,
-    artifacts: &installer::ArtifactStore,
-) -> Result<(SlotRecord, InstanceRequest)> {
+    cloud: &Arc<installer::Installation>,
+) -> Result<Option<(SlotRecord, InstanceRequest)>> {
     let id = Uuid::new_v4();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let record = SlotRecord {
@@ -313,7 +333,9 @@ async fn open_slot(
         let path = worker::worker_binary_path();
         match tokio::time::timeout(
             Duration::from_secs(8),
-            artifacts.prepare_bootstrap(app.owner, id, manifest, std::path::Path::new(&path)),
+            cloud
+                .artifacts
+                .prepare_bootstrap(app.owner, id, manifest, std::path::Path::new(&path)),
         )
         .await
         {
@@ -332,6 +354,12 @@ async fn open_slot(
     };
     let cloud_init =
         installer::bootstrap::user_data(&app.origin, id, &token, WorkerMode::Infer, bootstrap)?;
+    // A settings save may finish during bootstrap preparation. Commit the launch
+    // using the same installed-provider lock that the settings handler uses.
+    let installed = app.installed.lock().await;
+    if !is_current(&installed, cloud) || app.demand.load(Ordering::Acquire) == 0 {
+        return Ok(None);
+    }
     app.store.start_spot_worker(id, &record, offer)?;
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
@@ -340,7 +368,13 @@ async fn open_slot(
         connected: false,
         generation: 0,
     });
-    Ok((
+    {
+        let mut status = app.status.lock().unwrap();
+        status.placement = Some(json!(offer));
+        status.state = "allocating".into();
+        status.detail = None;
+    }
+    Ok(Some((
         record,
         InstanceRequest {
             id,
@@ -349,7 +383,7 @@ async fn open_slot(
             boot_disk_gib: installer::BOOT_DISK_GIB,
             minimum_vram_gb: installer::MINIMUM_VRAM_GB,
         },
-    ))
+    )))
 }
 
 fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, failed: bool) -> Result<()> {
@@ -855,12 +889,119 @@ mod tests {
             s3_access_key: String::new(),
             s3_secret_key: String::new(),
             max_gpu_hour_cents: 0,
+            allowed_regions: Vec::new(),
         });
         for _ in 0..2 {
             assert!(tick(&app, &mut config).await.is_err());
             assert!(config.is_some());
             assert!(!app.installing.load(Ordering::Acquire));
         }
+    }
+
+    struct OfferScan {
+        placement: inferic_provider::Placement,
+        started: tokio::sync::Notify,
+        ready: tokio::sync::Notify,
+    }
+
+    impl inferic_provider::Provider for OfferScan {
+        fn name(&self) -> &'static str {
+            "fixture"
+        }
+
+        fn inventory(&self, _: u32) -> inferic_provider::Request<'_, inferic_provider::Inventory> {
+            Box::pin(async {
+                self.started.notify_one();
+                self.ready.notified().await;
+                Ok(inferic_provider::Inventory {
+                    placements: vec![self.placement.clone()],
+                    projects: Vec::new(),
+                })
+            })
+        }
+
+        fn project(&self, _: &str) -> Result<Box<dyn ComputeProject>> {
+            unreachable!()
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_placement_policy_cannot_publish_offers_or_commit_a_launch() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        *app.manifest.lock().unwrap() = None;
+        app.demand.store(1, Ordering::Release);
+        let artifacts = Arc::new(
+            installer::ArtifactStore::new(
+                "fixture".into(),
+                "eu-north1".into(),
+                "storage.example.test".into(),
+                "fixture".into(),
+                "fixture".into(),
+            )
+            .unwrap(),
+        );
+        let provider = |region: &str, price| {
+            Arc::new(OfferScan {
+                placement: inferic_provider::Placement {
+                    offer: Offer {
+                        project_id: "project-fixture".into(),
+                        region: region.into(),
+                        platform: "gpu-h200-sxm".into(),
+                        preset: "fixture".into(),
+                        gpu: "H200".into(),
+                        count: 1,
+                        vram_gb_per_gpu: 141,
+                        gpu_hour_microusd: price,
+                    },
+                    subnet_id: "subnet-fixture".into(),
+                },
+                started: Default::default(),
+                ready: Default::default(),
+            })
+        };
+        let old_policy = provider("eu-north1", 1_000_000);
+        let new_policy = provider("eu-north2", 500_000);
+        let installation = |provider: Arc<OfferScan>| {
+            Arc::new(installer::Installation {
+                provider,
+                artifacts: artifacts.clone(),
+                bucket_project: "project-fixture".into(),
+            })
+        };
+        let old = installation(old_policy.clone());
+        let new = installation(new_policy.clone());
+        *app.installed.lock().await = Some(old.clone());
+
+        let stale_scan = tokio::spawn({
+            let app = app.clone();
+            let old = old.clone();
+            async move { refresh_cloud_offers(&app, &old).await }
+        });
+        old_policy.started.notified().await;
+        *app.installed.lock().await = Some(new.clone());
+        new_policy.ready.notify_one();
+        refresh_cloud_offers(&app, &new).await;
+        old_policy.ready.notify_one();
+        stale_scan.await.unwrap();
+
+        let offers = serde_json::to_value(&app.status.lock().unwrap().offers).unwrap();
+        assert_eq!(offers.as_array().unwrap().len(), 1);
+        assert_eq!(offers[0]["region"], "eu-north2");
+        assert_eq!(offers[0]["gpu_hour_microusd"], 500_000);
+
+        let (reports, _) = mpsc::unbounded_channel();
+        let stale = open_slot(
+            &app,
+            instance_request().launch,
+            &old_policy.placement.offer,
+            reports,
+            &old,
+        )
+        .await
+        .unwrap();
+        assert!(stale.is_none());
+        assert!(app.slot.lock().unwrap().is_none());
     }
 
     struct SlowProvider(tokio::sync::Notify);

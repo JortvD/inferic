@@ -1,6 +1,5 @@
 import { Fragment, useEffect, useState } from "react";
-import { errorMessage } from "./api";
-import { elapsed } from "./format";
+import { apiFetch, errorMessage } from "./api";
 import { Badge, Button, Card, DataTable, muted, Notice } from "./ui";
 
 interface RequestTiming {
@@ -32,7 +31,8 @@ interface NumericTiming {
   last_token_to_completion_ms: number | null;
 }
 
-const duration = (value?: number | null) => value == null ? "—" : elapsed(value);
+const milliseconds = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
+const duration = (value?: number | null) => value == null ? "—" : milliseconds.format(value) + " ms";
 const count = (value?: number | null) => value == null ? "—" : value.toLocaleString();
 const timingFields = [
   ["Body read", "body_read_ms"],
@@ -41,6 +41,9 @@ const timingFields = [
   ["Worker wait", "worker_wait_ms"],
   ["vLLM queue", "vllm_queue_ms"],
   ["vLLM prefill", "vllm_prefill_ms"],
+  ["First model token", "first_model_token_ms"],
+  ["First useful output", "first_useful_output_ms"],
+  ["Total time", "terminal_ms"],
   ["p95 token delivery gap", "p95_stream_gap_ms"],
   ["Last token to completion", "last_token_to_completion_ms"],
 ] as const;
@@ -66,7 +69,7 @@ export function RecentRequests() {
       try {
         const params = new URLSearchParams({ page: String(page) });
         if (snapshot !== undefined) params.set("snapshot", String(snapshot));
-        const response = await fetch("/api/requests?" + params, { cache: "no-store", signal: controller.signal });
+        const response = await apiFetch("/api/requests?" + params, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`Could not load recent requests (HTTP ${response.status}).`);
         const next: RequestPage = await response.json();
         if (controller.signal.aborted) return;
@@ -107,7 +110,7 @@ export function RecentRequests() {
               <td>{duration(request.timing?.first_useful_output_ms ?? request.first_output_ms)}</td>
               <td>{duration(request.timing?.terminal_ms)}</td>
               <td className="whitespace-nowrap">{request.recovery_ms === null ? "—" :
-                `${elapsed(request.recovery_ms)} · ${request.recoveries} ${request.recoveries === 1 ? "recovery" : "recoveries"}`}</td>
+                `${duration(request.recovery_ms)} · ${request.recoveries} ${request.recoveries === 1 ? "recovery" : "recoveries"}`}</td>
               <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
                 request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
             </tr>
@@ -116,6 +119,7 @@ export function RecentRequests() {
                 {timingFields.map(([label, field]) => <div key={field}>
                   <dt className="text-xs text-slate-600">{label}</dt><dd>{duration(request.timing?.[field])}</dd>
                 </div>)}
+                <div><dt className="text-xs text-slate-600">Last recovery</dt><dd>{duration(request.recovery_ms)}</dd></div>
                 {([
                   ["Prompt tokens", request.timing.prompt_tokens],
                   ["Cached tokens", request.timing.cached_tokens],

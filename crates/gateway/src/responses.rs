@@ -446,6 +446,7 @@ async fn stream(
                 }
                 WorkerEvent::BatchSaved(batch) => {
                     if !journal.saved(batch) {
+                        app.metrics.checkpoint_failed();
                         return Err("worker checkpoint acknowledgement is out of order".into());
                     }
                     continue;

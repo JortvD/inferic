@@ -162,33 +162,63 @@ fn sse_data(bytes: &[u8]) -> Vec<Value> {
         .collect()
 }
 
+async fn dashboard_cookie(
+    router: &axum::Router,
+    origin: &str,
+    username: &str,
+    password: &str,
+) -> String {
+    let host = origin.split_once("://").unwrap().1;
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/login")
+                .header("host", host)
+                .header("origin", origin)
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    json!({"username": username, "password": password}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookie = response.headers()["set-cookie"].to_str().unwrap();
+    assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+    assert_eq!(cookie.contains("; Secure"), origin.starts_with("https://"));
+    cookie.split(';').next().unwrap().to_owned()
+}
+
 #[tokio::test]
 async fn remote_dashboard_requires_its_own_login_and_a_same_origin_for_writes() {
     let dir = TestDir::new();
     let app = app(&dir);
     let password = "separate-dashboard-password";
-    let login = format!("Basic {}", STANDARD.encode(format!("inferic:{password}")));
     let router = public_router(app.clone()).merge(remote_dashboard_router(app, password));
     let host = "inferic.example.test";
-    let get = |host: &str, authorization: &str| {
+    let login =
+        dashboard_cookie(&router, "https://inferic.example.test", "inferic", password).await;
+    let get = |host: &str, cookie: &str| {
         Request::get("/api/status")
             .header("host", host)
-            .header("authorization", authorization)
+            .header("cookie", cookie)
             .body(Body::empty())
             .unwrap()
     };
     let response = router
         .clone()
-        .oneshot(get(host, &format!("Bearer {TOKEN}")))
+        .oneshot(
+            Request::get("/api/status")
+                .header("host", host)
+                .header("authorization", format!("Bearer {TOKEN}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(
-        response.headers()["www-authenticate"]
-            .to_str()
-            .unwrap()
-            .starts_with("Basic ")
-    );
+    assert!(!response.headers().contains_key("www-authenticate"));
     let response = router.clone().oneshot(get(host, &login)).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["cache-control"], "private, no-store");
@@ -205,7 +235,7 @@ async fn remote_dashboard_requires_its_own_login_and_a_same_origin_for_writes() 
     ] {
         let mut request = Request::post("/api/worker/settings")
             .header("host", host)
-            .header("authorization", &login)
+            .header("cookie", &login)
             .header("content-type", "application/json");
         if let Some(origin) = origin {
             request = request.header("origin", origin);
@@ -228,18 +258,340 @@ async fn remote_dashboard_requires_its_own_login_and_a_same_origin_for_writes() 
 }
 
 #[tokio::test]
+async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
+    use crate::{admin::dashboard_router, dashboard_auth::Auth};
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let password = "separate-dashboard-password";
+    let origin = "http://127.0.0.1:8781";
+    let host = "127.0.0.1:8781";
+    let router = public_router(app.clone()).merge(dashboard_router(
+        app.clone(),
+        Auth::new(password.to_owned(), None),
+        false,
+    ));
+    async fn call(
+        router: &axum::Router,
+        origin: &str,
+        path: &str,
+        cookie: Option<&str>,
+        body: Option<Value>,
+    ) -> (StatusCode, Value, Option<String>) {
+        let mut request = Request::builder()
+            .uri(path)
+            .header("host", origin.split_once("://").unwrap().1);
+        if let Some(cookie) = cookie {
+            request = request.header("cookie", cookie);
+        }
+        let body = if let Some(payload) = body {
+            request = request
+                .method("POST")
+                .header("origin", origin)
+                .header("content-type", "application/json");
+            Body::from(payload.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = router
+            .clone()
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let cookie = response.headers().get("set-cookie").map(|cookie| {
+            cookie
+                .to_str()
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_owned()
+        });
+        let bytes = to_bytes(response.into_body(), 65536).await.unwrap();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+            cookie,
+        )
+    }
+
+    assert_eq!(
+        call(&router, origin, "/api/status", None, None).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let admin = dashboard_cookie(&router, origin, "inferic", password).await;
+    let signup = |username: &str, token: &str| json!({"username": username, "password": "my-long-passphrase", "token": token});
+    let mut users = Vec::new();
+    for username in ["alice", "bob"] {
+        let (status, invite, _) = call(
+            &router,
+            origin,
+            "/api/invites",
+            Some(&admin),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED);
+        let url = invite["url"].as_str().unwrap();
+        let token = url
+            .strip_prefix(&format!("{origin}/signup#invite="))
+            .unwrap();
+        let (status, account, cookie) = call(
+            &router,
+            origin,
+            "/api/auth/signup",
+            None,
+            Some(signup(username, token)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(account["username"], username);
+        assert_eq!(account["role"], "user");
+        assert_eq!(
+            call(
+                &router,
+                origin,
+                "/api/auth/signup",
+                None,
+                Some(signup("other", token))
+            )
+            .await
+            .0,
+            StatusCode::GONE
+        );
+        users.push(cookie.unwrap());
+    }
+
+    for path in [
+        "/api/status",
+        "/api/metrics",
+        "/api/workers",
+        "/api/benchmarks",
+        "/api/requests",
+        "/api/worker/placement",
+        "/api/users",
+    ] {
+        assert_eq!(
+            call(&router, origin, path, Some(&users[0]), None).await.0,
+            StatusCode::FORBIDDEN,
+            "{path}"
+        );
+    }
+    let (_, first_key, _) = call(
+        &router,
+        origin,
+        "/api/keys",
+        Some(&users[0]),
+        Some(json!({"name":"Alice's key"})),
+    )
+    .await;
+    let key_id = first_key["id"].as_str().unwrap();
+    let key = first_key["key"].as_str().unwrap();
+    let (_, bob_keys, _) = call(&router, origin, "/api/keys", Some(&users[1]), None).await;
+    assert_eq!(bob_keys, json!([]));
+    let (_, admin_keys, _) = call(&router, origin, "/api/keys", Some(&admin), None).await;
+    assert!(
+        admin_keys
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["id"] == key_id && entry["owner"] == "alice")
+    );
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            &format!("/api/keys/{key_id}"),
+            Some(&users[1]),
+            Some(json!({"name":"Other"}))
+        )
+        .await
+        .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            &format!("/api/keys/{key_id}/revoke"),
+            Some(&users[1]),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(app.store.authenticate_api_key(key).unwrap().is_some());
+
+    let cross_origin = Request::post("/api/keys")
+        .header("host", host)
+        .header("origin", "http://localhost:8781")
+        .header("cookie", &users[0])
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"name":"Cross-origin"}"#))
+        .unwrap();
+    assert_eq!(
+        router.clone().oneshot(cross_origin).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    let second_login = dashboard_cookie(&router, origin, "Alice", "my-long-passphrase").await;
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            "/api/auth/logout",
+            Some(&second_login),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            "/api/auth/session",
+            Some(&second_login),
+            None
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            "/api/users/alice/disable",
+            Some(&admin),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(
+        call(&router, origin, "/api/auth/session", Some(&users[0]), None)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert!(app.store.authenticate_api_key(key).unwrap().is_none());
+    assert!(app.store.authenticate_api_key(TOKEN).unwrap().is_some());
+
+    let expired = "A".repeat(43);
+    let expired_digest = <sha2::Sha256 as sha2::Digest>::digest(expired.as_bytes());
+    app.store
+        .create_invite(
+            &expired_digest,
+            &Uuid::new_v4().to_string(),
+            store::now() as i64,
+        )
+        .unwrap();
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            "/api/auth/signup",
+            None,
+            Some(signup("expired", &expired))
+        )
+        .await
+        .0,
+        StatusCode::GONE
+    );
+
+    let (_, invite, _) = call(
+        &router,
+        origin,
+        "/api/invites",
+        Some(&admin),
+        Some(json!({})),
+    )
+    .await;
+    let (_, entries, _) = call(&router, origin, "/api/users", Some(&admin), None).await;
+    let pending = entries["invites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|invite| {
+            invite["redeemed_by"].is_null() && invite["expires_at"].as_u64().unwrap() > store::now()
+        })
+        .unwrap();
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            &format!("/api/invites/{}/revoke", pending["id"].as_str().unwrap()),
+            Some(&admin),
+            Some(json!({}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    let revoked = invite["url"]
+        .as_str()
+        .unwrap()
+        .split_once("#invite=")
+        .unwrap()
+        .1;
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            "/api/auth/signup",
+            None,
+            Some(signup("revoked", revoked))
+        )
+        .await
+        .0,
+        StatusCode::GONE
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn dashboard_session_expires() {
+    use crate::{admin::dashboard_router, dashboard_auth::Auth};
+    let dir = TestDir::new();
+    let password = "separate-dashboard-password";
+    let router = dashboard_router(app(&dir), Auth::new(password.to_owned(), None), false);
+    let cookie = dashboard_cookie(&router, "http://localhost:8781", "inferic", password).await;
+    let request = || {
+        Request::get("/api/auth/session")
+            .header("host", "localhost:8781")
+            .header("cookie", &cookie)
+            .body(Body::empty())
+            .unwrap()
+    };
+    assert_eq!(
+        router.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::OK
+    );
+    tokio::time::advance(Duration::from_secs(86_400)).await;
+    assert_eq!(
+        router.oneshot(request()).await.unwrap().status(),
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
 async fn api_keys_require_dashboard_access_and_only_return_secret_at_creation() {
-    use base64::{Engine, engine::general_purpose::STANDARD};
     let dir = TestDir::new();
     let app = app(&dir);
     let router = public_router(app.clone()).merge(crate::admin::remote_dashboard_router(
         app.clone(),
         "dashboard-test-password",
     ));
-    let login = format!(
-        "Basic {}",
-        STANDARD.encode("inferic:dashboard-test-password")
-    );
+    let login = dashboard_cookie(
+        &router,
+        "https://inferic.example.test",
+        "inferic",
+        "dashboard-test-password",
+    )
+    .await;
     let host = "inferic.example.test";
     let send = |path: &str, auth: Option<&str>, origin: &str, body: Value| {
         let mut request = Request::post(path)
@@ -247,7 +599,7 @@ async fn api_keys_require_dashboard_access_and_only_return_secret_at_creation() 
             .header("origin", origin)
             .header("content-type", "application/json");
         if let Some(auth) = auth {
-            request = request.header("authorization", auth);
+            request = request.header("cookie", auth);
         }
         request.body(Body::from(body.to_string())).unwrap()
     };
@@ -322,7 +674,7 @@ async fn api_keys_require_dashboard_access_and_only_return_secret_at_creation() 
     let list = || {
         Request::get("/api/keys")
             .header("host", host)
-            .header("authorization", &login)
+            .header("cookie", &login)
             .body(Body::empty())
             .unwrap()
     };
@@ -386,11 +738,14 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
             .admit_request(Uuid::new_v4(), &expired.to_string())
             .unwrap()
     );
-    let generated = store.create_api_key("Tracked", None).unwrap();
+    let generated = store
+        .create_api_key("Tracked", None, None)
+        .unwrap()
+        .unwrap();
     let id = store.authenticate_api_key(&generated.key).unwrap().unwrap();
     let request = Uuid::new_v4();
     assert!(store.admit_request(request, &id).unwrap());
-    assert!(store.revoke_api_key(generated.id).unwrap());
+    assert!(store.revoke_api_key(generated.id, None).unwrap());
     assert!(!store.admit_request(Uuid::new_v4(), &id).unwrap());
     store.end(request, "Completed", 123).unwrap();
     store.end(request, "Failed", 1000).unwrap();
@@ -406,7 +761,7 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
         .unwrap();
     assert_eq!(secret_found, 0);
     let store = store::Store::open(&path).unwrap();
-    let rows = serde_json::to_value(store.api_keys().unwrap()).unwrap();
+    let rows = serde_json::to_value(store.api_keys(None).unwrap()).unwrap();
     let row = rows
         .as_array()
         .unwrap()
@@ -481,6 +836,7 @@ async fn request_pages_hold_twenty_and_exclude_arrivals_after_the_snapshot() {
     assert_eq!(second["total"], 42);
     assert_eq!(second["requests"].as_array().unwrap().len(), 20);
     assert_eq!(second["requests"][0]["id"], sorted[21]);
+
 }
 
 #[tokio::test]
@@ -527,7 +883,12 @@ async fn models_does_not_launch_and_admin_is_loopback_only() {
             .status(),
         StatusCode::NOT_FOUND
     );
-    let router = admin_router(app);
+    let password = "separate-dashboard-password";
+    let router = crate::admin::dashboard_router(
+        app,
+        crate::dashboard_auth::Auth::new(password.to_owned(), None),
+        false,
+    );
     assert_eq!(
         router
             .clone()
@@ -543,7 +904,7 @@ async fn models_does_not_launch_and_admin_is_loopback_only() {
             .await
             .unwrap()
             .status(),
-        StatusCode::OK
+        StatusCode::UNAUTHORIZED
     );
 }
 
@@ -1487,6 +1848,40 @@ fn spot_worker_history_paginates_without_repeating_rows() {
 }
 
 #[test]
+fn upgrade_preserves_existing_inference_keys_without_assigning_an_owner() {
+    let dir = TestDir::new();
+    let path = dir.0.join("legacy.sqlite");
+    let id = Uuid::new_v4().to_string();
+    {
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch(
+            "CREATE TABLE api_keys (
+                id TEXT PRIMARY KEY, digest BLOB NOT NULL UNIQUE, prefix TEXT NOT NULL,
+                name TEXT NOT NULL, created_at INTEGER NOT NULL, expires_at INTEGER,
+                revoked_at INTEGER, last_used_at INTEGER, requests INTEGER NOT NULL DEFAULT 0,
+                completed INTEGER NOT NULL DEFAULT 0, failed INTEGER NOT NULL DEFAULT 0,
+                output_tokens INTEGER NOT NULL DEFAULT 0
+            );",
+        )
+        .unwrap();
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(TOKEN.as_bytes());
+        db.execute(
+            "INSERT INTO api_keys(id,digest,prefix,name,created_at,requests) VALUES (?,?,?,?,?,?)",
+            rusqlite::params![id, &digest[..], &TOKEN[..12], "Legacy key", 100, 4],
+        )
+        .unwrap();
+    }
+    for _ in 0..2 {
+        let store = store::Store::open(&path).unwrap();
+        assert_eq!(store.authenticate_api_key(TOKEN).unwrap(), Some(id.clone()));
+        let rows = serde_json::to_value(store.api_keys(None).unwrap()).unwrap();
+        assert_eq!(rows[0]["requests"], 4);
+        assert!(rows[0]["owner"].is_null());
+        assert!(store.api_keys(Some("new-user")).unwrap().is_empty());
+    }
+}
+
+#[test]
 fn upgrade_removes_legacy_payloads_and_retains_timings() {
     let dir = TestDir::new();
     let path = dir.0.join("cache.sqlite");
@@ -1552,6 +1947,8 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             ram_total_bytes: Some(256),
             vram_used_bytes: Some(64),
             vram_total_bytes: Some(128),
+            output_tokens_per_second: Some(125.0),
+            prefill_tokens_per_second: Some(250.0),
         },
     );
     tokio::time::advance(Duration::from_secs(2)).await;
@@ -1571,18 +1968,47 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points.len(), 2);
     assert_eq!(points[0]["pending_checkpoint_bytes"], 0);
     assert_eq!(points[1]["tokens_per_second"], 2.0);
+    assert_eq!(points[1]["output_tokens_per_second"], 125.0);
+    assert_eq!(points[1]["prefill_tokens_per_second"], 250.0);
     assert_eq!(points[1]["live_requests"], 1);
     assert_eq!(points[1]["dispatched_requests"], 1);
     assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
     assert!(points[0]["worker"].is_null());
     assert_eq!(points[1]["worker_id"], active.id.to_string());
     assert_eq!(points[1]["worker"]["gpu_percent"], 80.0);
+    let batch = protocol::CheckpointBatch {
+        first: 0,
+        end: 1,
+        object: protocol::CheckpointObject {
+            key: "test-checkpoint".into(),
+            bytes: 42,
+            sha256: "a".repeat(64),
+        },
+    };
+    deliver(&active, id, WorkerEvent::BatchSaved(batch.clone())).await;
+    tokio::task::yield_now().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::task::yield_now().await;
+    let response = admin.clone().oneshot(endpoint()).await.unwrap();
+    let points: Vec<Value> =
+        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+    let latest = points.last().unwrap();
+    assert_eq!(latest["pending_checkpoint_bytes"], 0);
+    assert_eq!(latest["confirmed_checkpoint_batches"], 1);
+    assert_eq!(latest["confirmed_checkpoint_bytes"], 42);
+    assert!(latest["checkpoint_confirmed_at"].is_number());
+    deliver(&active, id, WorkerEvent::BatchSaved(batch)).await;
+    tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(12)).await;
     tokio::task::yield_now().await;
     let response = admin.oneshot(endpoint()).await.unwrap();
     let points: Vec<Value> =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert!(points.last().unwrap()["worker"].is_null());
+    let latest = points.last().unwrap();
+    assert!(latest["output_tokens_per_second"].is_null());
+    assert_eq!(latest["confirmed_checkpoint_batches"], 0);
+    assert!(latest["checkpoint_failed_at"].is_number());
     sampler.abort();
 }
 

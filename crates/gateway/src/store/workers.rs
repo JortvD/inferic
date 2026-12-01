@@ -478,6 +478,19 @@ impl Store {
         })
     }
 
+    pub fn worker_summary(&self, id: Uuid) -> Result<Option<WorkerRecord>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                &format!("SELECT {FIELDS} FROM spot_workers WHERE id=?"),
+                [id.to_string()],
+                read_worker,
+            )
+            .optional()?)
+    }
+
     pub fn worker(&self, id: Uuid) -> Result<Option<WorkerDetail>> {
         let db = self.0.lock().unwrap();
         let id = id.to_string();

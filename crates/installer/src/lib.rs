@@ -8,7 +8,9 @@ pub use staging::{Staging, StagingConnection, StagingEvent, StagingReporter, sta
 
 mod nebius_setup;
 
-pub use nebius_setup::{DiscoveredProjects, NebiusSetup, ProjectDiscovery, connect, discover};
+pub use nebius_setup::{
+    DiscoveredProjects, NebiusSetup, ProjectDiscovery, connect, discover, placement_provider,
+};
 
 use anyhow::Result;
 use inferic_provider::{Inventory, Placement, Provider};
@@ -16,7 +18,7 @@ use std::sync::Arc;
 
 pub struct Installation {
     pub provider: Arc<dyn Provider>,
-    pub artifacts: ArtifactStore,
+    pub artifacts: Arc<ArtifactStore>,
     pub bucket_project: String,
 }
 

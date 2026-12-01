@@ -510,14 +510,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             crate::benchmarks::report(&app, &worker, id, event).await;
                         }
                         Report::Resources { sample } => {
-                            let reservation = app.benchmark.lock().unwrap();
-                            if !reservation
-                                .current
-                                .as_ref()
-                                .is_some_and(|(_, worker)| worker.id == id)
-                            {
-                                app.metrics.worker_sample(id, sample);
-                            }
+                            app.metrics.worker_sample(id, sample);
                         }
                         Report::Ready { context } => {
                             if context == artifacts::CONTEXT_LIMIT {
@@ -563,7 +556,11 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             id: Some(id),
                             message,
                             retryable,
+                            checkpoint,
                         } => {
+                            if checkpoint {
+                                app.metrics.checkpoint_failed();
+                            }
                             deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
                         }
                         Report::Draining { id } => {
@@ -607,6 +604,7 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         Report::Handoff { gpu } => {
                             let gpu = gpu.filter(|snapshot| snapshot.worker == id);
                             let saved = gpu.is_some();
+                            app.metrics.checkpoint_handoff(id, saved);
                             if let Some(gpu) = gpu {
                                 let active: Vec<_> = worker
                                     .requests

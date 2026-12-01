@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { errorMessage, post } from "./api";
+import { apiFetch, errorMessage, post } from "./api";
 import { elapsed, formatPrice } from "./format";
-import { Actions, Badge, Button, Card, DataTable, Facts, Field, link, muted, Notice, Page, PageHeading, Select } from "./ui";
+import { Actions, Badge, Button, Card, DataTable, Facts, Field, link, muted, Notice, PageHeading, Select } from "./ui";
 
 type Mode = "simple" | "deep";
 type Group = "solo" | "concurrent" | "long_context";
@@ -67,7 +67,7 @@ function usePolling<T>(path: string, delay = 3000) {
     let timer: number | undefined;
     async function refresh() {
       try {
-        const response = await fetch(path, { cache: "no-store", signal: controller.signal });
+        const response = await apiFetch(path, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`Could not load data (HTTP ${response.status}).`);
         const value = await response.json() as T;
         if (!controller.signal.aborted) {
@@ -103,7 +103,10 @@ function Cancel({ run, onError }: { run: Run; onError: (message: string) => void
 
 export function Benchmarks() {
   const [mode, setMode] = useState<Mode>("simple");
-  const [pages, setPages] = useState<number[]>([]);
+  const [pages, setPages] = useState<number[]>(() => {
+    const before = Number(new URLSearchParams(window.location.search).get("before"));
+    return Number.isSafeInteger(before) && before > 0 ? [before] : [];
+  });
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const before = pages.at(-1);
@@ -111,7 +114,7 @@ export function Benchmarks() {
   const data = listing.data;
   const minutes = mode === "simple" ? 30 : 120;
   const cost = data?.offer ? data.offer.count * data.offer.gpu_hour_microusd * minutes / 60 : null;
-  return <Page>
+  return <>
     <PageHeading title="Benchmarks" description="Compare inference profiles using the same GPU and pinned Qwen model." />
     <Card title="Start a benchmark" titleId="start-benchmark">
       <div className="grid gap-5 sm:grid-cols-[1fr_auto] sm:items-end">
@@ -131,7 +134,7 @@ export function Benchmarks() {
           try {
             const response = await post("/api/benchmarks", { mode });
             const run = await response.json() as { id: string };
-            window.location.assign(`/benchmarks/${run.id}`);
+            window.location.assign(`/settings/benchmarks/${run.id}`);
           } catch (error) { setError(errorMessage(error)); setStarting(false); }
         }}>{starting ? "Reserving worker…" : "Start benchmark"}</Button>
       </div>
@@ -143,7 +146,7 @@ export function Benchmarks() {
         {data.runs.map(run => {
           const gpu = run.hardware?.gpus?.[0];
           return <tr key={run.id}>
-            <td><a href={`/benchmarks/${run.id}`} className={link}>{label(run.mode)}</a>
+            <td><a href={`/settings/benchmarks/${run.id}`} className={link}>{label(run.mode)}</a>
               <div className="whitespace-nowrap text-xs text-slate-500">{date(run.started_ms)}</div></td>
             <td className="whitespace-nowrap">{gpu?.name ?? "Awaiting observation"}
               <div className="text-xs text-slate-500">{decimal(gpu?.vram_mib == null ? null : gpu.vram_mib / 1024, " GiB")}</div></td>
@@ -159,7 +162,7 @@ export function Benchmarks() {
         <Button disabled={data?.next_before == null} onClick={() => data?.next_before != null && setPages(old => [...old, data.next_before!])}>Older</Button>
       </Actions></div>}
     </Card>
-  </Page>;
+  </>;
 }
 
 function useEvidence(id: string, through: number) {
@@ -172,7 +175,7 @@ function useEvidence(id: string, through: number) {
     async function more() {
       try {
         const path = `/api/benchmarks/${id}/events?after=${cursor}&limit=500`;
-        const response = await fetch(path, { signal: controller.signal, cache: "no-store" });
+        const response = await apiFetch(path, { signal: controller.signal, cache: "no-store" });
         if (!response.ok) throw new Error(`Could not load evidence (HTTP ${response.status}).`);
         const page = await response.json() as EvidencePage;
         if (controller.signal.aborted) return;
@@ -300,9 +303,9 @@ export function BenchmarkDetail({ id }: { id: string }) {
   const [logLimit, setLogLimit] = useState(30);
   const [show, setShow] = useState<string | null>(null);
   const document = summary.data;
-  if (!document || document.run.id !== id) return <Page><PageHeading title="Benchmark" />
+  if (!document || document.run.id !== id) return <><PageHeading title="Benchmark" />
     {summary.error ? <Notice tone="error">{summary.error}</Notice> : <p className={muted}>Loading benchmark…</p>}
-  </Page>;
+  </>;
   const { run, completeness } = document;
   const { candidates, recommendation } = document.ranking.results;
   const current = candidates.find(candidate => candidate.id === selected?.id && candidate.phase === selected?.phase);
@@ -327,8 +330,8 @@ export function BenchmarkDetail({ id }: { id: string }) {
   };
   const gpuField = (event: Evidence, field: string) => number((event.data.gpu as Fields | null | undefined)?.[field]);
   const end = Math.max(60_000, events.at(-1)?.offset_ms ?? 0);
-  return <Page>
-    <a href="/benchmarks" className={link}>← Benchmark runs</a>
+  return <>
+    <a href="/settings?tab=benchmarks" className={link}>← Benchmark runs</a>
     <PageHeading title={`${label(run.mode)} benchmark`} description={`Started ${date(run.started_ms)} · Worker-local measurements`}
       action={<Cancel run={run} onError={setError} />} />
     {(error || summary.error || feedError) && <Notice tone="error">{error || summary.error || feedError}</Notice>}
@@ -436,5 +439,5 @@ export function BenchmarkDetail({ id }: { id: string }) {
       </ul> : <p className={muted}>No logs match this selection.</p>}
       {logs.length > logLimit && <Button className="mt-3" onClick={() => setLogLimit(n => n + 30)}>More logs</Button>}
     </Card>
-  </Page>;
+  </>;
 }

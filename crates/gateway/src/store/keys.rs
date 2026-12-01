@@ -29,6 +29,7 @@ pub struct ApiKey {
     id: String,
     prefix: String,
     name: String,
+    owner: Option<String>,
     created_at: i64,
     expires_at: Option<i64>,
     revoked_at: Option<i64>,
@@ -47,40 +48,64 @@ pub struct CreatedKey {
 }
 
 impl Store {
-    pub fn create_api_key(&self, name: &str, expiry: Option<i64>) -> Result<CreatedKey> {
+    pub fn create_api_key(
+        &self,
+        name: &str,
+        expiry: Option<i64>,
+        owner: Option<&str>,
+    ) -> Result<Option<CreatedKey>> {
         let mut bytes = [0; 32];
         OsRng
             .try_fill_bytes(&mut bytes)
             .map_err(|error| anyhow::anyhow!("generate API key: {error}"))?;
         let key = format!("inf_{}", URL_SAFE_NO_PAD.encode(bytes));
-        let id = self.insert_api_key(&key, name, expiry)?;
-        Ok(CreatedKey { id, key })
+        Ok(self
+            .insert_api_key(&key, name, expiry, owner)?
+            .map(|id| CreatedKey { id, key }))
     }
 
-    fn insert_api_key(&self, key: &str, name: &str, expiry: Option<i64>) -> Result<Uuid> {
+    fn insert_api_key(
+        &self,
+        key: &str,
+        name: &str,
+        expiry: Option<i64>,
+        owner: Option<&str>,
+    ) -> Result<Option<Uuid>> {
         let id = Uuid::new_v4();
         let digest = Sha256::digest(key.as_bytes());
-        self.0.lock().unwrap().execute(
-            "INSERT INTO api_keys(id,digest,prefix,name,created_at,expires_at) VALUES (?,?,?,?,?,?)",
-            params![id.to_string(), &digest[..], &key[..12], name, now() as i64, expiry],
+        let inserted = self.0.lock().unwrap().execute(
+            "INSERT INTO api_keys(id,digest,prefix,name,created_at,expires_at,owner)
+             SELECT ?1,?2,?3,?4,?5,?6,?7 WHERE ?7 IS NULL OR EXISTS(
+               SELECT 1 FROM dashboard_users WHERE username=?7 AND disabled_at IS NULL)",
+            params![
+                id.to_string(),
+                &digest[..],
+                &key[..12],
+                name,
+                now() as i64,
+                expiry,
+                owner
+            ],
         )?;
-        Ok(id)
+        Ok((inserted == 1).then_some(id))
     }
 
     #[cfg(test)]
     pub fn seed_api_key(&self, key: &str, expires_at: Option<i64>) -> Result<Uuid> {
-        self.insert_api_key(key, "Fixture", expires_at)
+        Ok(self
+            .insert_api_key(key, "Fixture", expires_at, None)?
+            .unwrap())
     }
 
-    pub fn api_keys(&self) -> Result<Vec<ApiKey>> {
+    pub fn api_keys(&self, owner: Option<&str>) -> Result<Vec<ApiKey>> {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
-            "SELECT id,prefix,name,created_at,expires_at,revoked_at,last_used_at,requests,completed,failed,output_tokens
-             FROM api_keys ORDER BY created_at DESC, rowid DESC",
+            "SELECT id,prefix,name,created_at,expires_at,revoked_at,last_used_at,requests,completed,failed,output_tokens,owner
+             FROM api_keys WHERE (?1 IS NULL OR owner=?1) ORDER BY created_at DESC, rowid DESC",
         )?;
         let now = now() as i64;
         Ok(query
-            .query_map([], |row| {
+            .query_map([owner], |row| {
                 let expires_at: Option<i64> = row.get(4)?;
                 let revoked_at: Option<i64> = row.get(5)?;
                 let status = if revoked_at.is_some() {
@@ -94,6 +119,7 @@ impl Store {
                     id: row.get(0)?,
                     prefix: row.get(1)?,
                     name: row.get(2)?,
+                    owner: row.get(11)?,
                     created_at: row.get(3)?,
                     expires_at,
                     revoked_at,
@@ -127,17 +153,36 @@ impl Store {
         ).optional()?)
     }
 
-    pub fn edit_api_key(&self, id: Uuid, name: &str, expiry: Option<i64>) -> Result<bool> {
+    pub fn key_owner(&self, id: Uuid, scope: Option<&str>) -> Result<Option<Option<String>>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT owner FROM api_keys WHERE id=? AND (?2 IS NULL OR owner=?2)",
+                params![id.to_string(), scope],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn edit_api_key(
+        &self,
+        id: Uuid,
+        name: &str,
+        expiry: Option<i64>,
+        owner: Option<&str>,
+    ) -> Result<bool> {
         Ok(self.0.lock().unwrap().execute(
-            "UPDATE api_keys SET name=?, expires_at=? WHERE id=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)",
-            params![name, expiry, id.to_string(), now() as i64],
+            "UPDATE api_keys SET name=?, expires_at=? WHERE id=? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?) AND (?5 IS NULL OR owner=?5)",
+            params![name, expiry, id.to_string(), now() as i64, owner],
         )? == 1)
     }
 
-    pub fn revoke_api_key(&self, id: Uuid) -> Result<bool> {
+    pub fn revoke_api_key(&self, id: Uuid, owner: Option<&str>) -> Result<bool> {
         Ok(self.0.lock().unwrap().execute(
-            "UPDATE api_keys SET revoked_at=coalesce(revoked_at, ?) WHERE id=?",
-            params![now() as i64, id.to_string()],
+            "UPDATE api_keys SET revoked_at=coalesce(revoked_at, ?) WHERE id=? AND (?3 IS NULL OR owner=?3)",
+            params![now() as i64, id.to_string(), owner],
         )? == 1)
     }
 }

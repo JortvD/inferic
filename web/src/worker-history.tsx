@@ -1,7 +1,9 @@
-import { useEffect, useState } from "react";
-import { errorMessage } from "./api";
+import { lazy, Suspense, useEffect, useState } from "react";
+import { apiFetch, errorMessage } from "./api";
 import { elapsed, formatPrice } from "./format";
 import { Badge, Card, DataTable, Facts, link, muted, Notice, Page, PageHeading } from "./ui";
+
+const WorkerResourcesCharts = lazy(() => import("./live-overview").then(module => ({ default: module.WorkerResourcesCharts })));
 
 interface Worker {
   id: string;
@@ -35,6 +37,7 @@ interface WorkerPage {
   workers: Worker[];
   next_before: number | null;
   placement_notes?: string[];
+  current_worker: Worker | null;
 }
 
 interface Transfer {
@@ -88,7 +91,7 @@ function useWorkerHistory<T>(endpoint: string) {
       if (pending || controller.signal.aborted) return;
       pending = true;
       try {
-        const response = await fetch(endpoint, { cache: "no-store", signal: controller.signal });
+        const response = await apiFetch(endpoint, { cache: "no-store", signal: controller.signal });
         if (!response.ok) {
           const message = response.status === 404 ? "Worker not found." : `Could not load worker history (HTTP ${response.status}).`;
           throw new Error(message);
@@ -125,6 +128,7 @@ export function WorkerHistory() {
   const endpoint = before ? "/api/workers?before=" + encodeURIComponent(before) : "/api/workers";
   const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
   const workers = data?.workers;
+  const current = data?.current_worker;
   const history = <div className="space-y-3">
     {error && <Notice tone="error">{error}</Notice>}
     {!data && !error && <p className={muted}>Loading workers…</p>}
@@ -152,7 +156,28 @@ export function WorkerHistory() {
 
   return <Page>
     <PageHeading title="Workers" />
-    <Card>{history}</Card>
+    {current && <>
+      <Card title="Current worker" titleId="current-worker-title" action={<WorkerStatus state={current.state} />}>
+        <Facts rows={[
+          ["Worker", <a className={link} href={`/workers/${current.id}`}>{current.id.slice(0, 8)}</a>],
+          ["GPU", current.offer.gpu || current.offer.platform],
+          ["Region", current.offer.region],
+          ["Launch quote", formatPrice(current.offer.gpu_hour_microusd) + " / GPU hr"],
+          ["Started", timestamp(current.started_at)],
+        ]} />
+      </Card>
+      <Suspense fallback={<p className={muted}>Loading worker resources…</p>}>
+        <WorkerResourcesCharts workerId={current.id} />
+      </Suspense>
+    </>}
+    {data && !current && <Card title="Current worker"><p className={muted}>No inference worker is active.</p></Card>}
+    <Card title="Worker history" titleId="worker-history-title">
+      {history}
+      {(before || data?.next_before) && <nav className="mt-4 flex flex-wrap items-center gap-5 border-t border-slate-100 pt-4 text-sm" aria-label="Worker history pages">
+        {before && <a className={link} href="/workers">Latest workers</a>}
+        {data?.next_before && <a className={link} href={"/workers?before=" + data.next_before}>Older workers</a>}
+      </nav>}
+    </Card>
     {!!data?.placement_notes?.length && <details className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs sm:px-6">
       <summary className="cursor-pointer text-sm font-semibold text-slate-950">
         Recent placement diagnostics <span className="ml-1 font-normal text-slate-600">({data.placement_notes.length})</span>
@@ -162,10 +187,7 @@ export function WorkerHistory() {
           <li key={index} className="py-2 first:pt-0 last:pb-0 [overflow-wrap:anywhere]">{note}</li>)}
       </ul>
     </details>}
-    {(before || data?.next_before) && <nav className="flex flex-wrap items-center gap-5 text-sm" aria-label="Worker history pages">
-      {before && <a className={link} href="/workers">Latest workers</a>}
-      {data?.next_before && <a className={link} href={"/workers?before=" + data.next_before}>Older workers</a>}
-    </nav>}
+
   </Page>;
 }
 
@@ -315,6 +337,10 @@ export function WorkerDetails({ id }: { id: string }) {
         description={<>{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></>}
         action={<WorkerStatus state={worker.state} />} />
       {worker.outcome && <WorkerOutcome data={data} />}
+      {["allocating", "booting", "ready", "draining"].includes(worker.state) &&
+        <Suspense fallback={<p className={muted}>Loading worker resources…</p>}>
+          <WorkerResourcesCharts workerId={worker.id} />
+        </Suspense>}
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-5">
         <div className="min-w-0 space-y-4">
           <WorkerTimeline phases={data.phases ?? []} />

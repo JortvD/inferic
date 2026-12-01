@@ -1,4 +1,5 @@
 pub(crate) mod fastokens;
+pub(crate) mod metrics;
 pub(crate) mod profile;
 mod startup;
 mod weights;

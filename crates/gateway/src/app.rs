@@ -43,6 +43,19 @@ pub(crate) struct App {
     pub(crate) status: Mutex<Dashboard>,
 }
 
+impl App {
+    pub(crate) fn current_worker_id(&self) -> Option<Uuid> {
+        let slot_id = |slot: &Mutex<Option<Slot>>| {
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .filter(|slot| !slot.record.staging)
+                .map(|slot| slot.record.id)
+        };
+        slot_id(&self.slot).or_else(|| slot_id(&self.draining))
+    }
+}
+
 #[derive(Default, Clone, Serialize)]
 pub(crate) struct Dashboard {
     pub(crate) state: String,

@@ -53,11 +53,14 @@ impl<'a> Journal<'a> {
         if batch.first != committed || batch.end <= committed || batch.end > self.next {
             return false;
         }
+        let mut bytes = 0;
         for _ in committed..batch.end {
             if let Some(pending) = self.tail.pop_front() {
-                self.metrics.remove_pending(pending.bytes);
+                bytes += pending.bytes;
             }
         }
+        self.metrics.remove_pending(bytes);
+        self.metrics.checkpoint_confirmed(batch.object.bytes);
         self.batches.push(batch);
         true
     }

@@ -4,11 +4,11 @@ import { cloneElement, useId, type ButtonHTMLAttributes, type ComponentPropsWith
 export const container = "mx-auto w-full max-w-[72rem] px-4 sm:px-7 lg:px-10";
 export const link = "font-medium text-accent underline-offset-4 hover:underline";
 export const muted = "text-sm leading-relaxed text-slate-600";
-const surface = "min-w-0 rounded-xl border border-slate-200 bg-white shadow-xs";
+const surface = "min-w-0 rounded-xl border border-slate-200/90 bg-white shadow-xs";
 const control = "min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-500 disabled:bg-slate-50 disabled:text-slate-600";
 
 export function Page({ children }: { children: ReactNode }) {
-  return <main className={container + " space-y-5 py-7 sm:space-y-6 sm:py-10"}>{children}</main>;
+  return <main className={container + " space-y-5 py-6 sm:py-8"}>{children}</main>;
 }
 
 export function PageHeading({ title, description, action }: {
@@ -18,7 +18,7 @@ export function PageHeading({ title, description, action }: {
 }) {
   return <div className="flex flex-wrap items-end justify-between gap-x-6 gap-y-3">
     <div className="min-w-0">
-      <h1 className="text-3xl font-semibold tracking-tight text-slate-950 sm:text-4xl">{title}</h1>
+      <h1 className="text-3xl font-semibold tracking-tight text-slate-950 sm:text-[2rem]">{title}</h1>
       {description && <p className={"mt-1 " + muted}>{description}</p>}
     </div>
     {action}
@@ -123,10 +123,10 @@ export function Facts({ rows }: { rows: readonly (readonly [string, ReactNode])[
 export function DataTable({ label, columns, children }: { label: string; columns: readonly string[]; children: ReactNode }) {
   return <div className="overflow-x-auto rounded-lg border border-slate-200" tabIndex={0} role="region" aria-label={label}>
     <table className="w-full border-collapse text-left text-sm tabular-nums">
-      <thead className="bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-600">
+      <thead className="bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-700">
         <tr>{columns.map(column => <th key={column} scope="col" className="px-3.5 py-2.5 font-semibold">{column}</th>)}</tr>
       </thead>
-      <tbody className="divide-y divide-slate-100 border-t border-slate-200 [&_td]:px-3.5 [&_td]:py-3 [&_tr:hover]:bg-slate-50/80">{children}</tbody>
+      <tbody className="divide-y divide-slate-100 border-t border-slate-200 [&_td]:px-3.5 [&_td]:py-2.5 [&_tr:hover]:bg-slate-50/80">{children}</tbody>
     </table>
   </div>;
 }

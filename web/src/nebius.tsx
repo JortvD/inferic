@@ -333,7 +333,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
       {active === 4 && (artifactReady ? <>
         <Notice tone="success">The checkpoint bucket is ready. The next Codex request can start a worker and download the pinned Qwen3.8-27B-FP8 model from Hugging Face.</Notice>
         {staging?.step === "ready" && <ArtifactStaging staging={staging} busy={false} detail={null} />}
-        <a href="#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
+        <a href="/#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
       </> : <>
         {storageSetupRequired && !busy
           ? <Notice>Nebius is connected. Set up Object Storage for request checkpoints. GPU workers fetch the model from Hugging Face.</Notice>

@@ -1,6 +1,6 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useState, type ReactNode } from "react";
 import { Area, AreaChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { errorMessage } from "./api";
+import { apiFetch, errorMessage } from "./api";
 import { Button, Card, muted, Notice } from "./ui";
 
 interface WorkerResources {
@@ -14,24 +14,30 @@ interface WorkerResources {
 
 interface Sample {
   timestamp_ms: number;
-  tokens_per_second: number;
+  output_tokens_per_second: number | null;
+  prefill_tokens_per_second: number | null;
   live_requests: number;
   dispatched_requests: number;
   pending_checkpoint_bytes: number;
-  worker_id?: string | null;
-  worker?: WorkerResources | null;
+  confirmed_checkpoint_batches: number;
+  confirmed_checkpoint_bytes: number;
+  checkpoint_confirmed_at: number | null;
+  checkpoint_failed_at: number | null;
+  gpu_checkpoint_handoff: { worker_id: string; at: number; saved: boolean } | null;
+  worker_id: string | null;
+  worker: WorkerResources | null;
 }
 
-type ChartPoint = Sample & Partial<WorkerResources>;
+type ChartPoint = Pick<Sample, "timestamp_ms" | "output_tokens_per_second" | "prefill_tokens_per_second" | "live_requests" | "dispatched_requests">
+  & Partial<WorkerResources>;
+type Series = { key: Exclude<keyof ChartPoint, "timestamp_ms">; label: string; color: string };
 
-type Series = { key: Exclude<keyof ChartPoint, "timestamp_ms" | "worker" | "worker_id">; label: string; color: string };
-
-const throughput: Series = { key: "tokens_per_second", label: "Output", color: "#274ecc" };
+const throughput: Series = { key: "output_tokens_per_second", label: "Output", color: "#274ecc" };
+const prefill: Series = { key: "prefill_tokens_per_second", label: "Prefill", color: "#0f766e" };
 const requests = [
   { key: "live_requests", label: "Live", color: "#6d28d9" },
   { key: "dispatched_requests", label: "On worker", color: "#0369a1" },
 ] satisfies [Series, Series];
-const cache: Series = { key: "pending_checkpoint_bytes", label: "Pending bytes", color: "#0f766e" };
 const cpu: Series = { key: "cpu_percent", label: "CPU", color: "#4f46e5" };
 const gpu: Series = { key: "gpu_percent", label: "GPU", color: "#087552" };
 const ram: Series = { key: "ram_used_bytes", label: "RAM used", color: "#0369a1" };
@@ -63,7 +69,7 @@ function useMetrics() {
       if (pending) return;
       pending = true;
       try {
-        const response = await fetch("/api/metrics", { cache: "no-store", signal: controller.signal });
+        const response = await apiFetch("/api/metrics", { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error("Could not load live metrics (HTTP " + response.status + ").");
         const points: Sample[] = await response.json();
         if (!controller.signal.aborted) {
@@ -139,7 +145,7 @@ function MetricChart({ title, unit, description, samples, series, format, format
               formatter={(value, name) => [format(Number(value)) + (unit === "%" ? "%" : unit ? " " + unit : ""), name]}
               contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: "#e2e8f0" }} />
             {series.map(({ key, label, color }, index) => <Area key={key} dataKey={key} name={label} type={step ? "stepAfter" : "linear"}
-              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={false}
+              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={false} connectNulls={false}
               strokeDasharray={index === 0 ? undefined : "4 3"} isAnimationActive={false} />)}
           </AreaChart>
         </ResponsiveContainer>}
@@ -147,71 +153,119 @@ function MetricChart({ title, unit, description, samples, series, format, format
   </Card>;
 }
 
-export default function LiveOverview() {
+function useRange() {
   const { samples, error } = useMetrics();
   const [minutes, setMinutes] = useState<typeof ranges[number]>(5);
   const last = samples.at(-1)?.timestamp_ms;
-  const visible = last === undefined ? [] : samples.filter(({ timestamp_ms }) => timestamp_ms >= last - minutes * 60_000);
-  const cacheUnit = byteUnit(visible.reduce((max, { pending_checkpoint_bytes }) => Math.max(max, pending_checkpoint_bytes), 0));
-  const hardware: ChartPoint[] = [];
+  const visible = last === undefined ? [] : samples.filter(({ timestamp_ms }) => timestamp_ms > last - minutes * 60_000);
+  return { visible, error, last, minutes, setMinutes };
+}
+
+function TimeRange({ minutes, setMinutes }: Pick<ReturnType<typeof useRange>, "minutes" | "setMinutes">) {
+  return <div role="group" aria-label="Chart time range" className="flex gap-1 rounded-lg border border-slate-200 bg-white p-1">
+    {ranges.map(range => <Button key={range} variant="plain" aria-pressed={minutes === range}
+      className="min-h-7 px-2 py-0.5 text-xs aria-pressed:bg-blue-100" onClick={() => setMinutes(range)}>
+      {range}m
+    </Button>)}
+  </div>;
+}
+
+function checkpointTime(at: number | null | undefined) {
+  return at == null ? "—" : new Date(at * 1000).toLocaleString();
+}
+
+function Checkpointing({ samples, minutes }: { samples: Sample[]; minutes: number }) {
+  const latest = samples.at(-1);
+  const totals = samples.reduce((total, sample) => ({
+    batches: total.batches + sample.confirmed_checkpoint_batches,
+    bytes: total.bytes + sample.confirmed_checkpoint_bytes,
+  }), { batches: 0, bytes: 0 });
+  const handoff = latest?.gpu_checkpoint_handoff;
+  const stats = [
+    ["Pending output", latest ? formatBytes(latest.pending_checkpoint_bytes) : "—"],
+    [`Confirmed in last ${minutes}m`, latest ? `${wholeNumber.format(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—"],
+    ["Last confirmation", checkpointTime(latest?.checkpoint_confirmed_at)],
+    ["Last checkpoint failure", checkpointTime(latest?.checkpoint_failed_at)],
+  ];
+  return <Card title="Checkpointing" titleId="checkpointing-title">
+    <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
+      {stats.map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
+        <dt className="text-xs text-slate-600">{label}</dt>
+        <dd className="mt-1 text-sm font-semibold tabular-nums">{value}</dd>
+      </div>)}
+    </dl>
+    {handoff && <p className={"mt-3 " + muted}>
+      GPU cache handoff for <a className="font-medium text-accent hover:underline" href={`/workers/${handoff.worker_id}`}>{handoff.worker_id.slice(0, 8)}</a>
+      {" · "}{handoff.saved ? "Snapshot saved" : "No snapshot saved"}{" · "}{checkpointTime(handoff.at)}
+    </p>}
+  </Card>;
+}
+
+export default function LiveOverview({ summary, state }: { summary: ReactNode; state: ReactNode }) {
+  const { visible, error, last, minutes, setMinutes } = useRange();
+  const throughputSamples: ChartPoint[] = [];
   let previous: Sample | undefined;
   for (const sample of visible) {
     if (previous?.worker_id && sample.worker_id && previous.worker_id !== sample.worker_id) {
-      hardware.push({ ...sample, timestamp_ms: (previous.timestamp_ms + sample.timestamp_ms) / 2, worker_id: null, worker: null });
+      throughputSamples.push({ ...sample, timestamp_ms: (previous.timestamp_ms + sample.timestamp_ms) / 2,
+        output_tokens_per_second: null, prefill_tokens_per_second: null });
     }
-    hardware.push({ ...sample, ...sample.worker });
+    throughputSamples.push(sample);
     previous = sample;
   }
-  const latestWorker = visible.at(-1)?.worker;
-  const memoryAxis = (key: "ram_total_bytes" | "vram_total_bytes") => {
-    const unit = byteUnit(hardware.reduce((max, point) => Math.max(max, point[key] ?? 0), 0));
-    return (value: number) => formatBytes(value, unit, "\u00a0");
-  };
-  const percent = (value: number) => rate.format(value);
-  const percentAxis = (value: number) => rate.format(value) + "%";
-  const workerEmpty = latestWorker ? "Waiting for more worker samples…" : "Worker telemetry is unavailable.";
-  return <section aria-labelledby="live-overview" className="space-y-5">
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div>
-        <h2 id="live-overview" className="text-lg font-semibold tracking-tight text-slate-950">Live overview</h2>
-        {last !== undefined && <p className={muted}>Last sample at {secondsTime.format(last)}</p>}
-      </div>
-      <div role="group" aria-label="Chart time range" className="flex gap-1 rounded-lg border border-slate-200 bg-white p-1">
-        {ranges.map(range => <Button key={range} variant="plain" aria-pressed={minutes === range}
-          className="min-h-7 px-2 py-0.5 text-xs aria-pressed:bg-blue-100" onClick={() => setMinutes(range)}>
-          {range}m
-        </Button>)}
-      </div>
-    </div>
-    {error && <Notice tone="warning">{error}{samples.length > 0 && " Showing the last available samples."}</Notice>}
-    <div className="grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      <MetricChart title="Output throughput" unit="tokens/s" description="New output tokens checkpointed by the gateway."
-        samples={visible} series={[throughput]} format={value => rate.format(value)} formatAxis={value => compact.format(value)} />
-      <MetricChart title="Live requests" description="All admitted requests, including those waiting for a worker."
-        samples={visible} series={requests} format={value => wholeNumber.format(value)}
-        formatAxis={value => wholeNumber.format(value)} discrete step />
-      <MetricChart title="Pending checkpoints" description="Output awaiting Object Storage confirmation."
-        samples={visible} series={[cache]} format={formatBytes}
-        formatAxis={value => formatBytes(value, cacheUnit, "\u00a0")} discrete step />
-    </div>
-    <section aria-labelledby="worker-resources" className="space-y-3">
-      <div className="flex flex-wrap items-baseline justify-between gap-2">
-        <h3 id="worker-resources" className="text-lg font-semibold tracking-tight text-slate-950">Worker resources</h3>
-        {!latestWorker && <p className="text-xs text-slate-600">No current worker sample</p>}
-      </div>
-      <div className="grid items-stretch gap-4 sm:grid-cols-2">
-        <MetricChart title="CPU utilization" unit="%" description="Busy CPU time across the worker VM."
-          samples={hardware} series={[cpu]} format={percent} formatAxis={percentAxis} maximum={100} empty={workerEmpty} />
-        <MetricChart title="GPU utilization" unit="%" description="Time the GPU spends executing work."
-          samples={hardware} series={[gpu]} format={percent} formatAxis={percentAxis} maximum={100} empty={workerEmpty} />
-        <MetricChart title="RAM usage" description="Memory in use on the worker VM."
-          samples={hardware} series={[ram]} format={formatBytes} formatAxis={memoryAxis("ram_total_bytes")}
-          capacity={latestWorker?.ram_total_bytes} empty={workerEmpty} />
-        <MetricChart title="VRAM usage" description="Device memory used by the GPU."
-          samples={hardware} series={[vram]} format={formatBytes} formatAxis={memoryAxis("vram_total_bytes")}
-          capacity={latestWorker?.vram_total_bytes} empty={workerEmpty} />
+  return <>
+    <section aria-labelledby="live-overview" className="space-y-4">
+      <Card title="Live overview" titleId="live-overview" action={<div className="flex flex-wrap items-center gap-2">
+        {state}<TimeRange minutes={minutes} setMinutes={setMinutes} />
+      </div>}>
+        {summary}
+        {last !== undefined && <p className="mt-3 text-xs text-slate-600">Last sample at {secondsTime.format(last)}</p>}
+      </Card>
+      {error && <Notice tone="warning">{error}{visible.length > 0 && " Showing the last available samples."}</Notice>}
+      <div className="grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        <MetricChart title="Output throughput" unit="tokens/s" description="Output tokens generated by the worker."
+          samples={throughputSamples} series={[throughput]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker output telemetry…" />
+        <MetricChart title="Prefill throughput" unit="tokens/s" description="Prompt tokens computed on the worker."
+          samples={throughputSamples} series={[prefill]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker prefill telemetry…" />
+        <MetricChart title="Live requests" description="Admitted requests and requests dispatched to the worker."
+          samples={visible} series={requests} format={wholeNumber.format}
+          formatAxis={wholeNumber.format} discrete step />
       </div>
     </section>
-  </section>;
+    <Checkpointing samples={visible} minutes={minutes} />
+  </>;
 }
 
+export function WorkerResourcesCharts({ workerId }: { workerId: string }) {
+  const { visible, error, minutes, setMinutes } = useRange();
+  const hardware = visible.map(sample => ({
+    ...sample, ...(sample.worker_id === workerId ? sample.worker : null),
+  }));
+  const latest = visible.at(-1);
+  const latestWorker = latest?.worker_id === workerId ? latest.worker : null;
+  const memoryAxis = (key: "ram_total_bytes" | "vram_total_bytes") => {
+    const unit = byteUnit(hardware.reduce((max, point) => Math.max(max, point[key] ?? 0), 0));
+    return (value: number) => formatBytes(value, unit, " ");
+  };
+  const percentAxis = (value: number) => rate.format(value) + "%";
+  const empty = latestWorker ? "Waiting for more worker samples…" : "Worker telemetry is unavailable.";
+  return <section aria-labelledby="worker-resources" className="space-y-3">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 id="worker-resources" className="text-lg font-semibold tracking-tight text-slate-950">Worker resources</h2>
+      <TimeRange minutes={minutes} setMinutes={setMinutes} />
+    </div>
+    {error && <Notice tone="warning">{error}{visible.length > 0 && " Showing the last available samples."}</Notice>}
+    <div className="grid items-stretch gap-4 sm:grid-cols-2">
+      <MetricChart title="CPU utilization" unit="%" description="Busy CPU time across the worker VM."
+        samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} />
+      <MetricChart title="GPU utilization" unit="%" description="Time the GPU spends executing work."
+        samples={hardware} series={[gpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} />
+      <MetricChart title="RAM usage" description="Memory in use on the worker VM."
+        samples={hardware} series={[ram]} format={formatBytes} formatAxis={memoryAxis("ram_total_bytes")}
+        capacity={latestWorker?.ram_total_bytes} empty={empty} />
+      <MetricChart title="VRAM usage" description="Device memory used by the GPU."
+        samples={hardware} series={[vram]} format={formatBytes} formatAxis={memoryAxis("vram_total_bytes")}
+        capacity={latestWorker?.vram_total_bytes} empty={empty} />
+    </div>
+  </section>;
+}

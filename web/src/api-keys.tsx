@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
-import { errorMessage, post } from "./api";
-import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Page, PageHeading, Select } from "./ui";
+import { apiFetch, errorMessage, post } from "./api";
+import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Select } from "./ui";
 
 type Status = "active" | "expired" | "revoked";
 
@@ -8,6 +8,7 @@ interface ApiKey {
   id: string;
   prefix: string;
   name: string;
+  owner: string | null;
   status: Status;
   created_at: number;
   expires_at: number | null;
@@ -31,7 +32,7 @@ function localDate(value: number) {
   return new Date(date.getTime() - date.getTimezoneOffset() * 60_000).toISOString().slice(0, 19);
 }
 
-export function ApiKeys() {
+export function ApiKeys({ admin }: { admin: boolean }) {
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [readError, setReadError] = useState("");
   const [form, setForm] = useState<Form | null>(null);
@@ -52,7 +53,7 @@ export function ApiKeys() {
     const controller = new AbortController();
     listRequest.current = controller;
     try {
-      const response = await fetch("/api/keys", { cache: "no-store", signal: controller.signal });
+      const response = await apiFetch("/api/keys", { cache: "no-store", signal: controller.signal });
       if (!response.ok) throw new Error(`Could not load API keys (HTTP ${response.status}).`);
       const latest: ApiKey[] = await response.json();
       if (controller.signal.aborted) return;
@@ -108,9 +109,10 @@ export function ApiKeys() {
     }
   }
 
-  return <Page>
-    <PageHeading title="API keys" description="Create separate keys for each person or client using the Response gateway."
-      action={<Button variant="primary" disabled={!!form || !!secret} onClick={() => setForm({ mode: "new" })}>Generate API key</Button>} />
+  return <>
+    <div className="flex justify-end">
+      <Button variant="primary" disabled={!!form || !!secret} onClick={() => setForm({ mode: "new" })}>Generate API key</Button>
+    </div>
     {form && <div ref={editor}>
       <KeyForm key={form.mode + ("key" in form ? form.key.id : "")} form={form} close={() => setForm(null)}
         onSaved={value => {
@@ -151,7 +153,7 @@ export function ApiKeys() {
       {!keys && !readError && <p className={muted}>Loading keys…</p>}
       {keys?.length === 0 && <p className={muted}>Generate a key to connect Codex or another API client.</p>}
       {!!keys?.length && visible?.length === 0 && <p className={muted}>No keys match this status.</p>}
-      {!!visible?.length && <DataTable label="API key usage" columns={["Key", "Expiry", "Usage", "Last used", "Actions"]}>
+      {!!visible?.length && <DataTable label="API key usage" columns={["Key", ...(admin ? ["Owner"] : []), "Expiry", "Usage", "Last used", "Actions"]}>
         {visible.map(key => <tr key={key.id} className="align-top">
           <td>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -160,6 +162,7 @@ export function ApiKeys() {
             </div>
             <code className="mt-1 block text-slate-600">{key.prefix}…</code>
           </td>
+          {admin && <td className="whitespace-nowrap">{key.owner ?? "Administrator"}</td>}
           <td className="text-slate-700">{key.expires_at === null ? "Never" : time.format(key.expires_at * 1000)}</td>
           <td className="min-w-30 text-slate-700">
             <p>{count.format(key.requests)} requests</p>
@@ -199,7 +202,7 @@ export function ApiKeys() {
           onClick={() => void revoke()}>{revoking ? "Revoking…" : "Revoke key"}</Button>
       </div>
     </dialog>
-  </Page>;
+  </>;
 }
 
 function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSaved: (value?: Secret) => void }) {
@@ -224,7 +227,10 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
     setPending(true);
     setError("");
     try {
-      const response = await post(editing && existing ? `/api/keys/${existing.id}` : "/api/keys", { name, expires_at });
+      const response = await post(editing && existing ? `/api/keys/${existing.id}` : "/api/keys", {
+        name, expires_at,
+        ...(form.mode === "replace" ? { replacement_for: form.key.id } : {}),
+      });
       if (editing) onSaved();
       else {
         const { key } = await response.json();

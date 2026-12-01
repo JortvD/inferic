@@ -1,6 +1,7 @@
 mod admin;
 mod app;
 mod benchmarks;
+mod dashboard_auth;
 mod gpu_scores;
 mod http;
 mod journal;
@@ -46,6 +47,17 @@ async fn main() -> Result<()> {
         .decode(std::env::var("INFERIC_CONFIG_KEY").context("set INFERIC_CONFIG_KEY")?)?
         .try_into()
         .map_err(|_| anyhow::anyhow!("INFERIC_CONFIG_KEY must encode 32 bytes"))?;
+    let password = std::env::var("INFERIC_DASHBOARD_KEY").context("set INFERIC_DASHBOARD_KEY")?;
+    ensure!(
+        (24..=256).contains(&password.len())
+            && password.bytes().all(|byte| byte.is_ascii_graphic()),
+        "INFERIC_DASHBOARD_KEY must be a separate password of 24–256 visible characters"
+    );
+    let expose_dashboard = match env("INFERIC_PUBLIC_DASHBOARD", "false").as_str() {
+        "true" => true,
+        "false" => false,
+        _ => anyhow::bail!("INFERIC_PUBLIC_DASHBOARD must be true or false"),
+    };
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
@@ -98,17 +110,12 @@ async fn main() -> Result<()> {
             }
         }
     });
+    let auth = dashboard_auth::Auth::new(password, expose_dashboard.then(|| app.origin.clone()));
     let mut public = http::public_router(app.clone());
-    if let Ok(password) = std::env::var("INFERIC_DASHBOARD_KEY")
-        && !password.is_empty()
-    {
-        ensure!(
-            password.len() >= 24 && password.bytes().all(|byte| byte.is_ascii_graphic()),
-            "INFERIC_DASHBOARD_KEY must be a separate password of at least 24 visible characters"
-        );
-        public = public.merge(admin::remote_dashboard_router(app.clone(), &password));
+    if expose_dashboard {
+        public = public.merge(admin::dashboard_router(app.clone(), auth.clone(), true));
     }
-    let admin = admin::admin_router(app);
+    let admin = admin::dashboard_router(app, auth, false);
     let public_addr: SocketAddr = env("INFERIC_PUBLIC_BIND", "127.0.0.1:8780").parse()?;
     let admin_addr: SocketAddr = env("INFERIC_ADMIN_BIND", "127.0.0.1:8781").parse()?;
     let public_listener = tokio::net::TcpListener::bind(public_addr)

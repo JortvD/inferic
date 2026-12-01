@@ -29,6 +29,10 @@ impl Nebius {
                         diagnostic: None,
                     };
                     let result = async {
+                        ensure!(
+                            self.settings.allows_region(&project.region),
+                            "region is outside the configured allowlist"
+                        );
                         let quote = quote.context("no current quote for a supported spot GPU")?;
                         ensure!(
                             quote.microusd <= cap,

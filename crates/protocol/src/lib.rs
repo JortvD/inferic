@@ -217,6 +217,8 @@ pub struct WorkerResources {
     pub ram_total_bytes: Option<u64>,
     pub vram_used_bytes: Option<u64>,
     pub vram_total_bytes: Option<u64>,
+    pub output_tokens_per_second: Option<f64>,
+    pub prefill_tokens_per_second: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -274,6 +276,8 @@ pub enum Report {
         id: Option<Uuid>,
         message: String,
         retryable: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        checkpoint: bool,
     },
     StageProgress {
         step: StageStep,

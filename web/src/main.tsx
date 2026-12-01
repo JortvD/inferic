@@ -1,45 +1,125 @@
-import { lazy, Suspense } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
+import { apiFetch, errorMessage, post } from "./api";
 import { Dashboard } from "./dashboard";
-import { ApiKeys } from "./api-keys";
-import { container } from "./ui";
-import { WorkerDetails, WorkerHistory } from "./worker-history";
+import { loginUrl, SignIn, type Session } from "./sign-in";
+import { Button, container, muted, Notice, Page } from "./ui";
 import "./style.css";
 
-const Benchmarks = lazy(() => import("./benchmarks").then(module => ({ default: module.Benchmarks })));
-const BenchmarkDetail = lazy(() => import("./benchmarks").then(module => ({ default: module.BenchmarkDetail })));
+const WorkerDetails = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerDetails })));
+const WorkerHistory = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerHistory })));
+const Settings = lazy(() => import("./settings").then(module => ({ default: module.Settings })));
 
 const nav = [
   { href: "/", label: "Dashboard" },
   { href: "/workers", label: "Workers" },
-  { href: "/benchmarks", label: "Benchmarks" },
-  { href: "/keys", label: "API keys" },
+  { href: "/settings", label: "Settings" },
 ];
 
+function legacySettings(path: string) {
+  const benchmarkId = /^\/benchmarks\/([^/]+)$/.exec(path)?.[1];
+  if (path !== "/keys" && path !== "/benchmarks" && !benchmarkId) return null;
+  const params = new URLSearchParams(window.location.search);
+  if (!benchmarkId) params.set("tab", path === "/keys" ? "keys" : "benchmarks");
+  const query = params.toString();
+  return (benchmarkId ? `/settings/benchmarks/${benchmarkId}` : "/settings") + (query ? "?" + query : "") + window.location.hash;
+}
+
 function App() {
-  const pathname = window.location.pathname.replace(/\/$/, "");
+  const pathname = window.location.pathname.replace(/\/$/, "") || "/";
+  const legacy = legacySettings(pathname);
+  if (legacy) return <LegacyRedirect target={legacy} />;
+  if (pathname === "/signup") return <SignIn signup />;
+  if (pathname === "/login") return <SignIn />;
+  return <SignedInApp pathname={pathname} />;
+}
+
+function LegacyRedirect({ target }: { target: string }) {
+  useEffect(() => window.location.replace(target), [target]);
+  return null;
+}
+
+function SignedInApp({ pathname }: { pathname: string }) {
+  const [session, setSession] = useState<Session | null>(null);
+  const [error, setError] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    let pending = false;
+    function expired() { window.location.replace(loginUrl()); }
+    async function refresh() {
+      if (pending) return;
+      pending = true;
+      try {
+        const response = await apiFetch("/api/auth/session", { signal: controller.signal });
+        if (response.status === 401) { expired(); return; }
+        if (!response.ok) throw new Error(`Could not check your session (HTTP ${response.status}).`);
+        const user: Session = await response.json();
+        if (!controller.signal.aborted) {
+          setSession(user);
+          setError("");
+        }
+      } catch (error) {
+        if (!controller.signal.aborted) setError(errorMessage(error));
+      } finally {
+        pending = false;
+      }
+    }
+    void refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("inferic-session-expired", expired);
+    return () => {
+      controller.abort();
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("inferic-session-expired", expired);
+    };
+  }, []);
+
+  if (!session) return <Page>{error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Checking your session…</p>}</Page>;
+
+  const admin = session.role === "admin";
   const workerId = /^\/workers\/([^/]+)$/.exec(pathname)?.[1];
-  const benchmarkId = /^\/benchmarks\/([^/]+)$/.exec(pathname)?.[1];
-  const activeNav = pathname === "/benchmarks" || benchmarkId ? "/benchmarks" : pathname === "/workers" || workerId ? "/workers" : pathname === "/keys" ? "/keys" : "/";
+  const benchmarkId = /^\/settings\/benchmarks\/([^/]+)$/.exec(pathname)?.[1];
+  const activeNav = pathname === "/settings" || benchmarkId ? "/settings" : pathname === "/workers" || workerId ? "/workers" : "/";
+  const canAccess = admin || (activeNav !== "/workers" && !benchmarkId);
   return <>
     <header className="border-b border-slate-200 bg-white">
-      <div className={container + " flex min-h-16 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-2 sm:justify-start sm:gap-x-10"}>
+      <div className={container + " flex min-h-16 flex-wrap items-center gap-x-4 gap-y-2 py-2.5 sm:gap-x-8"}>
         <a href="/" className="inline-flex items-center gap-2.5 text-lg font-semibold tracking-tight text-slate-950">
           <span aria-hidden="true" className="grid size-8 place-items-center rounded-lg bg-slate-950 font-mono text-base text-white">I</span>
           Inferic
         </a>
-        <nav aria-label="Main navigation" className="flex flex-wrap items-center gap-1">
-          {nav.map(({ href, label }) => <a key={href} href={href} aria-current={activeNav === href ? "page" : undefined}
+        <nav aria-label="Main navigation" className="order-3 flex w-full flex-wrap gap-1 sm:order-none sm:w-auto">
+          {nav.filter(entry => admin || entry.href !== "/workers").map(({ href, label }) => <a key={href} href={href}
+            aria-current={activeNav === href ? "page" : undefined}
             className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950 aria-[current=page]:bg-blue-50 aria-[current=page]:text-accent">
             {label}
           </a>)}
         </nav>
+        <div className="ml-auto flex items-center gap-3">
+          <span className="max-w-24 truncate text-sm text-slate-600 sm:max-w-48" title={session.username}>{session.username}</span>
+          <Button variant="plain" disabled={signingOut} onClick={async () => {
+            setSigningOut(true);
+            try {
+              await post("/api/auth/logout", {});
+              window.location.replace("/login");
+            } catch (error) {
+              if ((await apiFetch("/api/auth/session").catch(() => null))?.status === 401) window.location.replace("/login");
+              else { setError(errorMessage(error)); setSigningOut(false); }
+            }
+          }}>Sign out</Button>
+        </div>
       </div>
     </header>
+    {error && <div className={container + " pt-4"}><Notice tone="error">{error}</Notice></div>}
     <Suspense fallback={<main className={container + " py-8"}>Loading…</main>}>
-      {benchmarkId ? <BenchmarkDetail key={benchmarkId} id={benchmarkId} /> :
-        pathname === "/benchmarks" ? <Benchmarks /> : workerId ? <WorkerDetails id={workerId} /> :
-          pathname === "/workers" ? <WorkerHistory /> : pathname === "/keys" ? <ApiKeys /> : <Dashboard />}
+      {!canAccess ? <Page><Notice tone="warning">Administrator access is required.</Notice></Page> :
+        activeNav === "/settings" ? <Settings admin={admin} benchmarkId={benchmarkId} /> :
+          workerId ? <WorkerDetails key={workerId} id={workerId} /> :
+            activeNav === "/workers" ? <WorkerHistory /> : <Dashboard gateway={session.gateway} admin={admin} />}
     </Suspense>
   </>;
 }

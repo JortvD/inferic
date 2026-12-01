@@ -1,7 +1,8 @@
+pub(crate) mod accounts;
 pub(crate) mod benchmarks;
 mod keys;
 mod workers;
-pub use workers::{WorkerDetail, WorkerPage};
+pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -58,7 +59,23 @@ impl Store {
         db.execute_batch(workers::SCHEMA)?;
         db.execute_batch(benchmarks::SCHEMA)?;
         let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        upgrade.execute_batch(accounts::SCHEMA)?;
         upgrade.execute_batch(keys::SCHEMA)?;
+        let key_owner: bool = upgrade.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_keys') WHERE name='owner')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !key_owner {
+            upgrade.execute(
+                "ALTER TABLE api_keys ADD COLUMN owner TEXT REFERENCES dashboard_users(username)",
+                [],
+            )?;
+        }
+        upgrade.execute(
+            "CREATE INDEX IF NOT EXISTS api_keys_owner ON api_keys(owner)",
+            [],
+        )?;
         let key_column: bool = upgrade.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_timings') WHERE name='api_key_id')",
             [], |row| row.get(0),

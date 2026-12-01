@@ -23,7 +23,24 @@ pub struct LiveMetrics {
     pending: AtomicU64,
     dispatched: AtomicU64,
     history: Mutex<VecDeque<Sample>>,
+    checkpoint: Mutex<CheckpointActivity>,
     resources: Mutex<HashMap<Uuid, (Instant, WorkerResources)>>,
+}
+
+#[derive(Default)]
+struct CheckpointActivity {
+    batches: u64,
+    bytes: u64,
+    confirmed_at: Option<u64>,
+    failed_at: Option<u64>,
+    handoff: Option<Handoff>,
+}
+
+#[derive(Clone, Copy, Serialize)]
+struct Handoff {
+    worker_id: Uuid,
+    at: u64,
+    saved: bool,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -33,6 +50,13 @@ struct Sample {
     live_requests: usize,
     dispatched_requests: usize,
     pending_checkpoint_bytes: u64,
+    confirmed_checkpoint_batches: u64,
+    confirmed_checkpoint_bytes: u64,
+    checkpoint_confirmed_at: Option<u64>,
+    checkpoint_failed_at: Option<u64>,
+    gpu_checkpoint_handoff: Option<Handoff>,
+    output_tokens_per_second: Option<f64>,
+    prefill_tokens_per_second: Option<f64>,
     worker_id: Option<Uuid>,
     worker: Option<WorkerResources>,
 }
@@ -48,6 +72,25 @@ impl LiveMetrics {
 
     pub fn remove_pending(&self, bytes: usize) {
         self.pending.fetch_sub(bytes as u64, Ordering::Relaxed);
+    }
+
+    pub fn checkpoint_confirmed(&self, bytes: usize) {
+        let mut checkpoint = self.checkpoint.lock().unwrap();
+        checkpoint.batches += 1;
+        checkpoint.bytes += bytes as u64;
+        checkpoint.confirmed_at = Some(crate::store::now());
+    }
+
+    pub fn checkpoint_failed(&self) {
+        self.checkpoint.lock().unwrap().failed_at = Some(crate::store::now());
+    }
+
+    pub fn checkpoint_handoff(&self, worker_id: Uuid, saved: bool) {
+        self.checkpoint.lock().unwrap().handoff = Some(Handoff {
+            worker_id,
+            saved,
+            at: crate::store::now(),
+        });
     }
 
     pub fn dispatched(&self) {
@@ -125,27 +168,35 @@ pub async fn sample(app: Shared) {
 fn push_snapshot(app: &Shared, timestamp_ms: u64, tokens_per_second: f64) {
     let live_requests = app.demand.load(Ordering::Relaxed);
     let dispatched_requests = app.metrics.dispatched.load(Ordering::Relaxed) as usize;
-    let slot_id = |slot: &Mutex<Option<crate::worker::Slot>>| {
-        slot.lock()
-            .unwrap()
-            .as_ref()
-            .filter(|slot| !slot.record.staging)
-            .map(|slot| slot.record.id)
-    };
-    let primary = slot_id(&app.slot);
-    let draining = slot_id(&app.draining);
-    let resources = app.metrics.resources.lock().unwrap();
-    let worker = primary.into_iter().chain(draining).find_map(|id| {
+    let worker_id = app.current_worker_id();
+    let worker = worker_id.and_then(|id| {
+        let resources = app.metrics.resources.lock().unwrap();
         let (received, sample) = resources.get(&id)?;
-        (received.elapsed() <= Duration::from_secs(12)).then_some((id, *sample))
+        (received.elapsed() <= Duration::from_secs(12)).then_some(*sample)
     });
+    let reserved = app
+        .benchmark
+        .lock()
+        .unwrap()
+        .current
+        .as_ref()
+        .is_some_and(|(_, worker)| Some(worker.id) == worker_id);
+    let rates = worker.filter(|_| !reserved);
+    let mut checkpoint = app.metrics.checkpoint.lock().unwrap();
     app.metrics.push(Sample {
         timestamp_ms,
         tokens_per_second,
         live_requests,
         dispatched_requests: dispatched_requests.min(live_requests),
         pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
-        worker_id: worker.map(|(id, _)| id),
-        worker: worker.map(|(_, sample)| sample),
+        confirmed_checkpoint_batches: std::mem::take(&mut checkpoint.batches),
+        confirmed_checkpoint_bytes: std::mem::take(&mut checkpoint.bytes),
+        checkpoint_confirmed_at: checkpoint.confirmed_at,
+        checkpoint_failed_at: checkpoint.failed_at,
+        gpu_checkpoint_handoff: checkpoint.handoff,
+        output_tokens_per_second: rates.and_then(|sample| sample.output_tokens_per_second),
+        prefill_tokens_per_second: rates.and_then(|sample| sample.prefill_tokens_per_second),
+        worker_id,
+        worker,
     });
 }

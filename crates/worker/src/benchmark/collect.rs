@@ -1,6 +1,6 @@
 use super::evidence::Journal;
 use crate::{
-    engine::{self, ENGINE_NAME, Engine},
+    engine::{ENGINE_NAME, Engine},
     resources,
 };
 use inferic_protocol::benchmark::Evidence;
@@ -335,52 +335,9 @@ fn disk_io(text: &str) -> Vec<Value> {
         .collect()
 }
 
-const METRIC_NAMES: &[&str] = &[
-    "num_requests_running",
-    "num_requests_waiting",
-    "num_requests_waiting_by_reason",
-    "generation_tokens_total",
-    "prompt_tokens_total",
-    "kv_cache_usage_perc",
-    "prefix_cache_queries_total",
-    "prefix_cache_hits_total",
-    "num_preemptions_total",
-    "spec_decode_num_drafts_total",
-    "spec_decode_num_draft_tokens_total",
-    "spec_decode_num_accepted_tokens_total",
-    "estimated_flops_per_gpu_total",
-    "estimated_read_bytes_per_gpu_total",
-    "estimated_write_bytes_per_gpu_total",
-];
-
-pub async fn metrics(client: &Client) -> Option<BTreeMap<String, f64>> {
-    let url = engine::responses_url().replace("/v1/responses", "/metrics");
-    let response = client
-        .get(url)
-        .timeout(Duration::from_millis(900))
-        .send()
-        .await
-        .ok()?;
-    let text = response.error_for_status().ok()?.text().await.ok()?;
-    Some(parse_metrics(&text))
-}
-
-fn parse_metrics(text: &str) -> BTreeMap<String, f64> {
-    let mut metrics = BTreeMap::new();
-    for line in text.lines().filter_map(|line| line.strip_prefix("vllm:")) {
-        let Some((series, number)) = line.rsplit_once(' ') else {
-            continue;
-        };
-        let name = series.split('{').next().unwrap_or_default();
-        if METRIC_NAMES.contains(&name)
-            && let Ok(n) = number.parse::<f64>()
-            && n.is_finite()
-        {
-            *metrics.entry(name.to_owned()).or_default() += n;
-        }
-    }
-    metrics
-}
+pub(super) use crate::engine::metrics::metrics;
+#[cfg(test)]
+use crate::engine::metrics::parse_metrics;
 
 pub async fn engine_metrics(client: &Client, journal: &Journal) {
     let mut interval = interval(Duration::from_secs(2));

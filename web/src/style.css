@@ -9,6 +9,7 @@
 @layer base {
   body {
     @apply min-w-0 bg-slate-50 text-slate-900 antialiased;
+    background-color: #f5f7fb;
   }
 
   code {

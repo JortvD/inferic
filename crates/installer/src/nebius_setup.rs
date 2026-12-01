@@ -14,6 +14,8 @@ pub struct NebiusSetup {
     pub s3_access_key: String,
     pub s3_secret_key: String,
     pub max_gpu_hour_cents: u32,
+    #[serde(default)]
+    pub allowed_regions: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -31,14 +33,20 @@ pub struct DiscoveredProjects {
     pub projects: Vec<NebiusProject>,
 }
 
-fn client(owner: Uuid, anchor: String, cap: u32, credentials: &str) -> Result<Nebius> {
+fn client(
+    owner: Uuid,
+    anchor: String,
+    cap: u32,
+    regions: Vec<String>,
+    credentials: &str,
+) -> Result<Nebius> {
     let credentials = nebius::Credentials::from_file(credentials)
         .context("upload a Nebius service-account authorized-key credentials JSON file")?;
     Ok(Nebius::new(
         owner,
         Settings {
             project_id: anchor,
-            allowed_regions: Vec::new(),
+            allowed_regions: regions,
             allowed_platforms: nebius::WORKER_PLATFORMS
                 .iter()
                 .map(|platform| (*platform).into())
@@ -56,7 +64,7 @@ pub async fn discover(owner: Uuid, input: ProjectDiscovery) -> Result<Discovered
         anchor.is_empty() || nebius::id_has_prefix(anchor, "project-"),
         "the project ID must start with project-"
     );
-    let mut provider = client(owner, anchor.into(), 0, &input.credentials)?;
+    let mut provider = client(owner, anchor.into(), 0, Vec::new(), &input.credentials)?;
     let anchor_project = provider.discover_anchor().await.context(
         "could not find a project for this key; enter an existing project ID and try again",
     )?;
@@ -82,12 +90,7 @@ pub async fn connect(owner: Uuid, input: NebiusSetup) -> Result<Installation> {
             && nebius::id_has_prefix(&input.bucket_project, "project-"),
         "invalid project ID"
     );
-    let provider = client(
-        owner,
-        input.anchor_project,
-        input.max_gpu_hour_cents,
-        &input.credentials,
-    )?;
+    let provider = placement_provider(owner, &input)?;
     let projects = provider
         .projects()
         .await
@@ -105,13 +108,23 @@ pub async fn connect(owner: Uuid, input: NebiusSetup) -> Result<Installation> {
     );
     Ok(Installation {
         provider: Arc::new(provider),
-        artifacts: ArtifactStore::new(
+        artifacts: Arc::new(ArtifactStore::new(
             format!("inferic-{}", owner.simple()),
             region.clone(),
             nebius::storage_host(&region),
             input.s3_access_key,
             input.s3_secret_key,
-        )?,
+        )?),
         bucket_project: input.bucket_project,
     })
+}
+
+pub fn placement_provider(owner: Uuid, input: &NebiusSetup) -> Result<Nebius> {
+    client(
+        owner,
+        input.anchor_project.clone(),
+        input.max_gpu_hour_cents,
+        input.allowed_regions.clone(),
+        &input.credentials,
+    )
 }

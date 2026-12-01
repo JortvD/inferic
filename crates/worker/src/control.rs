@@ -216,7 +216,13 @@ fn remember_startup(
     match report {
         Report::Ready { context } => *ready = Some(context),
         Report::BenchmarkAvailable => *benchmark_available = true,
-        Report::Resources { sample } => *resources = Some(sample),
+        Report::Resources { sample } => {
+            *resources = Some(inferic_protocol::WorkerResources {
+                output_tokens_per_second: None,
+                prefill_tokens_per_second: None,
+                ..sample
+            })
+        }
         Report::WorkerPhase { update } => {
             if let Some(previous) = phases.iter_mut().find(|phase| phase.key == update.key) {
                 *previous = update;

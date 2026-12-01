@@ -19,7 +19,7 @@ pub struct ArtifactStore {
 }
 
 impl ArtifactStore {
-    pub(crate) fn new(
+    pub fn new(
         bucket: String,
         region: String,
         host: String,

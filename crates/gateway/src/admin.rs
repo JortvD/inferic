@@ -1,17 +1,17 @@
 use crate::{
     app::Shared,
+    dashboard_auth::{self, Auth, Listener, Principal},
     env,
     http::{ApiError, api_error, internal},
     metrics, runtime, store,
 };
 use axum::{
-    Json, Router,
+    Extension, Json, Router,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
-    response::{IntoResponse, Response},
+    response::IntoResponse,
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use inferic_installer as installer;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -19,23 +19,54 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Duration,
 };
-use subtle::ConstantTimeEq;
 use tower_http::services::{ServeDir, ServeFile};
 use uuid::Uuid;
 
+pub(crate) fn dashboard_router(app: Shared, auth: Auth, secure: bool) -> Router {
+    dashboard_routes(app.clone()).layer(axum::middleware::from_fn_with_state(
+        Listener { auth, app, secure },
+        dashboard_auth::guard,
+    ))
+}
+
+#[cfg(test)]
 pub(crate) fn admin_router(app: Shared) -> Router {
-    let web = env("INFERIC_WEB", "web/dist");
-    dashboard_routes(app)
-        .fallback_service(
-            ServeDir::new(&web).not_found_service(ServeFile::new(format!("{web}/index.html"))),
-        )
-        .layer(axum::middleware::from_fn(admin_loopback))
+    dashboard_routes(app).layer(Extension(Principal::Admin))
+}
+
+#[cfg(test)]
+pub(crate) fn remote_dashboard_router(app: Shared, password: &str) -> Router {
+    dashboard_router(
+        app.clone(),
+        Auth::new(password.to_owned(), Some(app.origin.clone())),
+        true,
+    )
 }
 
 fn dashboard_routes(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
+        .route(
+            "/api/auth/login",
+            post(dashboard_auth::login).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/api/auth/signup",
+            post(dashboard_auth::signup).layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
+        .route("/api/auth/session", get(dashboard_auth::current))
+        .route("/api/auth/logout", post(dashboard_auth::logout))
+        .route("/api/users", get(dashboard_auth::list_users))
+        .route(
+            "/api/users/{username}/disable",
+            post(dashboard_auth::disable_user),
+        )
+        .route("/api/invites", post(dashboard_auth::create_invite))
+        .route(
+            "/api/invites/{id}/revoke",
+            post(dashboard_auth::revoke_invite),
+        )
         .route(
             "/api/benchmarks",
             get(crate::benchmarks::list).post(crate::benchmarks::start),
@@ -66,6 +97,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/install/check-gateway", post(check_gateway))
         .route("/api/install/retry", post(retry_staging))
         .route("/api/worker/pause", post(pause))
+        .route("/api/worker/placement", get(placement).post(save_placement))
         .route("/api/worker/settings", post(settings))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/workers", get(workers))
@@ -76,6 +108,13 @@ fn dashboard_routes(app: Shared) -> Router {
             "/benchmarks/{id}",
             ServeFile::new(format!("{web}/index.html")),
         )
+        .route_service("/login", ServeFile::new(format!("{web}/index.html")))
+        .route_service("/signup", ServeFile::new(format!("{web}/index.html")))
+        .route_service("/settings", ServeFile::new(format!("{web}/index.html")))
+        .route_service(
+            "/settings/benchmarks/{id}",
+            ServeFile::new(format!("{web}/index.html")),
+        )
         .route_service("/keys", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))
@@ -83,77 +122,94 @@ fn dashboard_routes(app: Shared) -> Router {
         .with_state(app)
 }
 
-#[derive(Clone)]
-struct DashboardAccess {
-    origin: String,
-    credentials: Arc<zeroize::Zeroizing<String>>,
+fn current_worker(app: &Shared) -> Result<Option<store::WorkerRecord>, ApiError> {
+    match app.current_worker_id() {
+        Some(id) => app.store.worker_summary(id).map_err(internal),
+        None => Ok(None),
+    }
 }
 
-pub(crate) fn remote_dashboard_router(app: Shared, password: &str) -> Router {
-    let policy = DashboardAccess {
-        origin: app.origin.clone(),
-        credentials: Arc::new(zeroize::Zeroizing::new(format!("inferic:{password}"))),
-    };
-    dashboard_routes(app).layer(axum::middleware::from_fn_with_state(
-        policy,
-        remote_dashboard_access,
-    ))
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct PlacementSettings {
+    max_gpu_hour_cents: u32,
+    allowed_regions: Vec<String>,
 }
 
-async fn remote_dashboard_access(
-    State(policy): State<DashboardAccess>,
-    request: axum::extract::Request,
-    next: axum::middleware::Next,
-) -> Response {
-    use axum::http::{Method, header};
-    let headers = request.headers();
-    let host = headers
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok());
-    if host.is_none() || host != policy.origin.strip_prefix("https://") {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    let authorized = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split_once(' '))
-        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("Basic"))
-        .and_then(|(_, value)| STANDARD.decode(value).ok())
-        .map(zeroize::Zeroizing::new)
-        .is_some_and(|decoded| bool::from(decoded.as_slice().ct_eq(policy.credentials.as_bytes())));
-    if !authorized {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [
-                (
-                    header::WWW_AUTHENTICATE,
-                    r#"Basic realm="Inferic dashboard""#,
-                ),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            "Sign in to Inferic",
-        )
-            .into_response();
-    }
-    let safe = matches!(*request.method(), Method::GET | Method::HEAD);
-    if !safe
-        && headers
-            .get(header::ORIGIN)
-            .and_then(|value| value.to_str().ok())
-            != Some(policy.origin.as_str())
+async fn placement(State(app): State<Shared>) -> Result<Json<Option<PlacementSettings>>, ApiError> {
+    let config = app
+        .store
+        .unseal::<installer::NebiusSetup>(&app.encryption_key, "provider")
+        .map_err(internal)?;
+    Ok(Json(config.map(|config| PlacementSettings {
+        max_gpu_hour_cents: config.max_gpu_hour_cents,
+        allowed_regions: config.allowed_regions,
+    })))
+}
+
+async fn save_placement(
+    State(app): State<Shared>,
+    Json(mut input): Json<PlacementSettings>,
+) -> Result<StatusCode, ApiError> {
+    if input.max_gpu_hour_cents == 0
+        || input.allowed_regions.len() > 100
+        || input.allowed_regions.iter().any(|region| {
+            region != "eu-*"
+                && (region.is_empty()
+                    || region.len() > 64
+                    || !region.as_bytes()[0].is_ascii_alphanumeric()
+                    || !region.as_bytes()[region.len() - 1].is_ascii_alphanumeric()
+                    || !region.bytes().all(|byte| {
+                        byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
+                    }))
+        })
     {
-        return api_error(StatusCode::FORBIDDEN, "dashboard origin mismatch").into_response();
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Use a positive hourly limit and valid region codes (or eu-*).",
+        ));
     }
-    let mut response = next.run(request).await;
-    response.headers_mut().insert(
-        header::CACHE_CONTROL,
-        header::HeaderValue::from_static("private, no-store"),
-    );
-    response.headers_mut().insert(
-        header::X_FRAME_OPTIONS,
-        header::HeaderValue::from_static("DENY"),
-    );
-    response
+    input.allowed_regions.sort();
+    input.allowed_regions.dedup();
+    let mut installed = app.installed.lock().await;
+    if app.installing.load(Ordering::Acquire) {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Wait for Nebius setup to finish.",
+        ));
+    }
+    let previous = installed.as_ref().ok_or_else(|| {
+        api_error(
+            StatusCode::CONFLICT,
+            "Connect Nebius before changing placement settings.",
+        )
+    })?;
+    let mut config = app
+        .store
+        .unseal::<installer::NebiusSetup>(&app.encryption_key, "provider")
+        .map_err(internal)?
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "Nebius setup is required."))?;
+    config.allowed_regions = input.allowed_regions;
+    config.max_gpu_hour_cents = input.max_gpu_hour_cents;
+    let provider = Arc::new(installer::placement_provider(app.owner, &config).map_err(internal)?);
+    let next = Arc::new(installer::Installation {
+        provider,
+        artifacts: previous.artifacts.clone(),
+        bucket_project: previous.bucket_project.clone(),
+    });
+    app.store
+        .seal(&app.encryption_key, "provider", &config)
+        .map_err(internal)?;
+    *installed = Some(next.clone());
+    {
+        let mut status = app.status.lock().unwrap();
+        status.offers.clear();
+        status.offers_updated_at = None;
+    }
+    drop(installed);
+    app.wake.notify_one();
+    tokio::spawn(async move { runtime::refresh_cloud_offers(&app, &next).await });
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[derive(Deserialize)]
@@ -166,6 +222,7 @@ struct WorkerListing {
     #[serde(flatten)]
     page: store::WorkerPage,
     placement_notes: Vec<String>,
+    current_worker: Option<store::WorkerRecord>,
 }
 
 async fn workers(
@@ -181,6 +238,7 @@ async fn workers(
     Ok(Json(WorkerListing {
         page,
         placement_notes,
+        current_worker: current_worker(&app)?,
     }))
 }
 
@@ -214,6 +272,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
     };
     Ok(Json(json!({
         "gateway": format!("{}/v1", app.origin),
+        "current_worker": current_worker(&app)?,
         "worker": worker,
         "gpu_scores": scores.values(),
         "artifact_ready": app.manifest.lock().unwrap().is_some(),
@@ -226,10 +285,13 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
     })))
 }
 
-async fn api_keys(State(app): State<Shared>) -> Result<impl IntoResponse, ApiError> {
+async fn api_keys(
+    State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
+) -> Result<impl IntoResponse, ApiError> {
     Ok((
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(app.store.api_keys().map_err(internal)?),
+        Json(app.store.api_keys(principal.owner()).map_err(internal)?),
     ))
 }
 
@@ -238,6 +300,7 @@ async fn api_keys(State(app): State<Shared>) -> Result<impl IntoResponse, ApiErr
 struct KeySettings {
     name: String,
     expires_at: Option<i64>,
+    replacement_for: Option<Uuid>,
 }
 
 impl KeySettings {
@@ -265,27 +328,52 @@ impl KeySettings {
 
 async fn create_api_key(
     State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Json(settings): Json<KeySettings>,
 ) -> Result<impl IntoResponse, ApiError> {
     same_origin(&headers)?;
     let (name, expiry) = settings.validate()?;
+    let replacement_owner = match settings.replacement_for {
+        Some(id) => app
+            .store
+            .key_owner(id, principal.owner())
+            .map_err(internal)?
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "API key not found."))?,
+        None => principal.owner().map(str::to_owned),
+    };
     Ok((
         StatusCode::CREATED,
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(app.store.create_api_key(name, expiry).map_err(internal)?),
+        Json(
+            app.store
+                .create_api_key(name, expiry, replacement_owner.as_deref())
+                .map_err(internal)?
+                .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "Account is disabled."))?,
+        ),
     ))
 }
 
 async fn edit_api_key(
     State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(settings): Json<KeySettings>,
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
+    if settings.replacement_for.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Replacement applies only to new keys.",
+        ));
+    }
     let (name, expiry) = settings.validate()?;
-    if !app.store.edit_api_key(id, name, expiry).map_err(internal)? {
+    if !app
+        .store
+        .edit_api_key(id, name, expiry, principal.owner())
+        .map_err(internal)?
+    {
         return Err(api_error(
             StatusCode::CONFLICT,
             "Only active keys can be edited.",
@@ -300,12 +388,17 @@ struct RevokeKey {}
 
 async fn revoke_api_key(
     State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Json(_): Json<RevokeKey>,
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
-    if !app.store.revoke_api_key(id).map_err(internal)? {
+    if !app
+        .store
+        .revoke_api_key(id, principal.owner())
+        .map_err(internal)?
+    {
         return Err(api_error(StatusCode::NOT_FOUND, "API key not found."));
     }
     Ok(StatusCode::NO_CONTENT)
@@ -329,19 +422,6 @@ async fn request_history(
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(page),
     ))
-}
-
-async fn admin_loopback(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
-    use axum::http::uri::Authority;
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.parse::<Authority>().ok());
-    if !host.is_some_and(|host| matches!(host.host(), "localhost" | "127.0.0.1" | "[::1]")) {
-        return StatusCode::FORBIDDEN.into_response();
-    }
-    next.run(request).await
 }
 
 pub(crate) fn same_origin(headers: &HeaderMap) -> Result<(), ApiError> {

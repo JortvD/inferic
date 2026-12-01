@@ -62,16 +62,18 @@ async fn main() -> Result<()> {
     let (commands, incoming) = mpsc::channel::<Command>(16);
     let (notice, notified) = watch::channel(None);
     let inference = config.mode == WorkerMode::Infer;
+    let (benchmarking, benchmark_state) = watch::channel(false);
     if inference {
         let reports = reports.clone();
-        tokio::spawn(async move { resources::sample(&reports).await });
+        let client = engine_client()?;
+        tokio::spawn(async move { resources::sample(&reports, client, benchmark_state).await });
     }
     let (attached, mut attachment) = watch::channel(false);
     let runner = async {
         if !inference {
             attachment.wait_for(|connected| *connected).await?;
         }
-        service(&config, &reports, incoming, notified).await
+        service(&config, &reports, incoming, notified, benchmarking).await
     };
     let network = control::run(&config, &commands, &mut outgoing, &notice, &attached);
     tokio::pin!(runner, network);
@@ -84,6 +86,7 @@ async fn main() -> Result<()> {
                     id: None,
                     message: format!("{error:#}"),
                     retryable: false,
+                    checkpoint: false,
                 };
                 let _ = reports.try_send(report);
             }
@@ -98,6 +101,7 @@ async fn service(
     reports: &mpsc::Sender<Report>,
     mut commands: mpsc::Receiver<Command>,
     mut notice: watch::Receiver<Option<Instant>>,
+    benchmarking: watch::Sender<bool>,
 ) -> Result<()> {
     let root = Path::new("/var/lib/inferic");
     if config.mode == WorkerMode::Stage {
@@ -192,6 +196,7 @@ async fn service(
             },
             _ = inference.finished.notified(), if outgoing.is_some() => continue,
             Ok(()) = notice.changed(), if outgoing.is_none() => {
+                benchmarking.send_replace(false);
                 outgoing = *notice.borrow_and_update();
                 continue;
             }
@@ -236,6 +241,7 @@ async fn service(
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
             {
                 drop(engine_exit);
+                benchmarking.send_replace(true);
                 benchmark::service(
                     id,
                     mode,
@@ -392,6 +398,7 @@ impl Inference {
                     id: Some(id),
                     message,
                     retryable,
+                    checkpoint: checkpoint_failed,
                 })
                 .await;
         }

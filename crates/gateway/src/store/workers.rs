@@ -352,7 +352,7 @@ impl Store {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
             "SELECT lease, vm_gone, instance_id IS NOT NULL, queued_at
-             FROM worker_cleanup LEFT JOIN spot_workers USING (id) ORDER BY queued_at",
+             FROM worker_cleanup LEFT JOIN spot_workers USING (id) ORDER BY vm_gone, queued_at",
         )?;
         let rows = query.query_map([], |row| {
             Ok((

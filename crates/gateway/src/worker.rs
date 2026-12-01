@@ -398,6 +398,18 @@ pub(crate) async fn connect(
     ws: WebSocketUpgrade,
 ) -> Result<Response, ApiError> {
     authorize_worker(&app, id, &headers)?;
+    if app
+        .slot
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|slot| slot.record.id == id && slot.connected)
+    {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "worker control connection is still attached",
+        ));
+    }
     Ok(ws
         .max_message_size(WORKER_MESSAGE_LIMIT)
         .max_frame_size(WORKER_MESSAGE_LIMIT)

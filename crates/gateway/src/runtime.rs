@@ -6,7 +6,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, stream};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
-use inferic_protocol::{StageStep, WorkerMode};
+use inferic_protocol::{PhaseStatus, StageStep, WorkerMode, WorkerPhase};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
 use serde_json::json;
 use std::{
@@ -27,7 +27,9 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
         "wait for active requests before installing"
     );
     ensure!(
-        app.slot.lock().unwrap().is_none() && app.draining.lock().unwrap().is_none(),
+        app.slot.lock().unwrap().is_none()
+            && app.draining.lock().unwrap().is_none()
+            && app.store.worker_cleanup()?.is_empty(),
         "wait for the current worker to stop before installing"
     );
     if let Some(previous) = app
@@ -669,7 +671,9 @@ async fn run_gpu(
     );
     let mut allocated = false;
     let mut reconnect_deadline = None;
+    let mut reconnect_attempt = 0;
     let mut ready = false;
+    let mut boot_completed = false;
     let mut idle_since = Instant::now();
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -686,6 +690,7 @@ async fn run_gpu(
                 Some(SlotEvent::Connected(worker)) => {
                     allocated = true;
                     ready = true;
+                    boot_completed = true;
                     reconnect_deadline = None;
                     idle_since = Instant::now();
                     app.ready.send_replace(Some(worker));
@@ -697,10 +702,30 @@ async fn run_gpu(
                 Some(SlotEvent::StartupDetached(reason)) => {
                     ready = false;
                     reconnect_deadline = Some(Instant::now() + STARTUP_RECONNECT_GRACE);
+                    reconnect_attempt += 1;
+                    record_spot(app.store.worker_phase(request.id, WorkerPhase {
+                        key: format!("startup_reconnect_{reconnect_attempt}"),
+                        title: "Reconnect worker control".into(),
+                        status: PhaseStatus::Running,
+                        elapsed_ms: 0,
+                        measured_start_ms: None,
+                        detail: Some(reason.clone()),
+                        transfer: None,
+                    }));
                     state(app, "reconnecting", Some(reason));
                 }
                 Some(SlotEvent::StartupAttached) => {
-                    reconnect_deadline = None;
+                    if let Some(deadline) = reconnect_deadline.take() {
+                        record_spot(app.store.worker_phase(request.id, WorkerPhase {
+                            key: format!("startup_reconnect_{reconnect_attempt}"),
+                            title: "Reconnect worker control".into(),
+                            status: PhaseStatus::Done,
+                            elapsed_ms: (deadline - STARTUP_RECONNECT_GRACE).elapsed().as_millis() as u64,
+                            measured_start_ms: None,
+                            detail: Some("Resumed startup on the same VM.".into()),
+                            transfer: None,
+                        }));
+                    }
                     state(app, "booting", Some("Worker control connection restored".into()));
                 }
                 Some(SlotEvent::Disconnected(reason)) => {
@@ -717,7 +742,9 @@ async fn run_gpu(
                             allocated = true;
                             let elapsed_ms = began.elapsed().as_millis() as u64;
                             record_spot(app.store.worker_booting(request.id, elapsed_ms));
-                            state(app, "booting", None);
+                            if reconnect_deadline.is_none() {
+                                state(app, "booting", None);
+                            }
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
                             let reason = instance.diagnostic.unwrap_or_else(|| format!("{provider_name} reported VM status {:?}", instance.status));
@@ -736,7 +763,7 @@ async fn run_gpu(
             "{provider_name} did not allocate within 60 seconds"
         );
         ensure!(
-            ready || Instant::now() < boot_deadline,
+            boot_completed || Instant::now() < boot_deadline,
             "worker did not become ready"
         );
         if reconnect_deadline.is_some_and(|deadline| Instant::now() >= deadline) {

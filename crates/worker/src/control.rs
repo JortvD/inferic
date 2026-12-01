@@ -220,3 +220,85 @@ fn remember_startup(
         _ => {}
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inferic_protocol::{PhaseStatus, WorkerPhase};
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_tungstenite::accept_async;
+
+    fn phase(status: PhaseStatus) -> Report {
+        Report::WorkerPhase {
+            update: WorkerPhase {
+                key: "model".into(),
+                title: "Model download".into(),
+                status,
+                elapsed_ms: 0,
+                measured_start_ms: None,
+                detail: None,
+                transfer: None,
+            },
+        }
+    }
+
+    async fn receive(
+        socket: &mut tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    ) -> Report {
+        while let Some(message) = socket.next().await {
+            match message.unwrap() {
+                Message::Text(text) => return serde_json::from_str(&text).unwrap(),
+                Message::Ping(_) => socket.flush().await.unwrap(),
+                _ => {}
+            }
+        }
+        panic!("no worker report received");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn reconnect_replays_latest_phase_and_readiness_from_the_same_runner() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let origin = format!("ws://{}", listener.local_addr().unwrap());
+            let (closed, did_close) = oneshot::channel();
+            let (resume, reconnect) = oneshot::channel();
+            let server = tokio::spawn(async move {
+                let mut first = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+                assert!(matches!(receive(&mut first).await, Report::WorkerPhase { update } if update.status == PhaseStatus::Running));
+                first.close(None).await.unwrap();
+                closed.send(()).unwrap();
+                reconnect.await.unwrap();
+                let mut second = accept_async(listener.accept().await.unwrap().0).await.unwrap();
+                assert!(matches!(receive(&mut second).await, Report::WorkerPhase { update } if update.status == PhaseStatus::Done));
+                assert!(matches!(receive(&mut second).await, Report::Ready { context: 65536 }));
+            });
+            let config = Config {
+                origin,
+                id: uuid::Uuid::new_v4(),
+                token: "fixture".into(),
+                mode: WorkerMode::Infer,
+                release: String::new(),
+                image: String::new(),
+                model: String::new(),
+                revision: String::new(),
+                context: 65536,
+                bootstrap: None,
+            };
+            let (report, mut outgoing) = mpsc::channel(16);
+            let (commands, _incoming) = mpsc::channel(16);
+            let (notice, _) = watch::channel(None);
+            let (attached, mut attachment) = watch::channel(false);
+            let worker = tokio::spawn(async move { run(&config, &commands, &mut outgoing, &notice, &attached).await });
+            attachment.wait_for(|attached| *attached).await.unwrap();
+            report.send(phase(PhaseStatus::Running)).await.unwrap();
+            did_close.await.unwrap();
+            report.send(phase(PhaseStatus::Done)).await.unwrap();
+            report.send(Report::Ready { context: 65536 }).await.unwrap();
+            resume.send(()).unwrap();
+            server.await.unwrap();
+            drop(report);
+            worker.await.unwrap().unwrap();
+        }).await.unwrap();
+    }
+}

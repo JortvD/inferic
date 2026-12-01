@@ -46,6 +46,8 @@ const labels: Record<string, string> = {
   waiting_for_capacity: "Waiting for spot capacity",
   allocating: "Allocating worker",
   booting: "Starting worker",
+  reconnecting: "Reconnecting worker",
+  waiting_for_vm_stop: "Waiting for previous VM to stop",
   ready: "Worker ready",
   staging: "Staging artifacts",
   cleaning_up: "Releasing worker",

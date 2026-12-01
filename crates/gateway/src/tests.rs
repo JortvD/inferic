@@ -851,6 +851,64 @@ impl LoopbackWorker {
 }
 
 #[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = public_router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    let mut worker = LoopbackWorker::attach(&app, address).await;
+    let old = app.ready.borrow().clone().unwrap();
+    let request = || {
+        let mut request = format!("ws://{address}/worker/{}/connect", old.id)
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
+        request
+    };
+    let conflict = tokio_tungstenite::connect_async(request())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(conflict, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 409)
+    );
+    worker.socket.close(None).await.unwrap();
+    assert!(matches!(
+        worker.events.recv().await,
+        Some(SlotEvent::StartupDetached(_))
+    ));
+    assert!(app.ready.borrow().is_none());
+    let (sender, _) = mpsc::unbounded_channel();
+    assert!(!old.register(Uuid::new_v4(), sender));
+
+    let (socket, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
+    worker.socket = socket;
+    assert!(matches!(
+        worker.events.recv().await,
+        Some(SlotEvent::StartupAttached)
+    ));
+    assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
+    worker
+        .send(Report::Ready {
+            context: CONTEXT_LIMIT,
+        })
+        .await;
+    let Some(SlotEvent::Connected(replacement)) = worker.events.recv().await else {
+        panic!("expected same-VM readiness after reconnect");
+    };
+    assert_eq!(replacement.id, old.id);
+    assert!(!Arc::ptr_eq(&replacement, &old));
+    assert_eq!(app.slot.lock().unwrap().as_ref().unwrap().generation, 2);
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "requires the local Codex executable and loopback network access"]
 async fn real_codex_exec_recovers_with_inline_image_input() {
     let dir = TestDir::new();

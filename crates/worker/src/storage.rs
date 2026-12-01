@@ -367,27 +367,6 @@ fn verify_bytes(bytes: &[u8], expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn range_digests(path: PathBuf) -> Result<(String, Vec<String>)> {
-    tokio::task::spawn_blocking(move || {
-        use std::io::Read;
-        let mut file = std::fs::File::open(path)?;
-        let mut remaining = file.metadata()?.len();
-        let mut buffer = vec![0; PART_BYTES as usize];
-        let mut full = Sha256::new();
-        let mut ranges = Vec::new();
-        while remaining > 0 {
-            let length = remaining.min(PART_BYTES) as usize;
-            let part = &mut buffer[..length];
-            file.read_exact(part)?;
-            full.update(&*part);
-            ranges.push(hex::encode(Sha256::digest(part)));
-            remaining -= length as u64;
-        }
-        Ok((hex::encode(full.finalize()), ranges))
-    })
-    .await?
-}
-
 pub async fn digest(path: PathBuf) -> Result<String> {
     tokio::task::spawn_blocking(move || {
         let mut file = std::io::BufReader::with_capacity(1024 * 1024, std::fs::File::open(path)?);

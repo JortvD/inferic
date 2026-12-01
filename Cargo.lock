@@ -1149,7 +1149,6 @@ dependencies = [
  "anyhow",
  "axum",
  "bytes",
- "flate2",
  "futures",
  "hex",
  "inferic-artifacts",

@@ -22,7 +22,8 @@ pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
 pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";
 pub const IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
 pub const RELEASE: &str = "qwen38-27b-fp8-v1";
-pub const RUNTIME_PATH: &str = "runtime.tar";
+pub const RUNTIME_PATH: &str = "runtime.tar"; // Legacy manifest entry.
+pub const IMAGE_DOWNLOAD_BYTES: u64 = 10_036_635_648;
 pub const CONTEXT_LIMIT: u32 = 65_536;
 pub const PART_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -59,6 +60,7 @@ impl Manifest {
         for file in &self.files {
             ensure!(
                 valid_path(&file.path)
+                    && (file.path.starts_with("model/") || file.path == RUNTIME_PATH)
                     && files.insert(file.path.as_str())
                     && file.bytes > 0
                     && valid_digest(&file.sha256),
@@ -73,8 +75,7 @@ impl Manifest {
             );
         }
         ensure!(
-            files.contains(RUNTIME_PATH)
-                && files.contains("model/config.json")
+            files.contains("model/config.json")
                 && files.iter().any(|name| name.ends_with(".safetensors")),
             "incomplete artifact release"
         );

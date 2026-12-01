@@ -1,9 +1,6 @@
 use anyhow::{Context, Result, ensure};
-use inferic_protocol::WorkerMode;
 use std::path::Path;
 use tokio::process::Command;
-
-pub(crate) const IMAGE_TAG: &str = "inferic-vllm:0.34.0";
 
 async fn package_missing(command: &str) -> Result<bool> {
     match Command::new(command).arg("--version").output().await {
@@ -20,12 +17,12 @@ async fn package_missing(command: &str) -> Result<bool> {
     }
 }
 
-pub(crate) async fn ensure_docker(mode: WorkerMode) -> Result<()> {
+pub(crate) async fn ensure_docker() -> Result<()> {
     let mut packages = Vec::new();
     if package_missing("docker").await? {
         packages.push("docker.io");
     }
-    if mode == WorkerMode::Stage && package_missing("patch").await? {
+    if package_missing("patch").await? {
         packages.push("patch");
     }
     if !packages.is_empty() {
@@ -64,16 +61,6 @@ pub(crate) async fn ensure_docker(mode: WorkerMode) -> Result<()> {
     Ok(())
 }
 
-pub(crate) async fn docker<const N: usize>(args: [&str; N]) -> Result<()> {
-    let status = Command::new("docker")
-        .kill_on_drop(true)
-        .args(args)
-        .status()
-        .await?;
-    ensure!(status.success(), "docker {} failed ({status})", args[0]);
-    Ok(())
-}
-
 pub(crate) async fn docker_output<const N: usize>(args: [&str; N]) -> Result<String> {
     EngineDocker::system().output(args).await
 }
@@ -105,10 +92,11 @@ async fn remove_bridge() -> Result<()> {
 
 /// A worker-local Docker daemon for an executable tmpfs layer store.
 pub(crate) struct EngineDocker {
-    ram: Option<RamDocker>,
+    local: Option<LocalDocker>,
 }
 
-struct RamDocker {
+struct LocalDocker {
+    in_ram: bool,
     data: std::path::PathBuf,
     socket: String,
     daemon: tokio::process::Child,
@@ -116,10 +104,10 @@ struct RamDocker {
 
 impl EngineDocker {
     pub fn system() -> Self {
-        Self { ram: None }
+        Self { local: None }
     }
 
-    pub async fn in_memory(root: &Path, size: u64) -> Result<Self> {
+    pub async fn isolated(root: &Path, ram_budget: Option<u64>) -> Result<Self> {
         use crate::startup_storage::{mount_tmpfs, unmount};
         use serde_json::{Value, json};
         use std::{process::Stdio, time::Duration};
@@ -129,7 +117,16 @@ impl EngineDocker {
         let exec = root.join("docker-exec");
         let socket = format!("unix://{}/docker.sock", path(root)?);
         let config_file = root.join("docker.json");
-        let mut config = json!({"features": {"containerd-snapshotter": false}});
+        let downloads = std::thread::available_parallelism().map_or(3, |cores| cores.get().min(16));
+        let mut config = json!({
+            "features": {"containerd-snapshotter": false},
+            "max-concurrent-downloads": downloads,
+        });
+        tracing::info!(
+            downloads,
+            in_ram = ram_budget.is_some(),
+            "configured Docker layer downloads"
+        );
         // Preserve the GPU runtime registration without inheriting the host daemon's
         // sockets, data roots or networking.
         match fs::read("/etc/docker/daemon.json").await {
@@ -151,10 +148,16 @@ impl EngineDocker {
             .into_std()
             .await;
         let stderr = log.try_clone()?;
-        mount_tmpfs(&data, size, true).await?;
+        if let Some(size) = ram_budget {
+            mount_tmpfs(&data, size, true).await?;
+        } else {
+            fs::create_dir_all(&data).await?;
+        }
         // Docker's `--bridge=none` can delete the system daemon's docker0.
         if let Err(error) = bridge(["link", "add", "name", RAM_BRIDGE, "type", "bridge"]).await {
-            unmount(&data).await?;
+            if ram_budget.is_some() {
+                unmount(&data).await?;
+            }
             return Err(error);
         }
         let spawned = Command::new("dockerd")
@@ -188,13 +191,16 @@ impl EngineDocker {
             Ok(daemon) => daemon,
             Err(error) => {
                 let bridge_removed = remove_bridge().await;
-                unmount(&data).await?;
+                if ram_budget.is_some() {
+                    unmount(&data).await?;
+                }
                 bridge_removed?;
-                return Err(error).context("start tmpfs Docker daemon");
+                return Err(error).context("start worker Docker daemon");
             }
         };
         let mut docker = Self {
-            ram: Some(RamDocker {
+            local: Some(LocalDocker {
+                in_ram: ram_budget.is_some(),
                 data,
                 socket,
                 daemon,
@@ -202,8 +208,8 @@ impl EngineDocker {
         };
         let ready = tokio::time::timeout(Duration::from_secs(15), async {
             loop {
-                if let Some(status) = docker.ram.as_mut().unwrap().daemon.try_wait()? {
-                    anyhow::bail!("tmpfs Docker daemon exited with {status}");
+                if let Some(status) = docker.local.as_mut().unwrap().daemon.try_wait()? {
+                    anyhow::bail!("worker Docker daemon exited with {status}");
                 }
                 if docker
                     .output(["info", "--format", "{{.Driver}}"])
@@ -216,19 +222,19 @@ impl EngineDocker {
             }
         })
         .await
-        .context("tmpfs Docker daemon did not become ready")
+        .context("worker Docker daemon did not become ready")
         .and_then(|result| result);
         if let Err(error) = ready {
-            docker.release_ram().await?;
+            docker.release().await?;
             let log = log_tail(root.join("docker-startup.log")).await;
             anyhow::bail!("{error:#} {log}");
         }
         Ok(docker)
     }
 
-    pub async fn release_ram(&mut self) -> Result<()> {
+    pub async fn release(&mut self) -> Result<()> {
         use std::time::Duration;
-        if let Some(mut ram) = self.ram.take() {
+        if let Some(mut ram) = self.local.take() {
             if let Some(pid) = ram.daemon.id()
                 && ram.daemon.try_wait()?.is_none()
             {
@@ -244,20 +250,22 @@ impl EngineDocker {
                 }
             }
             let bridge_removed = remove_bridge().await;
-            crate::startup_storage::unmount(&ram.data).await?;
+            if ram.in_ram {
+                crate::startup_storage::unmount(&ram.data).await?;
+            }
             bridge_removed?;
         }
         Ok(())
     }
 
     pub fn in_ram(&self) -> bool {
-        self.ram.is_some()
+        self.local.as_ref().is_some_and(|daemon| daemon.in_ram)
     }
 
     pub fn command(&self) -> Command {
         let mut command = Command::new("docker");
         command.kill_on_drop(true);
-        if let Some(ram) = &self.ram {
+        if let Some(ram) = &self.local {
             command
                 .env_remove("DOCKER_CONTEXT")
                 .env("DOCKER_HOST", &ram.socket);

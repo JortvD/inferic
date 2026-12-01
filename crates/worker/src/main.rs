@@ -4,6 +4,7 @@ mod docker;
 mod engine;
 mod gpu_checkpoint;
 mod resources;
+mod runtime_image;
 mod staging;
 mod startup_storage;
 mod storage;

@@ -2,26 +2,26 @@ mod startup;
 
 use crate::{
     Config,
-    docker::{EngineDocker, IMAGE_TAG, ensure_docker, path},
+    docker::{EngineDocker, ensure_docker, path},
+    runtime_image,
     startup_storage::{StartupStorage, gib, reclaim_weights},
     storage::{Storage, checked},
     telemetry::{Phase, transfer},
 };
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
-use inferic_artifacts::{Artifact, Manifest, RUNTIME_PATH};
-use inferic_protocol::{Report, WorkerMode};
+use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
+use inferic_protocol::Report;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
     path::Path,
-    process::Stdio,
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::{fs, sync::mpsc};
+use tokio::sync::mpsc;
 
 const PORT: u16 = 18765;
 const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
@@ -35,201 +35,73 @@ pub fn responses_url() -> String {
     format!("http://127.0.0.1:{PORT}/v1/responses")
 }
 
-async fn import_runtime(
-    docker: &EngineDocker,
-    storage: &Storage,
-    artifact: &Artifact,
-    url: Option<&String>,
-    root: &Path,
-    mut progress: impl FnMut(u64),
-) -> Result<()> {
-    if artifact.range_sha256.is_empty() {
-        let archive = root.join(RUNTIME_PATH);
-        storage
-            .download_with_progress(artifact, url, root, &mut progress)
-            .await?;
-        docker.output(["load", "-i", path(&archive)?]).await?;
-        if let Err(error) = fs::remove_file(archive).await {
-            tracing::warn!(%error, "could not remove imported runtime archive");
-        }
-    } else {
-        let mut loader = docker
-            .command()
-            .args(["load", "--quiet"])
-            .stdin(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .context("start Docker image import")?;
-        let mut stdin = loader.stdin.take().context("Docker import has no stdin")?;
-        let transferred = async {
-            let result = storage.transfer(artifact, url, &mut stdin, progress).await;
-            drop(stdin);
-            result
-        };
-        let (transferred, output) = tokio::join!(transferred, loader.wait_with_output());
-        let output = output.context("wait for Docker image import")?;
-        let stderr = &output.stderr[output.stderr.len().saturating_sub(4096)..];
-        let diagnostic = String::from_utf8_lossy(stderr);
-        if !output.status.success() && !diagnostic.trim().is_empty() {
-            if let Err(error) = transferred {
-                return Err(error).context(format!(
-                    "Docker could not import vLLM: {}",
-                    diagnostic.trim()
-                ));
-            }
-            anyhow::bail!("Docker could not import vLLM: {}", diagnostic.trim());
-        }
-        transferred.context("stream verified runtime archive to Docker")?;
-        ensure!(
-            output.status.success(),
-            "Docker image import exited with {}",
-            output.status
-        );
-    }
-    Ok(())
-}
-
 async fn restore_runtime(
-    storage: &Storage,
     reports: &mpsc::Sender<Report>,
-    artifact: &Artifact,
-    url: Option<&String>,
+    image: &str,
     root: &Path,
     ram_budget: Option<u64>,
-) -> Result<EngineDocker> {
-    let preparing = Phase::start(
-        reports,
-        "docker",
-        "Prepare Docker",
-        Some("Checking the system Docker CLI and daemon.".into()),
-        None,
-    )
-    .await;
-    if let Err(error) = ensure_docker(WorkerMode::Infer)
-        .await
-        .context("prepare Docker on the worker")
-    {
-        preparing.failed(&error).await;
-        return Err(error);
-    }
-    let mut docker = EngineDocker::system();
-    let mut docker_detail = String::from(
-        "Using Docker storage on the boot disk. The startup RAM budget did not qualify for a dedicated daemon.",
-    );
-    if let Some(size) = ram_budget {
-        preparing.progress(
-            Some(format!(
-                "Starting a dedicated Docker daemon with a {} tmpfs limit.",
-                gib(size)
-            )),
-            None,
-        );
-        match EngineDocker::in_memory(root, size).await {
-            Ok(ram) => {
-                docker = ram;
-                docker_detail = format!(
-                    "Using a dedicated Docker daemon backed by RAM with a {} tmpfs limit.",
-                    gib(size)
+) -> Result<(EngineDocker, Vec<String>)> {
+    let preparing = Phase::start(reports, "docker", "Prepare Docker", None, None).await;
+    let prepared = async {
+        ensure_docker().await?;
+        match EngineDocker::isolated(root, ram_budget).await {
+            Err(error) if ram_budget.is_some() => {
+                preparing.progress(
+                    Some(format!(
+                        "RAM-backed Docker was unavailable. Trying the boot disk. {error:#}"
+                    )),
+                    None,
                 );
+                EngineDocker::isolated(root, None).await
             }
-            Err(error) => {
-                docker_detail =
-                    format!("RAM-backed Docker was unavailable. Using the boot disk. {error:#}");
-            }
+            result => result,
         }
     }
-    preparing.done(Some(docker_detail), None).await;
-
-    if let Err(error) = runtime_attempt(&docker, storage, reports, artifact, url, root).await {
-        if !docker.in_ram() {
+    .await
+    .context("prepare Docker on the worker");
+    let mut docker = match prepared {
+        Ok(docker) => docker,
+        Err(error) => {
+            preparing.failed(&error).await;
             return Err(error);
         }
-        tracing::warn!(error = %format_args!("{error:#}"), "runtime import to RAM failed, retrying on boot disk");
+    };
+    let placement = if docker.in_ram() {
+        format!(
+            "Using the worker-owned Docker daemon with a {} tmpfs limit.",
+            gib(ram_budget.unwrap_or_default())
+        )
+    } else {
+        "Using the worker-owned Docker daemon on the boot disk.".into()
+    };
+    preparing.done(Some(placement), None).await;
+    if let Err(error) = runtime_image::pull(&docker, reports, image).await {
+        let detail = format!("{error:#}");
+        if !docker.in_ram() || !detail.contains("no space left on device") {
+            return Err(error);
+        }
         let fallback = Phase::start(
             reports,
             "docker_fallback",
             "Switch Docker to the boot disk",
-            Some(
-                "The RAM image import failed. Releasing the temporary daemon and its tmpfs.".into(),
-            ),
+            Some(detail),
             None,
         )
         .await;
-        if let Err(error) = docker
-            .release_ram()
-            .await
-            .context("release failed Docker tmpfs before retry")
-        {
+        let result = async {
+            docker.release().await?;
+            docker = EngineDocker::isolated(root, None).await?;
+            runtime_image::pull(&docker, reports, image).await
+        }
+        .await;
+        if let Err(error) = result {
             fallback.failed(&error).await;
             return Err(error);
         }
-        fallback.done(Some("The temporary daemon was released. The image import will retry on the boot disk.".into()), None).await;
-        runtime_attempt(&docker, storage, reports, artifact, url, root)
-            .await
-            .with_context(|| format!("disk import after tmpfs import failed ({error:#})"))?;
+        fallback.done(None, None).await;
     }
-
-    Ok(docker)
-}
-
-async fn runtime_attempt(
-    docker: &EngineDocker,
-    storage: &Storage,
-    reports: &mpsc::Sender<Report>,
-    artifact: &Artifact,
-    url: Option<&String>,
-    root: &Path,
-) -> Result<()> {
-    let (key, target, title) = if docker.in_ram() {
-        ("runtime_ram", "RAM", "Transfer and import vLLM into RAM")
-    } else {
-        (
-            "runtime_disk",
-            "the boot disk",
-            "Transfer and import vLLM onto disk",
-        )
-    };
-    let mode = if artifact.range_sha256.is_empty() {
-        "Download and verify the archive, then load it into Docker."
-    } else {
-        "Stream verified archive ranges directly into Docker."
-    };
-    let detail = format!("{mode} Destination is {target}.");
-    let phase = Phase::start(
-        reports,
-        key,
-        title,
-        Some(detail.clone()),
-        transfer(0, artifact.bytes, 0, 1),
-    )
-    .await;
-    let mut last = Instant::now();
-    let result = import_runtime(docker, storage, artifact, url, root, |bytes| {
-        if last.elapsed() >= Duration::from_secs(2) || bytes == artifact.bytes {
-            let status = if bytes == artifact.bytes {
-                "Transfer complete. Waiting for Docker to finish importing layers.".into()
-            } else {
-                detail.clone()
-            };
-            phase.progress(Some(status), transfer(bytes, artifact.bytes, 0, 1));
-            last = Instant::now();
-        }
-    })
-    .await;
-    match result {
-        Ok(()) => {
-            phase
-                .done(
-                    Some(format!(
-                        "The vLLM image is available in Docker on {target}."
-                    )),
-                    transfer(artifact.bytes, artifact.bytes, 1, 1),
-                )
-                .await
-        }
-        Err(ref error) => phase.failed(error).await,
-    }
-    result
+    let mounts = runtime_image::prepare_patch(&docker, reports, image, root).await?;
+    Ok((docker, mounts))
 }
 
 async fn restore_model(
@@ -313,11 +185,6 @@ pub async fn start(
     )
     .await;
     manifest.validate()?;
-    let runtime = manifest
-        .files
-        .iter()
-        .find(|file| file.path == RUNTIME_PATH)
-        .context("artifact manifest has no runtime archive")?;
     let mut files: Vec<_> = manifest
         .files
         .iter()
@@ -328,7 +195,7 @@ pub async fn start(
         .iter()
         .try_fold(0u64, |total, file| total.checked_add(file.bytes))
         .context("model artifact sizes overflow")?;
-    let plan = StartupStorage::prepare(root, model_bytes, runtime.bytes).await;
+    let plan = StartupStorage::prepare(root, model_bytes, IMAGE_DOWNLOAD_BYTES).await;
     planning
         .done(
             Some(format!(
@@ -338,16 +205,9 @@ pub async fn start(
             None,
         )
         .await;
-    let ((), docker) = tokio::try_join!(
+    let ((), (docker, patch_mounts)) = tokio::try_join!(
         restore_model(&files, storage, reports, root, urls, plan.model_in_ram),
-        restore_runtime(
-            storage,
-            reports,
-            runtime,
-            urls.get(RUNTIME_PATH),
-            root,
-            plan.layer_budget
-        )
+        restore_runtime(reports, &config.image, root, plan.layer_budget)
     )
     .context("restore worker startup artifacts")?;
     let model_storage = if plan.model_in_ram {
@@ -358,7 +218,7 @@ pub async fn start(
     let layer_storage = if docker.in_ram() {
         "RAM · dedicated Docker daemon"
     } else {
-        "Boot disk · system Docker daemon"
+        "Boot disk · dedicated Docker daemon"
     };
     tracing::info!(
         model_in_ram = plan.model_in_ram,
@@ -427,6 +287,8 @@ pub async fn start(
             &docker,
             config.context,
             root,
+            &patch_mounts,
+            &config.image,
             &client,
             deadline,
             profile,
@@ -577,6 +439,8 @@ async fn start_engine(
     docker: &EngineDocker,
     context: u32,
     root: &Path,
+    patch_mounts: &[String],
+    image: &str,
     client: &Client,
     deadline: Instant,
     profile: EngineProfile,
@@ -620,7 +484,12 @@ async fn start_engine(
         &cache,
         "-e",
         "PYTHONPATH=/inferic-kv",
-        IMAGE_TAG,
+    ];
+    for mount in patch_mounts {
+        args.extend(["-v", mount]);
+    }
+    args.extend([
+        image,
         "--model",
         "/model",
         "--served-model-name",
@@ -660,7 +529,7 @@ async fn start_engine(
         if fast { FAST_COMPILATION } else { COMPILED },
         "--limit-mm-per-prompt",
         r#"{"image":4,"video":0,"audio":0}"#,
-    ];
+    ]);
     if gpu_checkpoint {
         args.extend(["--kv-transfer-config", crate::gpu_checkpoint::TRANSFER]);
     }

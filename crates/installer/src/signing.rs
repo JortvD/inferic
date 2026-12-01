@@ -51,6 +51,7 @@ impl ArtifactStore {
         manifest
             .files
             .iter()
+            .filter(|file| file.path != inferic_artifacts::RUNTIME_PATH)
             .map(|file| {
                 let request = SignRequest {
                     method: "GET".into(),
@@ -395,13 +396,8 @@ mod tests {
         )
         .unwrap();
         let urls = store.download_urls(&manifest).unwrap();
-        assert_eq!(urls.len(), manifest.files.len());
-        let runtime = reqwest::Url::parse(&urls[RUNTIME_PATH]).unwrap();
-        assert_eq!(runtime.host_str(), Some("storage.eu-north1.example.test"));
-        assert_eq!(
-            runtime.path(),
-            format!("/inferic-test/{RELEASE}/{digest}/{RUNTIME_PATH}")
-        );
+        assert_eq!(urls.len(), 2);
+        assert!(!urls.contains_key(RUNTIME_PATH));
 
         manifest.files[1].range_sha256 = vec![digest.clone(), digest];
         assert!(store.download_urls(&manifest).is_err());

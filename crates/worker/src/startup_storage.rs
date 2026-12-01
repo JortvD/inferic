@@ -8,7 +8,7 @@ const MIB: u64 = 1024 * 1024;
 const HEADROOM: u64 = 32 * 1024 * MIB;
 const MODEL_PADDING: u64 = 64 * MIB;
 const DOCKER_PADDING: u64 = 512 * MIB;
-const DOCKER_ARCHIVE_MULTIPLIER: u64 = 4;
+const DOCKER_IMAGE_MULTIPLIER: u64 = 4;
 
 #[derive(Debug, PartialEq, Eq)]
 struct Budget {
@@ -17,16 +17,15 @@ struct Budget {
 }
 
 impl Budget {
-    fn plan(available: u64, model_bytes: u64, archive_bytes: u64) -> Self {
+    fn plan(available: u64, model_bytes: u64, image_bytes: u64) -> Self {
         let usable = available.saturating_sub(HEADROOM);
         let model = model_bytes
             .checked_add(MODEL_PADDING)
             .filter(|size| *size <= usable);
         let remainder = usable.saturating_sub(model.unwrap_or_default());
-        // Docker may hold both unpacked image data and import scratch space. The mount
-        // limit bounds both even when an older manifest only specifies compressed size.
-        let layers = archive_bytes
-            .checked_mul(DOCKER_ARCHIVE_MULTIPLIER)
+        // Docker can hold both compressed downloads and unpacked layers during a pull.
+        let layers = image_bytes
+            .checked_mul(DOCKER_IMAGE_MULTIPLIER)
             .and_then(|bytes| bytes.checked_add(DOCKER_PADDING))
             .filter(|minimum| *minimum <= remainder)
             .map(|_| remainder);
@@ -41,22 +40,22 @@ pub struct StartupStorage {
 }
 
 impl StartupStorage {
-    pub async fn prepare(root: &Path, model_bytes: u64, archive_bytes: u64) -> Self {
+    pub async fn prepare(root: &Path, model_bytes: u64, image_bytes: u64) -> Self {
         let available = fs::read_to_string("/proc/meminfo")
             .await
             .ok()
             .as_deref()
             .and_then(memory_available);
-        let budget = Budget::plan(available.unwrap_or_default(), model_bytes, archive_bytes);
+        let budget = Budget::plan(available.unwrap_or_default(), model_bytes, image_bytes);
         let model_required = model_bytes.saturating_add(MODEL_PADDING);
-        let layers_required = archive_bytes
-            .saturating_mul(DOCKER_ARCHIVE_MULTIPLIER)
+        let layers_required = image_bytes
+            .saturating_mul(DOCKER_IMAGE_MULTIPLIER)
             .saturating_add(DOCKER_PADDING);
         tracing::info!(
             mem_available_bytes = ?available,
             headroom_bytes = HEADROOM,
             model_bytes,
-            archive_bytes,
+            image_bytes,
             model_tmpfs_required_bytes = model_required,
             docker_tmpfs_required_bytes = layers_required,
             model_tmpfs_budget_bytes = ?budget.model,
@@ -77,10 +76,10 @@ impl StartupStorage {
         let available = available.map_or_else(|| "unavailable".into(), gib);
         let docker_budget = budget.layers.map_or_else(|| "ineligible".into(), gib);
         let detail = format!(
-            "{model_detail} MemAvailable {available}.\nReserved headroom {} · Model tmpfs requires {}\nRuntime archive {} · Docker tmpfs requires at least {} after the model reservation · Docker tmpfs budget {docker_budget}",
+            "{model_detail} MemAvailable {available}.\nReserved headroom {} · Model tmpfs requires {}\nPinned image transfer estimate {} · Docker tmpfs requires at least {} after the model reservation · Docker tmpfs budget {docker_budget}",
             gib(HEADROOM),
             gib(model_required),
-            gib(archive_bytes),
+            gib(image_bytes),
             gib(layers_required),
         );
         Self {

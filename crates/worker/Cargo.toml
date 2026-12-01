@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 anyhow.workspace = true
 bytes.workspace = true
-flate2.workspace = true
 futures.workspace = true
 hex.workspace = true
 inferic-artifacts = { workspace = true, features = ["http"] }

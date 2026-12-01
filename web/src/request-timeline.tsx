@@ -4,7 +4,18 @@ import { Button, link, muted, Notice } from "./ui";
 
 type Event = { at_ms: number; kind: string; worker?: string; attempt?: number; code?: string };
 type Launch = { worker: string; start_ms: number; end_ms: number; outcome: string };
-type Timeline = { entries: Event[]; launches: Launch[] };
+type Pressure = {
+  buffered_bytes: number; high_water_bytes: number; credit_wait_ms: number;
+  acknowledgement_wait_ms: number; acknowledged_frames: number;
+  batches: number; batch_bytes: number; batch_age_ms: number; upload_ms: number; retries: number;
+};
+type Recovery = {
+  decision: string | null; prefill_ms: number | null; prompt_tokens: number | null;
+  cached_tokens: number | null; import_bytes: number | null; import_ms: number | null;
+  import_queue_ms: number | null; import_succeeded: boolean;
+};
+type Checkpoint = { attempt: number; worker: string; pressure: Pressure; recovery: Recovery | null };
+type Timeline = { entries: Event[]; launches: Launch[]; checkpoints: Checkpoint[] };
 
 const labels: Record<string, string> = {
   admitted: "Admitted to gateway queue",
@@ -31,6 +42,15 @@ const waitLabels: Record<string, string> = {
   checkpoint_credits: "Waiting for checkpoint buffer credits",
   checkpoint_upload: "Uploading a checkpoint",
   checkpoint_acknowledgement: "Waiting for a frame acknowledgement",
+};
+
+const decisions: Record<string, string> = {
+  no_checkpoint: "No usable GPU snapshot",
+  recompute_requested: "Recompute requested",
+  recompute_sparse_evidence: "Recomputed · gathering measurements",
+  recompute_faster: "Recomputation estimated faster",
+  import_requested: "GPU import requested",
+  import_estimated_faster: "GPU import estimated faster",
 };
 
 const launchLabels: Record<string, string> = {
@@ -110,14 +130,35 @@ export function RequestTimeline({ id, running, workerLinks }: {
       row.code ?? "",
     ].filter(Boolean).join(" · "));
     try {
-      await navigator.clipboard.writeText([responseId, ...lines].join("\n"));
+      await navigator.clipboard.writeText([responseId, ...lines, ...measurements.map(checkpointSummary)].join("\n"));
       setCopyStatus("Diagnostics copied.");
     } catch {
       setCopyStatus("Could not copy diagnostics.");
     }
   }
 
-  return <section aria-label="Request timeline" className="space-y-3">
+  const measurements = timeline?.checkpoints ?? [];
+  function checkpointSummary({ attempt, pressure: p, recovery: r }: Checkpoint) {
+    const average = (sum: number, count: number) => count ? Math.round(sum / count).toLocaleString() : "—";
+    const counters = [
+      `Peak ${p.high_water_bytes.toLocaleString()} B`,
+      `Credit wait ${p.credit_wait_ms} ms`,
+      `Acknowledgement ${average(p.acknowledgement_wait_ms, p.acknowledged_frames)} ms avg`,
+      `${p.batches} batches · ${average(p.batch_bytes, p.batches)} B avg`,
+      `Batch age ${average(p.batch_age_ms, p.batches)} ms avg`,
+      `Upload ${average(p.upload_ms, p.batches)} ms avg`,
+      `${p.retries} retries`,
+    ];
+    const recovery = r ? [
+      r.decision ? decisions[r.decision] ?? r.decision : null,
+      r.import_ms === null ? null : `${r.import_succeeded ? "Imported" : "Fell back to recomputation"} · ${r.import_ms} ms transfer · ${r.import_queue_ms ?? 0} ms queue`,
+      r.cached_tokens === null ? null : `${r.cached_tokens.toLocaleString()} cached prompt tokens`,
+      r.prefill_ms === null ? null : `${r.prefill_ms.toFixed(1)} ms prefill`,
+    ].filter(Boolean) : [];
+    return [`Attempt ${attempt}`, ...counters, ...recovery].join(" · ");
+  }
+
+  return <section aria-label="Request timeline"  className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
       <code className="break-all text-xs">{responseId}</code>
       <Button onClick={() => void copyDiagnostics()} disabled={!timeline}>Copy diagnostics</Button>
@@ -131,6 +172,12 @@ export function RequestTimeline({ id, running, workerLinks }: {
     {error && <Notice tone="error">{error}</Notice>}
     {!timeline && !error && <p className={muted}>Loading timeline…</p>}
     {timeline && !rows.length && <p className={muted}>No timeline entries for this request.</p>}
+    {!!measurements.length && <details>
+      <summary className="cursor-pointer text-sm font-medium">Checkpoint measurements</summary>
+      <ul className="mt-1 space-y-1 text-xs text-slate-600">
+        {measurements.map(sample => <li key={sample.attempt}>{checkpointSummary(sample)}</li>)}
+      </ul>
+    </details>}
     {!!rows.length && <ol className="divide-y divide-slate-200 text-sm">
       {rows.map((row, index) => <li key={index} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-1.5">
         <time className="tabular-nums text-slate-600" dateTime={new Date(row.at_ms).toISOString()}>

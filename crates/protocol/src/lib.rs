@@ -1,6 +1,7 @@
 //! Types shared by the gateway and the Linux worker.
 
 pub mod benchmark;
+pub mod checkpoints;
 pub mod control;
 
 use inferic_artifacts::Manifest;
@@ -175,6 +176,12 @@ pub enum Command {
         batches: Vec<CheckpointBatch>,
         tail: Vec<PendingFrame>,
         gpu: Option<GpuCheckpoint>,
+        #[serde(default)]
+        checkpoint_policy: checkpoints::Policy,
+        #[serde(default)]
+        estimates: Option<checkpoints::Estimates>,
+        #[serde(default)]
+        resume_output_tokens: u64,
     },
     Cancel {
         id: Uuid,
@@ -308,6 +315,11 @@ pub enum Report {
         message: Box<Report>,
     },
     EngineRecovering,
+    CheckpointMeasurement {
+        id: Uuid,
+        pressure: checkpoints::Pressure,
+        recovery: Option<checkpoints::Recovery>,
+    },
     RequestWait {
         id: Uuid,
         kind: WaitKind,
@@ -393,6 +405,7 @@ impl Report {
             | Self::InputSaved { id, .. }
             | Self::BatchSaved { id, .. }
             | Self::CheckpointUsage { id, .. }
+            | Self::CheckpointMeasurement { id, .. }
             | Self::Draining { id }
             | Self::RequestWait { id, .. }
             | Self::Failed { id: Some(id), .. } => Some(*id),

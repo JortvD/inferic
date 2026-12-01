@@ -1,5 +1,6 @@
 pub(crate) mod accounts;
 pub(crate) mod benchmarks;
+mod checkpoints;
 pub(crate) mod costs;
 mod keys;
 pub(crate) mod readiness;
@@ -111,6 +112,7 @@ impl Store {
         upgrade.execute_batch(timelines::SCHEMA)?;
         upgrade.execute_batch(readiness::SCHEMA)?;
         upgrade.execute_batch(costs::SCHEMA)?;
+        upgrade.execute_batch(checkpoints::SCHEMA)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",
@@ -364,6 +366,7 @@ impl Store {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let cutoff = now().saturating_sub(86_400) as i64;
+        checkpoints::expire(&tx)?;
         tx.execute(
             "DELETE FROM request_telemetry WHERE id IN (
                 SELECT id FROM request_timings WHERE started<=? AND outcome IS NOT NULL

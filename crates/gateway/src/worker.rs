@@ -197,6 +197,10 @@ pub(crate) enum WorkerEvent {
     InputSaved(CheckpointObject),
     BatchSaved(CheckpointBatch),
     CacheSaved(Arc<GpuCheckpoint>),
+    CheckpointMeasurement {
+        pressure: inferic_protocol::checkpoints::Pressure,
+        recovery: Option<inferic_protocol::checkpoints::Recovery>,
+    },
     EngineRestart,
     Wait {
         kind: WaitKind,
@@ -721,6 +725,18 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                             });
                             let _ = events.0.send(SlotEvent::EngineRecovering);
                             worker.announce(|| WorkerEvent::EngineRestart);
+                        }
+                        Report::CheckpointMeasurement {
+                            id,
+                            pressure,
+                            recovery,
+                        } => {
+                            deliver(
+                                &worker,
+                                id,
+                                WorkerEvent::CheckpointMeasurement { pressure, recovery },
+                            )
+                            .await;
                         }
                         Report::RequestWait { id, kind, active } => {
                             deliver(&worker, id, WorkerEvent::Wait { kind, active }).await;

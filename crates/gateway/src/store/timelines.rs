@@ -88,6 +88,7 @@ pub(crate) struct LaunchWait {
 pub(crate) struct RequestTimeline {
     entries: Vec<TimelineEntry>,
     launches: Vec<LaunchWait>,
+    checkpoints: Vec<super::checkpoints::Measurement>,
 }
 
 pub(super) fn insert(db: &Connection, id: &str, at_ms: i64, event: TimelineEvent) -> Result<()> {
@@ -152,7 +153,7 @@ impl Store {
         let mut query = db.prepare(
             "SELECT at_ms, event FROM request_timeline WHERE request_id=? ORDER BY sequence",
         )?;
-        let mut rows = query.query([id])?;
+        let mut rows = query.query([&id])?;
         let mut entries = Vec::new();
         let mut launches = Vec::new();
         let mut waiting = None;
@@ -178,7 +179,12 @@ impl Store {
         if let Some(start_ms) = waiting {
             launches.extend(launch_waits(&db, start_ms, utc_ms())?);
         }
-        Ok(Some(RequestTimeline { entries, launches }))
+        let checkpoints = super::checkpoints::for_request(&db, &id)?;
+        Ok(Some(RequestTimeline {
+            entries,
+            launches,
+            checkpoints,
+        }))
     }
 }
 

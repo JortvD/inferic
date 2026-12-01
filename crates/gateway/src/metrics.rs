@@ -24,6 +24,7 @@ pub struct LiveMetrics {
     dispatched: AtomicU64,
     history: Mutex<VecDeque<Sample>>,
     checkpoint: Mutex<CheckpointActivity>,
+    pressure: Mutex<HashMap<Uuid, inferic_protocol::checkpoints::Pressure>>,
     resources: Mutex<HashMap<Uuid, (Instant, WorkerResources)>>,
 }
 
@@ -58,6 +59,8 @@ struct Sample {
     dispatched_requests: usize,
     gateway: GatewayStats,
     pending_checkpoint_bytes: u64,
+    worker_checkpoint_buffer_bytes: u64,
+    worker_checkpoint_peak_bytes: u64,
     confirmed_checkpoint_batches: u64,
     confirmed_checkpoint_bytes: u64,
     checkpoint_confirmed_at: Option<u64>,
@@ -72,6 +75,14 @@ struct Sample {
 impl LiveMetrics {
     pub fn record_tokens(&self, count: usize) {
         self.tokens.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn checkpoint_pressure(&self, id: Uuid, pressure: inferic_protocol::checkpoints::Pressure) {
+        self.pressure.lock().unwrap().insert(id, pressure);
+    }
+
+    pub fn remove_checkpoint_pressure(&self, id: Uuid) {
+        self.pressure.lock().unwrap().remove(&id);
     }
 
     pub fn add_pending(&self, bytes: usize) {
@@ -206,6 +217,15 @@ fn push_snapshot(
         .as_ref()
         .is_some_and(|(_, worker)| Some(worker.id) == worker_id);
     let rates = worker.filter(|_| !reserved);
+    let (worker_checkpoint_buffer_bytes, worker_checkpoint_peak_bytes) = {
+        let pressure = app.metrics.pressure.lock().unwrap();
+        pressure.values().fold((0u64, 0), |(bytes, peak), sample| {
+            (
+                bytes.saturating_add(sample.buffered_bytes),
+                peak.max(sample.high_water_bytes),
+            )
+        })
+    };
     let mut checkpoint = app.metrics.checkpoint.lock().unwrap();
     app.metrics.push(Sample {
         timestamp_ms,
@@ -214,6 +234,8 @@ fn push_snapshot(
         dispatched_requests: dispatched_requests.min(live_requests),
         gateway,
         pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
+        worker_checkpoint_buffer_bytes,
+        worker_checkpoint_peak_bytes,
         confirmed_checkpoint_batches: std::mem::take(&mut checkpoint.batches),
         confirmed_checkpoint_bytes: std::mem::take(&mut checkpoint.bytes),
         checkpoint_confirmed_at: checkpoint.confirmed_at,

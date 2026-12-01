@@ -3,7 +3,7 @@ use bytes::Bytes;
 use futures::{StreamExt, stream};
 use inferic_protocol::{
     CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
-    Report, WORKER_MESSAGE_LIMIT, WaitKind,
+    Report, WORKER_MESSAGE_LIMIT, WaitKind, checkpoints::Pressure,
 };
 use reqwest::{Client, Method, StatusCode};
 use serde::{Serialize, de::DeserializeOwned};
@@ -18,6 +18,8 @@ use tokio::{
     time::{Instant, sleep_until, timeout_at},
 };
 use uuid::Uuid;
+
+type Measurements = Arc<Mutex<Pressure>>;
 
 const BATCH_BYTES: usize = 256 * 1024;
 const BATCH_DELAY: Duration = Duration::from_millis(250);
@@ -41,6 +43,7 @@ pub struct Storage {
     owner: Uuid,
     reports: Option<mpsc::Sender<Report>>,
     upload_waits: Arc<std::sync::atomic::AtomicUsize>,
+    pressure: Measurements,
 }
 
 impl Storage {
@@ -53,12 +56,14 @@ impl Storage {
             owner,
             reports: Some(reports),
             upload_waits: Arc::default(),
+            pressure: Arc::default(),
         })
     }
 
-    pub fn with_reports(mut self, reports: mpsc::Sender<Report>) -> Self {
+    pub fn with_reports(mut self, reports: mpsc::Sender<Report>, flow: &Flow) -> Self {
         self.reports = Some(reports);
         self.upload_waits = Arc::default();
+        self.pressure = flow.pressure.clone();
         self
     }
 
@@ -138,7 +143,7 @@ impl Storage {
             bytes: bytes.len(),
             sha256,
         };
-        let upload = retry(OPERATION_BUDGET, || async {
+        let upload = retry_measured(OPERATION_BUDGET, Some(&self.pressure), || async {
             let url = self.url(id, &object, true).await?;
             let response = self
                 .client
@@ -163,6 +168,7 @@ impl Storage {
             id,
             WaitKind::CheckpointUpload,
             Some(&self.upload_waits),
+            &self.pressure,
             upload,
         )
         .await?;
@@ -174,7 +180,7 @@ impl Storage {
     }
 
     pub async fn get_bytes(&self, id: Uuid, object: &CheckpointObject) -> Result<Vec<u8>> {
-        retry(OPERATION_BUDGET, || async {
+        retry_measured(OPERATION_BUDGET, Some(&self.pressure), || async {
             let url = self.url(id, object, false).await?;
             let response = self
                 .client
@@ -212,7 +218,19 @@ impl Storage {
     }
 }
 
-async fn retry<T, F>(budget: Duration, mut operation: impl FnMut() -> F) -> Result<T>
+#[cfg(test)]
+async fn retry<T, F>(budget: Duration, operation: impl FnMut() -> F) -> Result<T>
+where
+    F: Future<Output = Result<T>>,
+{
+    retry_measured(budget, None, operation).await
+}
+
+async fn retry_measured<T, F>(
+    budget: Duration,
+    pressure: Option<&Measurements>,
+    mut operation: impl FnMut() -> F,
+) -> Result<T>
 where
     F: Future<Output = Result<T>>,
 {
@@ -244,6 +262,9 @@ where
         if next_attempt >= deadline {
             return Err(error.context("checkpoint retry budget exhausted"));
         }
+        if let Some(pressure) = pressure {
+            pressure.lock().unwrap().retries += 1;
+        }
         tracing::debug!(%error, "checkpoint operation will retry");
         sleep_until(next_attempt).await;
         delay = (delay * 2).min(Duration::from_secs(4));
@@ -253,7 +274,14 @@ where
 #[derive(Clone)]
 pub struct Flow {
     credits: Arc<Semaphore>,
-    pending: Arc<Mutex<VecDeque<(u64, OwnedSemaphorePermit)>>>,
+    pending: Arc<Mutex<VecDeque<InFlight>>>,
+    pressure: Measurements,
+}
+
+struct InFlight {
+    ordinal: u64,
+    began: Instant,
+    _credit: OwnedSemaphorePermit,
 }
 
 impl Flow {
@@ -261,6 +289,7 @@ impl Flow {
         Self {
             credits: Arc::new(Semaphore::new(CHECKPOINT_WINDOW)),
             pending: Arc::default(),
+            pressure: Arc::default(),
         }
     }
 
@@ -270,16 +299,31 @@ impl Flow {
             .clone()
             .acquire_many_owned(credits(bytes))
             .await?;
-        self.pending.lock().unwrap().push_back((ordinal, permit));
+        self.pending.lock().unwrap().push_back(InFlight {
+            ordinal,
+            began: Instant::now(),
+            _credit: permit,
+        });
         Ok(())
+    }
+
+    pub fn sample(&self) -> Pressure {
+        *self.pressure.lock().unwrap()
     }
 
     pub fn consumed(&self, end: u64) {
         let mut pending = self.pending.lock().unwrap();
-        while pending.front().is_some_and(|(ordinal, _)| *ordinal < end) {
-            pending.pop_front();
+        let mut pressure = self.pressure.lock().unwrap();
+        while pending.front().is_some_and(|entry| entry.ordinal < end) {
+            let entry = pending.pop_front().unwrap();
+            pressure.acknowledgement_wait_ms += millis(entry.began.elapsed());
+            pressure.acknowledged_frames += 1;
         }
     }
+}
+
+fn millis(duration: Duration) -> u64 {
+    duration.as_millis() as u64
 }
 
 fn credits(bytes: usize) -> u32 {
@@ -289,6 +333,7 @@ fn credits(bytes: usize) -> u32 {
 struct Entry {
     ordinal: u64,
     pending: PendingFrame,
+    received: Instant,
     _credit: OwnedSemaphorePermit,
 }
 
@@ -304,9 +349,15 @@ impl Writer {
         let (entries, receiver) = mpsc::channel(64);
         Self {
             entries,
+            task: tokio::spawn(upload(
+                storage,
+                reports,
+                id,
+                receiver,
+                flow.pressure.clone(),
+            )),
             flow,
             credits: Arc::new(Semaphore::new(CHECKPOINT_WINDOW)),
-            task: tokio::spawn(upload(storage, reports, id, receiver)),
         }
     }
 
@@ -328,6 +379,7 @@ impl Writer {
             id,
             WaitKind::CheckpointAcknowledgement,
             None,
+            &self.flow.pressure,
             self.flow.reserve(ordinal, bytes),
         )
         .await?;
@@ -336,6 +388,7 @@ impl Writer {
             id,
             WaitKind::CheckpointCredits,
             None,
+            &self.flow.pressure,
             self.reserve(ordinal, pending.clone()),
         )
         .await?;
@@ -368,10 +421,18 @@ impl Writer {
 
     async fn reserve(&self, ordinal: u64, pending: PendingFrame) -> Result<Entry> {
         let credits = credits(pending.bytes);
+        let start = Instant::now();
         let permit = self.credits.clone().acquire_many_owned(credits).await?;
+        {
+            let mut pressure = self.flow.pressure.lock().unwrap();
+            pressure.credit_wait_ms += millis(start.elapsed());
+            pressure.buffered_bytes += pending.bytes as u64;
+            pressure.high_water_bytes = pressure.high_water_bytes.max(pressure.buffered_bytes);
+        }
         Ok(Entry {
             ordinal,
             pending,
+            received: start,
             _credit: permit,
         })
     }
@@ -390,6 +451,7 @@ async fn watched_wait<T>(
     id: Uuid,
     kind: WaitKind,
     concurrent: Option<&std::sync::atomic::AtomicUsize>,
+    pressure: &Measurements,
     future: impl std::future::Future<Output = T>,
 ) -> T {
     use std::sync::atomic::Ordering;
@@ -403,6 +465,14 @@ async fn watched_wait<T>(
         _ = tokio::time::sleep(Duration::from_secs(1)) => {}
     }
     if concurrent.is_none_or(|waits| waits.fetch_add(1, Ordering::AcqRel) == 0) {
+        let sample = *pressure.lock().unwrap();
+        let _ = reports
+            .send(Report::CheckpointMeasurement {
+                id,
+                pressure: sample,
+                recovery: None,
+            })
+            .await;
         let _ = reports
             .send(Report::RequestWait {
                 id,
@@ -435,6 +505,7 @@ async fn upload(
     reports: mpsc::Sender<Report>,
     id: Uuid,
     queue: mpsc::Receiver<Entry>,
+    pressure: Measurements,
 ) -> Result<()> {
     // Storage operations overlap, and results are emitted in ordinal order even
     // if the second PUT finishes first. Every batch holds the same entry credits.
@@ -447,6 +518,8 @@ async fn upload(
             let storage = &storage;
             async move {
                 let first = entries[0].ordinal;
+                let upload_began = Instant::now();
+                let age_ms = millis(entries[0].received.elapsed());
                 ensure!(
                     entries
                         .iter()
@@ -461,13 +534,37 @@ async fn upload(
                     end: first + frames.len() as u64,
                     object,
                 };
-                Ok::<_, anyhow::Error>((batch, entries))
+                let upload_ms = millis(upload_began.elapsed());
+                Ok::<_, anyhow::Error>((batch, entries, age_ms, upload_ms))
             }
         })
         .buffered(2);
+    let mut last_sample = Instant::now();
     while let Some(result) = writes.next().await {
-        let (batch, entries) = result?;
+        let (batch, entries, age_ms, upload_ms) = result?;
+        let bytes = batch.object.bytes as u64;
         reports.send(Report::BatchSaved { id, batch }).await?;
+        let sample = {
+            let mut pressure = pressure.lock().unwrap();
+            pressure.batches += 1;
+            pressure.batch_bytes += bytes;
+            pressure.batch_age_ms += age_ms;
+            pressure.upload_ms += upload_ms;
+            pressure.buffered_bytes = pressure
+                .buffered_bytes
+                .saturating_sub(entries.iter().map(|e| e.pending.bytes as u64).sum());
+            *pressure
+        };
+        if last_sample.elapsed() >= Duration::from_secs(3) {
+            reports
+                .send(Report::CheckpointMeasurement {
+                    id,
+                    pressure: sample,
+                    recovery: None,
+                })
+                .await?;
+            last_sample = Instant::now();
+        }
         // Return credits after the gateway's acknowledgement is queued ahead of new frames.
         drop(entries);
     }
@@ -548,6 +645,7 @@ mod tests {
         let storage = Storage {
             reports: None,
             upload_waits: Arc::default(),
+            pressure: Arc::default(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),
@@ -659,6 +757,7 @@ mod tests {
         let storage = Storage {
             reports: None,
             upload_waits: Arc::default(),
+            pressure: Arc::default(),
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),
@@ -736,5 +835,61 @@ mod tests {
         assert_eq!(flow.credits.available_permits(), 0);
         flow.consumed(2);
         assert_eq!(flow.credits.available_permits(), CHECKPOINT_WINDOW);
+    }
+}
+
+#[cfg(test)]
+mod pressure_fixture {
+    use super::*;
+
+    async fn simulate(streams: usize, window: usize, ack_delay: Duration) -> (u64, usize) {
+        let turns = (0..streams).map(|_| async move {
+            let flow = Flow {
+                credits: Arc::new(Semaphore::new(window)),
+                ..Flow::new()
+            };
+            let mut stalled = 0;
+            let mut high_water = 0;
+            let mut acknowledgements = Vec::new();
+            for ordinal in 0..16 {
+                let started = Instant::now();
+                flow.reserve(ordinal, 1024 * 1024).await.unwrap();
+                stalled += millis(started.elapsed());
+                high_water = high_water.max(window - flow.credits.available_permits());
+                let flow = flow.clone();
+                acknowledgements.push(tokio::spawn(async move {
+                    tokio::time::sleep(ack_delay).await;
+                    flow.consumed(ordinal + 1);
+                }));
+            }
+            for receipt in acknowledgements {
+                receipt.await.unwrap();
+            }
+            assert_eq!(flow.credits.available_permits(), window);
+            (stalled, high_water)
+        });
+        futures::future::join_all(turns)
+            .await
+            .into_iter()
+            .fold((0, 0), |(wait, peak), (next_wait, next_peak)| {
+                (wait + next_wait, peak + next_peak)
+            })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn compare_acknowledgement_pressure_and_credit_cost_for_one_and_four_streams() {
+        for streams in [1, 4] {
+            for delay in [1, 100, 5_000] {
+                let delay = Duration::from_millis(delay);
+                let current = simulate(streams, CHECKPOINT_WINDOW, delay).await;
+                let doubled = simulate(streams, CHECKPOINT_WINDOW * 2, delay).await;
+                eprintln!(
+                    "{streams} stream(s), ack {delay:?}: baseline {current:?}, double credits {doubled:?}"
+                );
+                assert!(current.0 >= doubled.0);
+                assert!(current.1 <= streams * CHECKPOINT_WINDOW);
+                assert!(doubled.1 <= streams * CHECKPOINT_WINDOW * 2);
+            }
+        }
     }
 }

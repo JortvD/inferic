@@ -63,4 +63,6 @@ To add a provider, implement `Provider` and `ComputeProject` in a separate adapt
 
 The gateway and worker are Rust. The worker stages a [patch against vLLM 0.34.0](worker/vllm-checkpoints.patch) to expose token checkpoints and restore its Responses parser. A replacement reconstructs the prompt and saved output prefix, uses a compatible GPU checkpoint when available, and samples the remaining suffix. Continuation depends on the original client connection surviving. The cold-start and replacement targets are three minutes and one minute respectively, measured to model output.
 
+Set `Inferic-Checkpoint-Policy` to `auto`, `recompute`, or `import` on a Responses POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. The import override collects timing and cache reuse measurements for qualification. Failed or incompatible imports fall back to prefix recomputation.
+
 Before upgrading both images, drain active Codex requests. The gateway migration removes legacy response and prompt data from SQLite and retains request timings. Checkpoints are deleted on request completion, with a bucket expiry rule for crash leftovers.

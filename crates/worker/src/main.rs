@@ -328,6 +328,9 @@ async fn service(
                 batches,
                 tail,
                 gpu,
+                checkpoint_policy,
+                estimates,
+                resume_output_tokens,
             } if outgoing.is_none() => {
                 let previous = tasks.0.remove(&id);
                 if let Some((previous, _)) = previous {
@@ -337,8 +340,8 @@ async fn service(
                 let outgoing_reports = inference.reports.clone();
                 let (scoped, mut attempt_reports) = mpsc::channel(16);
                 inference.reports = scoped.clone();
-                inference.storage = inference.storage.with_reports(scoped);
                 let flow = checkpoint::Flow::new();
+                inference.storage = inference.storage.with_reports(scoped, &flow);
                 let attempt = InferenceRequest {
                     id,
                     request,
@@ -346,6 +349,9 @@ async fn service(
                     batches,
                     tail,
                     gpu,
+                    checkpoint_policy,
+                    estimates,
+                    resume_output_tokens,
                     flow: flow.clone(),
                 };
                 let task = tokio::spawn(async move {
@@ -415,6 +421,9 @@ struct InferenceRequest {
     batches: Vec<CheckpointBatch>,
     tail: Vec<PendingFrame>,
     gpu: Option<GpuCheckpoint>,
+    checkpoint_policy: inferic_protocol::checkpoints::Policy,
+    estimates: Option<inferic_protocol::checkpoints::Estimates>,
+    resume_output_tokens: u64,
     flow: checkpoint::Flow,
 }
 
@@ -439,7 +448,16 @@ impl Serialize for EngineInput<'_> {
 impl Inference {
     async fn execute(self, attempt: InferenceRequest) {
         let id = attempt.id;
+        let flow = attempt.flow.clone();
         if let Err(error) = self.run(attempt).await {
+            let _ = self
+                .reports
+                .send(Report::CheckpointMeasurement {
+                    id,
+                    pressure: flow.sample(),
+                    recovery: None,
+                })
+                .await;
             let status = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
@@ -475,29 +493,54 @@ impl Inference {
             batches,
             tail,
             gpu,
+            checkpoint_policy,
+            estimates,
+            resume_output_tokens,
             flow,
         } = attempt;
         let needs_backup = input.is_none();
-        let restoring_gpu = gpu.is_some();
+        let work_bytes = input
+            .as_ref()
+            .map(|object| object.bytes as u64)
+            .or_else(|| request.as_deref().map(json_size))
+            .unwrap_or_default()
+            .saturating_add(resume_output_tokens.saturating_mul(4));
+        let gpu = gpu.filter(|_| self.cache.is_some());
+        let candidate_bytes = gpu.as_ref().map_or(0, |checkpoint| {
+            checkpoint.files.iter().fold(0u64, |sum, file| {
+                sum.saturating_add(file.object.bytes as u64)
+            })
+        });
+        let busy = self.importing.try_lock().is_err();
+        let decision = checkpoint_policy.decision(estimates, work_bytes, candidate_bytes, busy);
         let restore = async {
-            if let Some(gpu) = gpu {
-                self.restore_gpu(id, &gpu).await;
+            let mut recovery = inferic_protocol::checkpoints::Recovery {
+                decision: Some(decision),
+                work_bytes,
+                ..Default::default()
+            };
+            if let Some(gpu) = gpu.filter(|_| decision.imports()) {
+                let (queue, elapsed, imported) = self.restore_gpu(id, &gpu).await;
+                recovery.import_queue_ms = Some(queue);
+                recovery.import_ms = Some(elapsed);
+                recovery.import_bytes = Some(imported.unwrap_or(candidate_bytes));
+                recovery.import_succeeded = imported.is_some();
             }
-            Ok::<_, anyhow::Error>(())
+            Ok::<_, anyhow::Error>(recovery)
         };
         let load = async {
             self.load_request(id, request, input, batches)
                 .await
                 .context(checkpoint::Failure)
         };
-        let ((request, (mut prefix, ordinal)), ()) = tokio::try_join!(load, restore)?;
+        let ((request, (mut prefix, ordinal)), mut recovery) = tokio::try_join!(load, restore)?;
         prefix.extend(
             tail.iter()
                 .filter_map(|pending| pending.frame.chunk.clone()),
         );
         let next = ordinal + tail.len() as u64;
         let mut writer =
-            checkpoint::Writer::new(self.storage.clone(), self.reports.clone(), id, flow);
+            checkpoint::Writer::new(self.storage.clone(), self.reports.clone(), id, flow.clone());
         let stream = async {
             writer
                 .replay(ordinal, tail)
@@ -510,7 +553,7 @@ impl Inference {
                 body: request.as_object().context("missing request object")?,
                 prefix,
             };
-            let (ordinal, frame) = generate(
+            let (ordinal, frame, prefill_ms) = generate(
                 &self.client,
                 &self.reports,
                 id,
@@ -520,9 +563,21 @@ impl Inference {
                 &mut writer,
             )
             .await?;
-            let cached_tokens = frame.events.last().and_then(|terminal| {
-                terminal["response"]["usage"]["input_tokens_details"]["cached_tokens"].as_u64()
-            });
+            let usage = frame
+                .events
+                .last()
+                .map(|terminal| &terminal["response"]["usage"]);
+            recovery.prefill_ms = prefill_ms;
+            recovery.prompt_tokens = usage.and_then(|usage| usage["input_tokens"].as_u64());
+            recovery.cached_tokens =
+                usage.and_then(|usage| usage["input_tokens_details"]["cached_tokens"].as_u64());
+            self.reports
+                .send(Report::CheckpointMeasurement {
+                    id,
+                    pressure: flow.sample(),
+                    recovery: Some(recovery),
+                })
+                .await?;
             self.reports
                 .send(Report::Frame {
                     id,
@@ -530,16 +585,6 @@ impl Inference {
                     pending: PendingFrame { frame, bytes: 0 },
                 })
                 .await?;
-            if restoring_gpu && let Some(tokens) = cached_tokens {
-                report_phase(
-                    &self.reports,
-                    "resumed_prompt_cache",
-                    Duration::ZERO,
-                    None,
-                    Some(format!("{tokens} cached prompt tokens")),
-                )
-                .await;
-            }
             // The gateway owns the outcome. Keep both checkpoint futures alive until
             // it accepts the terminal event or cancels this attempt.
             std::future::pending::<Result<()>>().await
@@ -677,7 +722,7 @@ impl Inference {
         }
     }
 
-    async fn restore_gpu(&self, id: Uuid, gpu: &GpuCheckpoint) {
+    async fn restore_gpu(&self, id: Uuid, gpu: &GpuCheckpoint) -> (u64, u64, Option<u64>) {
         let started = Instant::now();
         let title = "Restore GPU checkpoint";
         let request = id.simple().to_string();
@@ -692,12 +737,15 @@ impl Inference {
             None,
         )
         .await;
+        let mut queue_ms = 0;
         let result = timeout_at(started + Duration::from_secs(20), async {
             let cache = self
                 .cache
                 .as_ref()
                 .context("GPU checkpoint connector is unavailable")?;
+            let queue = Instant::now();
             let _importing = self.importing.lock().await;
+            queue_ms = queue.elapsed().as_millis() as u64;
             gpu_checkpoint::import(cache, &self.storage, id, gpu, |progress| {
                 phase.progress(
                     Some("Load verified blocks for vLLM prefix lookup.".into()),
@@ -707,6 +755,12 @@ impl Inference {
             .await
         })
         .await;
+        let elapsed_ms = (started.elapsed().as_millis() as u64).saturating_sub(queue_ms);
+        let imported = result
+            .as_ref()
+            .ok()
+            .and_then(|result| result.as_ref().ok())
+            .map(|progress| progress.bytes);
         match result {
             Ok(Ok(progress)) => {
                 phase
@@ -728,6 +782,7 @@ impl Inference {
                 )
                 .await,
         }
+        (queue_ms, elapsed_ms, imported)
     }
 }
 
@@ -742,6 +797,23 @@ impl Drop for Requests {
     }
 }
 
+fn json_size(value: &Value) -> u64 {
+    #[derive(Default)]
+    struct Counter(u64);
+    impl std::io::Write for Counter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(data.len() as u64);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut size = Counter::default();
+    let _ = serde_json::to_writer(&mut size, value);
+    size.0
+}
+
 async fn generate(
     client: &reqwest::Client,
     reports: &mpsc::Sender<Report>,
@@ -750,7 +822,7 @@ async fn generate(
     finished_prefix: bool,
     mut ordinal: u64,
     writer: &mut checkpoint::Writer,
-) -> Result<(u64, Frame)> {
+) -> Result<(u64, Frame, Option<f64>)> {
     let mut response = storage::checked(
         client
             .post(engine::responses_url())
@@ -763,20 +835,20 @@ async fn generate(
     let mut decoded = Vec::new();
     let mut events = Vec::new();
     let mut saw_checkpoint = finished_prefix;
-    let mut timing_sent = false;
+    let mut prefill_ms = None;
     while let Some(bytes) = response.chunk().await? {
         decoder.push(&bytes, &mut decoded)?;
         for event in decoded.drain(..) {
             match event["type"].as_str() {
                 Some("inferic.checkpoint") => {
                     saw_checkpoint = true;
-                    if !timing_sent && event["prefill_ms"].is_number() {
+                    if prefill_ms.is_none() && event["prefill_ms"].is_number() {
                         events.push(serde_json::json!({
                             "type": "inferic.timing",
                             "queue_ms": event["queue_ms"],
                             "prefill_ms": event["prefill_ms"],
                         }));
-                        timing_sent = true;
+                        prefill_ms = event["prefill_ms"].as_f64();
                     }
                     let chunk = serde_json::from_value::<Chunk>(event)?;
                     writer
@@ -805,6 +877,7 @@ async fn generate(
                             chunk: None,
                             events,
                         },
+                        prefill_ms,
                     ));
                 }
                 Some("error") => anyhow::bail!("vLLM reported a generation error"),

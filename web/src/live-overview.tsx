@@ -24,6 +24,8 @@ interface Sample {
     admission_limit: number;
   };
   pending_checkpoint_bytes: number;
+  worker_checkpoint_buffer_bytes?: number;
+  worker_checkpoint_peak_bytes?: number;
   confirmed_checkpoint_batches: number;
   confirmed_checkpoint_bytes: number;
   checkpoint_confirmed_at: number | null;
@@ -210,6 +212,8 @@ function Checkpointing({ samples, minutes }: { samples: Sample[]; minutes: numbe
   const handoff = latest?.gpu_checkpoint_handoff;
   const stats = [
     [`Confirmed in last ${minutes}m`, latest ? `${wholeNumber.format(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—"],
+    ["Worker buffer", latest?.worker_checkpoint_buffer_bytes === undefined ? "—" : formatBytes(latest.worker_checkpoint_buffer_bytes)],
+    ["Peak per active attempt", latest?.worker_checkpoint_peak_bytes === undefined ? "—" : formatBytes(latest.worker_checkpoint_peak_bytes)],
     ["Last confirmation", checkpointTime(latest?.checkpoint_confirmed_at)],
     ["Last checkpoint failure", checkpointTime(latest?.checkpoint_failed_at)],
   ] as const;

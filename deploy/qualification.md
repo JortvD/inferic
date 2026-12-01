@@ -33,3 +33,18 @@ Use the normal operator install form and the Codex profile supplied with the rep
 - A worker with enough available RAM keeps both weights and Docker layers on size-limited tmpfs mounts. It leaves 32 GiB available for the engine and other work at planning time. The worker prioritizes the weights if only one fits and reports boot-disk fallback in its startup history.
 - After the text, tool, and image probes pass, check for **Reclaim staged model memory** and the freed byte count in Workers. The worker retains the shards if a vLLM process still holds an open file or mapping. The running Docker container continues to use its image layers.
 - Workers download a checksum-pinned containerd release from GitHub and use its Transfer Service to pull the vLLM image from Docker Hub with eight concurrent unpacks. Docker uses the same image store and mounts the Inferic patches read-only. If the parallel store is unavailable, Docker can pull the same digest through its classic store. Existing staged model manifests work with the new runtime digest. [Zstandard vLLM image](https://hub.docker.com/r/vllm/vllm-openai/tags?name=v0.34.0-x86_64-zstd)
+
+## Checkpoint pressure measurements
+
+The local acknowledgement fixture sends sixteen 1 MiB frames per stream at controlled acknowledgement latencies. It compares the current 4 MiB credit window with an 8 MiB candidate. These numbers measure simulated acknowledgement pressure on a paused Tokio clock.
+
+| Streams | Acknowledgement delay | Credit wait at 4 MiB | Credit wait at 8 MiB | Peak credits in use |
+| --- | ---: | ---: | ---: | --- |
+| 1 | 1 ms | 3 ms | 1 ms | 4 / 8 MiB |
+| 1 | 100 ms | 300 ms | 100 ms | 4 / 8 MiB |
+| 1 | 5 s | 15 s | 5 s | 4 / 8 MiB |
+| 4 | 1 ms | 12 ms | 4 ms | 16 / 32 MiB |
+| 4 | 100 ms | 1.2 s | 0.4 s | 16 / 32 MiB |
+| 4 | 5 s | 60 s | 20 s | 16 / 32 MiB |
+
+Wait times sum across streams. Keep the 4 MiB default until live Object Storage and long-generation measurements justify the additional memory. Compare worker buffer peaks, batch age, upload latency, and time to resumed output. Use `Inferic-Checkpoint-Policy: import` for import qualification and `recompute` for the matching comparison. Verify cached tokens and the external-prefix hit counter separately from transfer completion.

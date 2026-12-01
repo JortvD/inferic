@@ -17,7 +17,7 @@ use axum::{
     },
 };
 use inferic_artifacts::CONTEXT_LIMIT;
-use inferic_protocol::Command;
+use inferic_protocol::{Command, checkpoints::Policy};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -68,6 +68,20 @@ fn admit(
         return Ok(crate::benchmarks::rejection(&app, *id));
     }
     validate(&request)?;
+    let policy = match headers.get("inferic-checkpoint-policy") {
+        None => Policy::Auto,
+        Some(value) => match value.to_str().ok() {
+            Some("auto") => Policy::Auto,
+            Some("import") => Policy::Import,
+            Some("recompute") => Policy::Recompute,
+            _ => {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    "Checkpoint policy must be auto, import, or recompute",
+                ));
+            }
+        },
+    };
     if app.paused.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -92,7 +106,7 @@ fn admit(
     }
     request["store"] = json!(false);
     let (sender, receiver) = mpsc::channel(64);
-    let demand = Demand::new(app.clone(), id, permit);
+    let demand = Demand::new(app.clone(), id, permit, policy);
     drop(reservation);
     let admitted = Instant::now();
     let mut timing = RequestTiming::default();
@@ -205,12 +219,13 @@ struct Demand {
     app: Shared,
     id: Uuid,
     _permit: Permit,
+    policy: Policy,
     outcome: &'static str,
     output_tokens: u64,
 }
 
 impl Demand {
-    fn new(app: Shared, id: Uuid, permit: Permit) -> Self {
+    fn new(app: Shared, id: Uuid, permit: Permit, policy: Policy) -> Self {
         app.checkpoint_keys
             .lock()
             .unwrap()
@@ -221,6 +236,7 @@ impl Demand {
             app,
             id,
             _permit: permit,
+            policy,
             outcome: "Cancelled",
             output_tokens: 0,
         }
@@ -244,6 +260,11 @@ impl Drop for Demand {
     }
 }
 
+struct AttemptPolicy {
+    mode: Policy,
+    output_tokens: u64,
+}
+
 struct Attempt {
     app: Shared,
     worker: Arc<Worker>,
@@ -261,6 +282,7 @@ impl Attempt {
         request: Option<Arc<Value>>,
         journal: &Journal<'_>,
         number: u32,
+        policy: AttemptPolicy,
     ) -> Option<Self> {
         let (sender, frames) = mpsc::unbounded_channel();
         {
@@ -280,6 +302,17 @@ impl Attempt {
             finished: false,
             number,
         };
+        let estimates = if journal.gpu.is_some() && policy.mode == Policy::Auto {
+            match app.store.checkpoint_estimates(attempt.worker.id) {
+                Ok(estimates) => estimates,
+                Err(error) => {
+                    tracing::warn!(%error, "could not load checkpoint estimates");
+                    None
+                }
+            }
+        } else {
+            None
+        };
         attempt
             .worker
             .send
@@ -291,6 +324,9 @@ impl Attempt {
                 batches: journal.batches.clone(),
                 tail: journal.tail.iter().cloned().collect(),
                 gpu: journal.gpu.as_deref().cloned(),
+                checkpoint_policy: policy.mode,
+                estimates,
+                resume_output_tokens: policy.output_tokens,
             })
             .ok()?;
         crate::app::record_spot(app.store.cost_attempt(attempt.worker.id, id, number, true));
@@ -306,6 +342,7 @@ impl Drop for Attempt {
             self.number,
             false,
         ));
+        self.app.metrics.remove_checkpoint_pressure(self.id);
         self.worker.unregister(self.id);
         self.app.metrics.undispatched();
         if let Some(state) = self.app.checkpoint_keys.lock().unwrap().get_mut(&self.id)
@@ -328,16 +365,7 @@ async fn run(
     admitted: Instant,
     mut timing: RequestTiming,
 ) {
-    let result = stream(
-        &demand.app,
-        id,
-        request,
-        &output,
-        ingress,
-        admitted,
-        &mut timing,
-    )
-    .await;
+    let result = stream(&demand, request, &output, ingress, admitted, &mut timing).await;
     demand.outcome = match &result {
         Ok(outcome) => outcome,
         Err(_) => "Failed",
@@ -367,14 +395,15 @@ async fn run(
 }
 
 async fn stream(
-    app: &Shared,
-    id: Uuid,
+    demand: &Demand,
     request: Value,
     output: &Events,
     ingress: Instant,
     admitted: Instant,
     timing: &mut RequestTiming,
 ) -> Result<&'static str, String> {
+    let app = &demand.app;
+    let id = demand.id;
     let started = Instant::now();
     let mut deadline = started + DEADLINE;
     let mut recovery_started = None;
@@ -404,9 +433,19 @@ async fn stream(
         previous_worker = Some(worker.id);
         attempt_number += 1;
         let worker_id = worker.id;
-        let Some(mut attempt) =
-            Attempt::open(app, worker, id, request.clone(), &journal, attempt_number)
-        else {
+        let policy = AttemptPolicy {
+            mode: demand.policy,
+            output_tokens: timing.output_tokens,
+        };
+        let Some(mut attempt) = Attempt::open(
+            app,
+            worker,
+            id,
+            request.clone(),
+            &journal,
+            attempt_number,
+            policy,
+        ) else {
             app.store.record_timeline(
                 id,
                 TimelineEvent::new(TimelineKind::DispatchUnavailable)
@@ -494,6 +533,17 @@ async fn stream(
                     app.store
                         .record_timeline(id, record(TimelineKind::GpuCheckpointSaved));
                     journal.gpu = Some(gpu);
+                    continue;
+                }
+                WorkerEvent::CheckpointMeasurement { pressure, recovery } => {
+                    app.metrics.checkpoint_pressure(id, pressure);
+                    crate::app::record_spot(app.store.checkpoint_measurement(
+                        id,
+                        attempt_number,
+                        worker_id,
+                        pressure,
+                        recovery,
+                    ));
                     continue;
                 }
                 WorkerEvent::InputSaved(object) => {

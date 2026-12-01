@@ -5,7 +5,7 @@ Use the normal operator install form and the Codex profile supplied with the rep
 ## Connectivity
 
 - Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. When `INFERIC_DASHBOARD_KEY` is set, confirm that `/` and `/api/status` challenge for the dashboard login and return 200 with it. Without the dashboard key configured, check the admin API on the Mac dashboard port and confirm the public path returns 404.
-- Confirm the staging VM connects through the public hostname and advances to **Prepare vLLM** before it starts installing runtime dependencies.
+- Confirm the staging VM connects through the public hostname and advances to **Download and verify the model**.
 - Run a Codex text prompt and an inline PNG prompt through the named tunnel. Ask Codex to read a local file and apply a small change. Confirm the edit happens once and the result is included in the next inference request. Use `/compact` from an interactive Codex session and confirm the session can continue.
 - During a controlled worker outage, confirm that SSE heartbeat comments reach the client every ten seconds and the original stream stays open.
 

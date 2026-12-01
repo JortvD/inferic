@@ -4,9 +4,8 @@ import { Badge, Button, muted, Notice } from "./ui";
 const phases = [
   ["prepare_bucket", "Prepare Object Storage", "Create or reuse the private bucket and check for a staged release."],
   ["start_vm", "Start the staging VM", "Wait for a temporary CPU VM to connect through your public gateway URL."],
-  ["prepare_runtime", "Prepare vLLM", "Pull, patch, and package the pinned inference runtime."],
   ["download_model", "Download and verify the model", "Fetch Qwen3.8-27B-FP8 and check the model shards."],
-  ["upload_artifacts", "Copy artifacts to Object Storage", "Upload the model and vLLM archive, reusing objects already in the bucket."],
+  ["upload_artifacts", "Copy model files to Object Storage", "Upload the verified weights, tokenizer, and configuration. Reuse matching files already in the bucket."],
   ["verify_release", "Verify the release", "Publish and read back the manifest the GPU workers will use."],
   ["release_vm", "Release the staging VM", "Delete the temporary VM and its boot disk."],
 ] as const;

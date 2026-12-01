@@ -327,6 +327,9 @@ impl Store {
             params![outcome, failed, id],
         )? > 0 {
             entry(&tx, &id, if failed { "error" } else { "info" }, outcome, None, None)?;
+            if failed {
+                super::readiness::record_failed_probes(&tx, Some(&id))?;
+            }
             close_running_phases(&tx, &id, failed, outcome)?;
             lifecycle(&tx, &id, "release", "Release Nebius resources", PhaseStatus::Running, None)?;
             entry(&tx, &id, "info", "Releasing Nebius resources", None, None)?;

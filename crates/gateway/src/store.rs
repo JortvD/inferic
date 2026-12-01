@@ -111,6 +111,7 @@ impl Store {
         )?;
         upgrade.execute_batch(timelines::SCHEMA)?;
         upgrade.execute_batch(readiness::SCHEMA)?;
+        readiness::record_failed_probes(&upgrade, None)?;
         upgrade.execute_batch(costs::SCHEMA)?;
         upgrade.execute_batch(checkpoints::SCHEMA)?;
         upgrade.commit()?;

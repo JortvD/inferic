@@ -90,6 +90,20 @@ pub(super) fn finish(db: &Connection, worker: &str, ready: bool) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn record_failed_probes(db: &Connection, worker: Option<&str>) -> Result<()> {
+    db.execute(
+        "UPDATE spot_readiness SET ready=0
+         WHERE ready IS NULL AND (?1 IS NULL OR worker=?1)
+           AND EXISTS (SELECT 1 FROM spot_workers w
+             JOIN spot_worker_phases p ON p.worker_id=w.id
+             WHERE w.id=spot_readiness.worker AND w.failed=1
+               AND p.key GLOB 'engine_*/probes' AND json_extract(p.body,'$.status')='failed'
+               AND json_extract(p.body,'$.detail') LIKE 'vLLM startup probes failed%')",
+        [worker],
+    )?;
+    Ok(())
+}
+
 impl Store {
     pub(crate) fn record_unready(&self, worker: Uuid) -> Result<()> {
         finish(&self.0.lock().unwrap(), &worker.to_string(), false)
@@ -125,6 +139,52 @@ impl Store {
 mod tests {
     use super::*;
     use crate::tests::{TestDir, app};
+
+    #[test]
+    fn counts_failed_worker_readiness_probes_but_leaves_unclassified_faults_out() {
+        use inferic_protocol::{PhaseStatus, WorkerPhase};
+
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let offer = Offer {
+            project_id: "fixture".into(),
+            region: "region".into(),
+            platform: "gpu".into(),
+            preset: "preset".into(),
+            gpu: "GPU".into(),
+            count: 1,
+            vram_gb_per_gpu: 96,
+            gpu_hour_microusd: 500_000,
+        };
+        let observed = Uuid::new_v4();
+        let unknown = Uuid::new_v4();
+        for worker in [observed, unknown] {
+            app.store
+                .start_spot_worker(worker, &(), "Nebius", &offer)
+                .unwrap();
+        }
+        app.store
+            .worker_phase(
+                observed,
+                WorkerPhase {
+                    key: "engine_tuned/probes".into(),
+                    title: "Readiness checks".into(),
+                    status: PhaseStatus::Failed,
+                    elapsed_ms: 500,
+                    measured_start_ms: None,
+                    detail: Some("vLLM startup probes failed: image probe".into()),
+                    transfer: None,
+                },
+            )
+            .unwrap();
+        for worker in [observed, unknown] {
+            app.store
+                .worker_releasing(worker, "startup failed", true)
+                .unwrap();
+        }
+        let estimate = app.store.readiness("Nebius").unwrap().for_offer(&offer);
+        assert_eq!((estimate.basis_points, estimate.samples), (4_000, 1));
+    }
 
     #[test]
     fn ranking_uses_recent_classified_outcomes_and_keeps_success_after_preemption() {

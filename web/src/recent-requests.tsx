@@ -4,6 +4,7 @@ import { Badge, Button, Card, DataTable, muted, Notice } from "./ui";
 
 interface RequestTiming {
   id: string;
+  api_key_name: string | null;
   started: number;
   first_output_ms: number | null;
   recovery_ms: number | null;
@@ -96,7 +97,7 @@ export function RecentRequests() {
     {data?.total === 0 && <p className={muted}>Request timings will appear after the first response.</p>}
     {!!data?.requests.length && <>
       <div aria-busy={changing} className={changing ? "opacity-60" : undefined}>
-        <DataTable label="Recent requests" columns={["Started", "First model token", "First useful output", "End of turn", "Last recovery", "Status"]}>
+        <DataTable label="Recent requests" columns={["Started", "API key", "First model token", "First useful output", "End of turn", "Last recovery", "Status"]}>
           {data.requests.map(request => <Fragment key={request.id}>
             <tr>
               <td className="whitespace-nowrap">{request.timing ?
@@ -106,6 +107,7 @@ export function RecentRequests() {
                   onClick={() => setExpanded(expanded === request.id ? null : request.id)}>
                   {date.format(request.started * 1000)}
                 </button> : date.format(request.started * 1000)}</td>
+              <td>{request.api_key_name ?? "—"}</td>
               <td>{duration(request.timing?.first_model_token_ms)}</td>
               <td>{duration(request.timing?.first_useful_output_ms ?? request.first_output_ms)}</td>
               <td>{duration(request.timing?.terminal_ms)}</td>
@@ -114,7 +116,7 @@ export function RecentRequests() {
               <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
                 request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
             </tr>
-            {expanded === request.id && request.timing && <tr id={`timing-${request.id}`}><td colSpan={6} className="bg-slate-50/70">
+            {expanded === request.id && request.timing && <tr id={`timing-${request.id}`}><td colSpan={7} className="bg-slate-50/70">
               <dl className="grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-4">
                 {timingFields.map(([label, field]) => <div key={field}>
                   <dt className="text-xs text-slate-600">{label}</dt><dd>{duration(request.timing?.[field])}</dd>

@@ -58,8 +58,10 @@ async fn main() -> Result<()> {
         return Ok(());
     }
     tracing::info!(worker_id = %config.id, model = %config.model, "connecting worker to gateway");
-    let (reports, mut outgoing) = mpsc::channel::<Report>(128);
-    let (commands, incoming) = mpsc::channel::<Command>(16);
+    config.capacity.validate().map_err(anyhow::Error::msg)?;
+    let sequences = config.capacity.max_num_seqs as usize;
+    let (reports, mut outgoing) = mpsc::channel::<Report>((sequences * 4).max(128));
+    let (commands, incoming) = mpsc::channel::<Command>(sequences.max(16));
     let (notice, notified) = watch::channel(None);
     let inference = config.mode == WorkerMode::Infer;
     let (benchmarking, benchmark_state) = watch::channel(false);

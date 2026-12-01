@@ -15,8 +15,27 @@ interface Placement {
 interface Offer extends Placement {
   provider: string;
   platform: string;
-  preset: string;
-  vram_gb_per_gpu: number;
+  preset: string | null;
+  vram_gb_per_gpu: number | null;
+  exclusion?: keyof typeof exclusionLabels | null;
+}
+
+const exclusionLabels = {
+  unsupported_platform: "Unsupported GPU platform",
+  region_excluded: "Region outside allowlist",
+  above_hourly_cap: "Above hourly cap",
+  no_project: "No project in this region",
+  no_eligible_placement: "No eligible preset or subnet found",
+} as const;
+
+export interface CapacitySettings {
+  active_requests: number;
+  total_requests: number;
+  worker: {
+    max_num_seqs: number;
+    max_num_batched_tokens: number;
+    kv_cache_gib: number;
+  };
 }
 
 export interface Status {
@@ -37,6 +56,7 @@ export interface Status {
   paused: boolean;
   requests: number;
   idle_seconds: number;
+  capacity: CapacitySettings;
   gpu_scores: Record<string, number>;
 }
 
@@ -131,7 +151,10 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
 }
 
 export function Dashboard({ gateway, admin }: { gateway: string; admin: boolean }) {
-  if (!admin) return <Page><InferenceUrl gateway={gateway} /></Page>;
+  if (!admin) return <Page>
+    <InferenceUrl gateway={gateway} />
+    <RecentRequests />
+  </Page>;
   return <AdminDashboard gateway={gateway} />;
 }
 
@@ -178,17 +201,20 @@ function AdminDashboard({ gateway }: { gateway: string }) {
     <RecentRequests />
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
-      {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No eligible spot offers under the current placement limits." : "Waiting for spot offers."}</p> :
-        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar"]}>
+      {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
+        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar", "Eligibility"]}>
           {offers.map(offer => <tr key={JSON.stringify(offer)}>
             <td>{offer.provider}</td>
             <td><span className="font-medium">{offer.gpu || offer.platform}</span>
-              <span className="mt-0.5 block whitespace-nowrap text-xs text-slate-600">{offer.vram_gb_per_gpu} GB VRAM</span></td>
+              {offer.vram_gb_per_gpu != null && <span className="mt-0.5 block whitespace-nowrap text-xs text-slate-600">
+                {offer.vram_gb_per_gpu} GB VRAM
+              </span>}</td>
             <td className="whitespace-nowrap">{offer.region}</td>
-            <td><code>{offer.preset}</code></td>
+            <td>{offer.preset ? <code>{offer.preset}</code> : "—"}</td>
             <td className="whitespace-nowrap font-medium tabular-nums">{formatPrice(offer.gpu_hour_microusd)}</td>
-            <td>{formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
-            <td>{formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
+            <td>{offer.exclusion ? "—" : formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
+            <td>{offer.exclusion ? "—" : formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
+            <td>{offer.exclusion ? <Badge tone="neutral">{exclusionLabels[offer.exclusion]}</Badge> : <Badge tone="success">Eligible</Badge>}</td>
           </tr>)}
         </DataTable>}
     </Card>

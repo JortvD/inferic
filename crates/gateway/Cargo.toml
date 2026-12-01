@@ -19,6 +19,7 @@ inferic-artifacts.workspace = true
 inferic-installer.workspace = true
 inferic-protocol.workspace = true
 inferic-provider.workspace = true
+libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

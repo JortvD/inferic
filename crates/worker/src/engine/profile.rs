@@ -1,3 +1,4 @@
+use inferic_protocol::WorkerCapacity;
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -53,6 +54,7 @@ pub struct EngineProfile {
     pub skip_mm_profiling: bool,
     pub fastokens: bool,
     pub speculation: Speculation,
+    pub max_num_seqs: u32,
     pub prefill_budget: u32,
     pub attention: Attention,
     pub gdn_prefill: GdnPrefill,
@@ -71,6 +73,7 @@ impl EngineProfile {
     }
 
     pub fn serving(fast: bool, model_in_ram: bool, gpu_checkpoint: bool) -> Self {
+        let capacity = WorkerCapacity::default();
         Self {
             graphs: if fast {
                 Graphs::QuickDecode
@@ -82,7 +85,8 @@ impl EngineProfile {
             skip_mm_profiling: fast,
             fastokens: false,
             speculation: Speculation::Off,
-            prefill_budget: 4096,
+            max_num_seqs: capacity.max_num_seqs,
+            prefill_budget: capacity.max_num_batched_tokens,
             attention: Attention::Auto,
             gdn_prefill: GdnPrefill::Triton,
             linear: Linear::Auto,
@@ -91,10 +95,32 @@ impl EngineProfile {
         }
     }
 
+    pub fn with_capacity(mut self, capacity: WorkerCapacity, vram_bytes: Option<u64>) -> Self {
+        self.max_num_seqs = capacity.max_num_seqs;
+        self.prefill_budget = capacity.max_num_batched_tokens;
+        self.kv_bytes = if capacity.kv_cache_gib == 0 {
+            // Keep the existing budget on 80 GiB workers and leave a share of
+            // additional memory for larger model-runner buffers and graphs.
+            let extra = vram_bytes.unwrap_or_default().saturating_sub(80 << 30);
+            BASE_KV_BYTES + extra / 4 * 3
+        } else {
+            u64::from(capacity.kv_cache_gib) << 30
+        };
+        self
+    }
+
     pub fn compilation(self) -> Value {
+        // Larger batches still run in eager mode. Bound graph captures to
+        // limit cold-start time and leave room for the KV cache.
+        let graph_limit = self.max_num_seqs.min(32);
+        let mut decode_sizes: Vec<_> = [1, 2, 4, 8, 16, 32]
+            .into_iter()
+            .filter(|&size| size < graph_limit)
+            .collect();
+        decode_sizes.push(graph_limit);
         let mut config = json!({
             "cudagraph_mode": self.graph_mode(),
-            "decode_cudagraph_capture_request_sizes": [1, 2, 4]
+            "decode_cudagraph_capture_request_sizes": decode_sizes,
         });
         match self.graphs {
             Graphs::QuickDecode => config["mode"] = json!("NONE"),
@@ -126,6 +152,7 @@ impl EngineProfile {
         };
         add("--compilation-config", self.compilation().to_string());
         add("--kv-cache-memory-bytes", self.kv_bytes.to_string());
+        add("--max-num-seqs", self.max_num_seqs.to_string());
         add("--max-num-batched-tokens", self.prefill_budget.to_string());
         add("--gdn-prefill-backend", self.gdn_prefill.flag().into());
         let mut kernel = json!({"enable_jit_warmup": false});
@@ -255,6 +282,41 @@ pub fn resolve(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn serving_uses_worker_capacity_for_the_engine_flags() {
+        let profile = EngineProfile::tuned(true, true)
+            .with_capacity(WorkerCapacity::default(), Some(96 << 30));
+        let flags = profile.flags();
+        assert!(
+            flags
+                .windows(2)
+                .any(|pair| pair == ["--max-num-seqs", "160"])
+        );
+        assert!(
+            flags
+                .windows(2)
+                .any(|pair| pair == ["--max-num-batched-tokens", "8192"])
+        );
+        assert_eq!(profile.kv_bytes, 46 << 30);
+        assert_eq!(
+            profile.compilation()["decode_cudagraph_capture_request_sizes"],
+            json!([1, 2, 4, 8, 16, 32])
+        );
+        let manual = profile.with_capacity(
+            WorkerCapacity {
+                max_num_seqs: 3,
+                max_num_batched_tokens: 2048,
+                kv_cache_gib: 40,
+            },
+            None,
+        );
+        assert_eq!(manual.kv_bytes, 40 << 30);
+        assert_eq!(
+            manual.compilation()["decode_cudagraph_capture_request_sizes"],
+            json!([1, 2, 3])
+        );
+    }
 
     #[test]
     fn tuned_serving_enables_fixed_mtp_independently_of_verified_tokenizer() {

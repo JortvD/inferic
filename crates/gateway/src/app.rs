@@ -1,4 +1,5 @@
 use crate::{
+    capacity::{CapacitySettings, Limit},
     metrics::LiveMetrics,
     store::Store,
     worker::{Slot, Worker},
@@ -6,7 +7,7 @@ use crate::{
 use inferic_artifacts::Manifest;
 use inferic_installer::Installation;
 use inferic_protocol::{StageStep, StageTransfer};
-use inferic_provider::Placement;
+use inferic_provider::{Inventory, OfferExclusion};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -14,7 +15,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize},
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 pub(crate) type Shared = Arc<App>;
@@ -33,8 +34,9 @@ pub(crate) struct App {
     pub(crate) manifest: Mutex<Option<Manifest>>,
     pub(crate) demand: AtomicUsize,
     pub(crate) wake: Notify,
-    pub(crate) admission: Arc<Semaphore>,
-    pub(crate) active: Arc<Semaphore>,
+    pub(crate) capacity: Mutex<CapacitySettings>,
+    pub(crate) admission: Arc<Limit>,
+    pub(crate) active: Arc<Limit>,
     pub(crate) paused: AtomicBool,
     pub(crate) installing: AtomicBool,
     pub(crate) checkpoints_ready: AtomicBool,
@@ -75,8 +77,9 @@ pub(crate) struct DashboardOffer {
     region: String,
     gpu: String,
     platform: String,
-    preset: String,
-    vram_gb_per_gpu: u32,
+    preset: Option<String>,
+    vram_gb_per_gpu: Option<u32>,
+    exclusion: Option<OfferExclusion>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -101,9 +104,10 @@ pub(crate) struct StagingPhase {
 }
 
 impl Dashboard {
-    pub(crate) fn update_offers(&mut self, provider: &'static str, placements: &[Placement]) {
+    pub(crate) fn update_offers(&mut self, provider: &'static str, inventory: &Inventory) {
         self.offers_updated_at = Some(crate::store::now());
-        self.offers = placements
+        self.offers = inventory
+            .placements
             .iter()
             .map(|placement| {
                 let offer = &placement.offer;
@@ -113,10 +117,26 @@ impl Dashboard {
                     region: offer.region.clone(),
                     gpu: offer.gpu.clone(),
                     platform: offer.platform.clone(),
-                    preset: offer.preset.clone(),
-                    vram_gb_per_gpu: offer.vram_gb_per_gpu,
+                    preset: Some(offer.preset.clone()),
+                    vram_gb_per_gpu: Some(offer.vram_gb_per_gpu),
+                    exclusion: None,
                 }
             })
+            .chain(
+                inventory
+                    .excluded_offers
+                    .iter()
+                    .map(|offer| DashboardOffer {
+                        gpu_hour_microusd: offer.gpu_hour_microusd,
+                        provider,
+                        region: offer.region.clone(),
+                        gpu: offer.gpu.clone(),
+                        platform: offer.platform.clone(),
+                        preset: None,
+                        vram_gb_per_gpu: None,
+                        exclusion: Some(offer.reason),
+                    }),
+            )
             .collect();
         self.offers.sort_unstable();
         self.offers.dedup();
@@ -124,10 +144,19 @@ impl Dashboard {
 
     pub(crate) fn sort_offers(&mut self, scores: &crate::gpu_scores::Scores) {
         self.offers.sort_by(|a, b| {
-            scores.compare(
-                (&a.platform, a.gpu_hour_microusd),
-                (&b.platform, b.gpu_hour_microusd),
-            )
+            a.exclusion
+                .is_some()
+                .cmp(&b.exclusion.is_some())
+                .then_with(|| {
+                    if a.exclusion.is_some() {
+                        a.cmp(b)
+                    } else {
+                        scores.compare(
+                            (&a.platform, a.gpu_hour_microusd),
+                            (&b.platform, b.gpu_hour_microusd),
+                        )
+                    }
+                })
         });
     }
 

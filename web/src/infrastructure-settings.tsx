@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { useStatus } from "./dashboard";
+import { useStatus, type CapacitySettings } from "./dashboard";
 import { NebiusSetup } from "./nebius";
 import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
 
@@ -83,8 +83,48 @@ export function WorkerSettings() {
         <Button type="submit" disabled={working}>Save GPU scores</Button>
       </form>
     </Card>
+    <CapacityForm capacity={status.capacity} working={working} save={settings => void act("/api/worker/capacity", settings)} />
     <PlacementSettings configured={status.configured} />
   </>;
+}
+
+function CapacityForm({ capacity, working, save }: {
+  capacity: CapacitySettings;
+  working: boolean;
+  save: (settings: CapacitySettings) => void;
+}) {
+  const limits = [
+    { label: "Active requests", name: "active_requests", value: capacity.active_requests, min: 1, max: 512 },
+    { label: "Total admitted requests", name: "total_requests", value: capacity.total_requests, min: 1, max: 1024 },
+    { label: "Worker sequence slots", name: "max_num_seqs", value: capacity.worker.max_num_seqs, min: 1, max: 512 },
+    { label: "Tokens per worker batch", name: "max_num_batched_tokens", value: capacity.worker.max_num_batched_tokens, min: 1024, max: 65536 },
+    { label: "Worker KV cache (GiB)", name: "kv_cache_gib", value: capacity.worker.kv_cache_gib, min: 0, max: 512 },
+  ];
+  return <Card title="Request capacity">
+    <p className={muted}>The admission limit includes active and queued requests. Gateway limits update when saved. Worker limits apply on the next launch.</p>
+    <form key={JSON.stringify(capacity)} className="mt-4 space-y-4" onSubmit={event => {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      const number = (name: string) => Number(values.get(name));
+      save({
+        active_requests: number("active_requests"),
+        total_requests: number("total_requests"),
+        worker: {
+          max_num_seqs: number("max_num_seqs"),
+          max_num_batched_tokens: number("max_num_batched_tokens"),
+          kv_cache_gib: number("kv_cache_gib"),
+        },
+      });
+    }}>
+      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
+        {limits.map(({ label, name, value, min, max }) => <Field key={name} label={label}
+          hint={name === "kv_cache_gib" ? "Use 0 to size the cache for the GPU." : undefined}>
+          <Input name={name} type="number" defaultValue={value} min={min} max={max} step="1" required />
+        </Field>)}
+      </div>
+      <Button type="submit" disabled={working}>Save capacity limits</Button>
+    </form>
+  </Card>;
 }
 
 function PlacementSettings({ configured }: { configured: boolean }) {

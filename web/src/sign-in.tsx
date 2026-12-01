@@ -56,7 +56,7 @@ export function SignIn({ signup = false }: { signup?: boolean }) {
               password: fields.get("password"),
               ...(signup ? { token } : {}),
             });
-            window.location.replace(signup ? "/settings?tab=keys" : afterLogin());
+            window.location.replace(signup ? "/keys" : afterLogin());
           } catch (error) {
             setError(errorMessage(error));
             setWorking(false);

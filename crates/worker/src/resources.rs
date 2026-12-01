@@ -128,7 +128,7 @@ fn ram_bytes(text: &str) -> Option<(u64, u64)> {
     Some((total.checked_sub(read("MemAvailable:")?)?, total))
 }
 
-async fn gpu() -> Option<(f64, u64, u64)> {
+pub(crate) async fn gpu() -> Option<(f64, u64, u64)> {
     let output = tokio::time::timeout(
         Duration::from_secs(2),
         Command::new("nvidia-smi")

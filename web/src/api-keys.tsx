@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Select } from "./ui";
+import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Page, PageHeading, Select } from "./ui";
 
 type Status = "active" | "expired" | "revoked";
 
@@ -109,10 +109,10 @@ export function ApiKeys({ admin }: { admin: boolean }) {
     }
   }
 
-  return <>
-    <div className="flex justify-end">
+  return <Page>
+    <PageHeading title="API keys" action={
       <Button variant="primary" disabled={!!form || !!secret} onClick={() => setForm({ mode: "new" })}>Generate API key</Button>
-    </div>
+    } />
     {form && <div ref={editor}>
       <KeyForm key={form.mode + ("key" in form ? form.key.id : "")} form={form} close={() => setForm(null)}
         onSaved={value => {
@@ -202,7 +202,7 @@ export function ApiKeys({ admin }: { admin: boolean }) {
           onClick={() => void revoke()}>{revoking ? "Revoking…" : "Revoke key"}</Button>
       </div>
     </dialog>
-  </>;
+  </Page>;
 }
 
 function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSaved: (value?: Secret) => void }) {

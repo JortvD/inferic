@@ -296,6 +296,7 @@ mod tests {
                 model: String::new(),
                 revision: String::new(),
                 context: 65536,
+                capacity: Default::default(),
                 bootstrap: None,
             };
             let (report, mut outgoing) = mpsc::channel(16);

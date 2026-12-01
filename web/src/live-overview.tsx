@@ -18,6 +18,11 @@ interface Sample {
   prefill_tokens_per_second: number | null;
   live_requests: number;
   dispatched_requests: number;
+  gateway?: {
+    cpu_percent: number | null;
+    resident_memory_bytes: number | null;
+    admission_limit: number;
+  };
   pending_checkpoint_bytes: number;
   confirmed_checkpoint_batches: number;
   confirmed_checkpoint_bytes: number;
@@ -174,6 +179,28 @@ function checkpointTime(at: number | null | undefined) {
   return at == null ? "—" : new Date(at * 1000).toLocaleString();
 }
 
+function MetricTiles({ stats }: { stats: readonly (readonly [string, string])[] }) {
+  return <dl className="grid gap-3 sm:grid-cols-2 lg:grid-flow-col lg:auto-cols-fr lg:grid-cols-none">
+    {stats.map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
+      <dt className="text-xs text-slate-600">{label}</dt>
+      <dd className="mt-1 text-sm font-semibold tabular-nums">{value}</dd>
+    </div>)}
+  </dl>;
+}
+
+function GatewayOverview({ latest }: { latest?: Sample }) {
+  const gateway = latest?.gateway;
+  return <Card title="Gateway stats" titleId="gateway-stats-title">
+    <MetricTiles stats={[
+      ["Checkpoint cache", latest ? formatBytes(latest.pending_checkpoint_bytes) : "—"],
+      ["Process CPU", gateway?.cpu_percent != null ? rate.format(gateway.cpu_percent) + "%" : "—"],
+      ["Resident memory", gateway?.resident_memory_bytes != null ? formatBytes(gateway.resident_memory_bytes) : "—"],
+      ["Admitted requests", latest && gateway ? `${wholeNumber.format(latest.live_requests)} / ${wholeNumber.format(gateway.admission_limit)}` : "—"],
+    ]} />
+    <p className={"mt-3 " + muted}>The gateway keeps checkpoint output in memory until Object Storage confirms it. 100% CPU equals one core.</p>
+  </Card>;
+}
+
 function Checkpointing({ samples, minutes }: { samples: Sample[]; minutes: number }) {
   const latest = samples.at(-1);
   const totals = samples.reduce((total, sample) => ({
@@ -182,18 +209,12 @@ function Checkpointing({ samples, minutes }: { samples: Sample[]; minutes: numbe
   }), { batches: 0, bytes: 0 });
   const handoff = latest?.gpu_checkpoint_handoff;
   const stats = [
-    ["Pending output", latest ? formatBytes(latest.pending_checkpoint_bytes) : "—"],
     [`Confirmed in last ${minutes}m`, latest ? `${wholeNumber.format(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—"],
     ["Last confirmation", checkpointTime(latest?.checkpoint_confirmed_at)],
     ["Last checkpoint failure", checkpointTime(latest?.checkpoint_failed_at)],
-  ];
+  ] as const;
   return <Card title="Checkpointing" titleId="checkpointing-title">
-    <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-      {stats.map(([label, value]) => <div key={label} className="rounded-lg bg-slate-50 p-3 ring-1 ring-inset ring-slate-200">
-        <dt className="text-xs text-slate-600">{label}</dt>
-        <dd className="mt-1 text-sm font-semibold tabular-nums">{value}</dd>
-      </div>)}
-    </dl>
+    <MetricTiles stats={stats} />
     {handoff && <p className={"mt-3 " + muted}>
       GPU cache handoff for <a className="font-medium text-accent hover:underline" href={`/workers/${handoff.worker_id}`}>{handoff.worker_id.slice(0, 8)}</a>
       {" · "}{handoff.saved ? "Snapshot saved" : "No snapshot saved"}{" · "}{checkpointTime(handoff.at)}
@@ -233,6 +254,7 @@ export default function LiveOverview({ summary, state }: { summary: ReactNode; s
       </div>
     </section>
     <Checkpointing samples={visible} minutes={minutes} />
+    <GatewayOverview latest={visible.at(-1)} />
   </>;
 }
 

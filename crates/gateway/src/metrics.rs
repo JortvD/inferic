@@ -44,11 +44,19 @@ struct Handoff {
 }
 
 #[derive(Clone, Copy, Serialize)]
+struct GatewayStats {
+    cpu_percent: Option<f64>,
+    resident_memory_bytes: Option<u64>,
+    admission_limit: usize,
+}
+
+#[derive(Clone, Copy, Serialize)]
 struct Sample {
     timestamp_ms: u64,
     tokens_per_second: f64,
     live_requests: usize,
     dispatched_requests: usize,
+    gateway: GatewayStats,
     pending_checkpoint_bytes: u64,
     confirmed_checkpoint_batches: u64,
     confirmed_checkpoint_bytes: u64,
@@ -146,7 +154,8 @@ pub async fn sample(app: Shared) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    push_snapshot(&app, started_at, 0.0);
+    push_snapshot(&app, started_at, 0.0, None);
+    let mut previous_cpu = process_cpu_seconds();
     let mut previous = start;
     let mut ticks = interval_at(start + PERIOD, PERIOD);
     ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
@@ -160,12 +169,27 @@ pub async fn sample(app: Shared) {
         let tokens = app.metrics.tokens.swap(0, Ordering::Relaxed);
         let timestamp_ms = started_at + now.duration_since(start).as_millis() as u64;
         let tokens_per_second = tokens as f64 / elapsed.as_secs_f64();
-        push_snapshot(&app, timestamp_ms, tokens_per_second);
+        let current_cpu = process_cpu_seconds();
+        let cpu_percent = current_cpu.zip(previous_cpu).map(|(current, previous)| {
+            (current - previous).max(0.0) / elapsed.as_secs_f64() * 100.0
+        });
+        push_snapshot(&app, timestamp_ms, tokens_per_second, cpu_percent);
+        previous_cpu = current_cpu;
         previous = now;
     }
 }
 
-fn push_snapshot(app: &Shared, timestamp_ms: u64, tokens_per_second: f64) {
+fn push_snapshot(
+    app: &Shared,
+    timestamp_ms: u64,
+    tokens_per_second: f64,
+    cpu_percent: Option<f64>,
+) {
+    let gateway = GatewayStats {
+        cpu_percent,
+        resident_memory_bytes: resident_memory_bytes(),
+        admission_limit: app.capacity.lock().unwrap().total_requests,
+    };
     let live_requests = app.demand.load(Ordering::Relaxed);
     let dispatched_requests = app.metrics.dispatched.load(Ordering::Relaxed) as usize;
     let worker_id = app.current_worker_id();
@@ -188,6 +212,7 @@ fn push_snapshot(app: &Shared, timestamp_ms: u64, tokens_per_second: f64) {
         tokens_per_second,
         live_requests,
         dispatched_requests: dispatched_requests.min(live_requests),
+        gateway,
         pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
         confirmed_checkpoint_batches: std::mem::take(&mut checkpoint.batches),
         confirmed_checkpoint_bytes: std::mem::take(&mut checkpoint.bytes),
@@ -199,4 +224,57 @@ fn push_snapshot(app: &Shared, timestamp_ms: u64, tokens_per_second: f64) {
         worker_id,
         worker,
     });
+}
+
+#[cfg(unix)]
+fn process_cpu_seconds() -> Option<f64> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // getrusage initializes the struct on success.
+    if unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let usage = unsafe { usage.assume_init() };
+    let seconds = |value: libc::timeval| value.tv_sec as f64 + value.tv_usec as f64 / 1_000_000.0;
+    Some(seconds(usage.ru_utime) + seconds(usage.ru_stime))
+}
+
+#[cfg(not(unix))]
+fn process_cpu_seconds() -> Option<f64> {
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn resident_memory_bytes() -> Option<u64> {
+    // procfs generates this small file from the current process counters.
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let rss = status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmRSS:"))?;
+    rss.split_whitespace()
+        .next()?
+        .parse::<u64>()
+        .ok()?
+        .checked_mul(1024)
+}
+
+#[cfg(target_os = "macos")]
+fn resident_memory_bytes() -> Option<u64> {
+    let mut info = std::mem::MaybeUninit::<libc::proc_taskinfo>::uninit();
+    let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+    // The kernel fills proc_taskinfo when the return value matches its size.
+    let result = unsafe {
+        libc::proc_pidinfo(
+            libc::getpid(),
+            libc::PROC_PIDTASKINFO,
+            0,
+            info.as_mut_ptr().cast(),
+            size,
+        )
+    };
+    (result == size).then(|| unsafe { info.assume_init() }.pti_resident_size)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn resident_memory_bytes() -> Option<u64> {
+    None
 }

@@ -519,6 +519,7 @@ async fn start_profiles(
     };
     let started = Instant::now();
     let deadline = started + Duration::from_secs(300);
+    let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
     let tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
     let mut profiles = [
         ("engine_mtp", "Start vLLM with fixed MTP depth 2", tuned),
@@ -539,6 +540,9 @@ async fn start_profiles(
         ),
     ]
     .into_iter()
+    .map(|(key, title, profile)| {
+        (key, title, profile.with_capacity(config.capacity, gpu_memory))
+    })
     .peekable();
     let selected =
         loop {
@@ -827,8 +831,6 @@ async fn start_engine(
         } else {
             "lazy"
         },
-        "--max-num-seqs",
-        "4",
         "--reasoning-parser",
         "qwen3",
         "--enable-auto-tool-choice",

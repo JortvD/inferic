@@ -1,8 +1,10 @@
 use crate::{Error, Nebius, market};
 use anyhow::{Context, ensure};
 use futures::{StreamExt, stream};
-use inferic_provider::{Inventory, Launch, Offer, Placement, ProjectStatus};
-use std::collections::HashMap;
+use inferic_provider::{
+    ExcludedOffer, Inventory, Launch, Offer, OfferExclusion, Placement, ProjectStatus,
+};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 impl Nebius {
     pub(crate) async fn scan_inventory(&self, minimum_vram_gb: u32) -> anyhow::Result<Inventory> {
@@ -83,11 +85,70 @@ impl Nebius {
             eligible.extend(offers);
         }
         statuses.sort_unstable_by(|a, b| a.project.cmp(&b.project));
+        let excluded_offers = excluded_market_offers(&self.settings, &prices, &eligible, &statuses);
         Ok(Inventory {
             placements: eligible,
+            excluded_offers,
             projects: statuses,
         })
     }
+}
+
+fn excluded_market_offers(
+    settings: &crate::Settings,
+    prices: &[market::Price],
+    placements: &[Placement],
+    projects: &[ProjectStatus],
+) -> Vec<ExcludedOffer> {
+    let eligible: HashSet<_> = placements
+        .iter()
+        .map(|entry| (entry.offer.region.as_str(), entry.offer.platform.as_str()))
+        .collect();
+    let regions: HashSet<_> = projects
+        .iter()
+        .map(|project| project.region.as_str())
+        .collect();
+    let mut market = BTreeMap::<_, &market::Price>::new();
+    for price in prices.iter().filter(|price| price.microusd > 0) {
+        let key = (price.region.as_str(), price.platform.as_str());
+        market
+            .entry(key)
+            .and_modify(|previous| {
+                if price.microusd > previous.microusd {
+                    *previous = price;
+                }
+            })
+            .or_insert(price);
+    }
+
+    market
+        .into_iter()
+        .filter_map(|((region, platform), price)| {
+            if eligible.contains(&(region, platform)) {
+                return None;
+            }
+            let reason = if !settings.allowed_platforms.is_empty()
+                && !settings.allowed_platforms.contains(&price.platform)
+            {
+                OfferExclusion::UnsupportedPlatform
+            } else if !settings.allows_region(region) {
+                OfferExclusion::RegionExcluded
+            } else if price.microusd > u64::from(settings.max_gpu_hour_cents) * 10_000 {
+                OfferExclusion::AboveHourlyCap
+            } else if !regions.contains(region) {
+                OfferExclusion::NoProject
+            } else {
+                OfferExclusion::NoEligiblePlacement
+            };
+            Some(ExcludedOffer {
+                region: price.region.clone(),
+                platform: price.platform.clone(),
+                gpu: price.gpu.clone(),
+                gpu_hour_microusd: price.microusd,
+                reason,
+            })
+        })
+        .collect()
 }
 
 impl Nebius {
@@ -203,6 +264,58 @@ pub const WORKER_PLATFORMS: &[&str] = &[
 #[cfg(test)]
 mod tests {
     #[test]
+    fn keeps_over_cap_and_unavailable_quotes_visible_without_creating_placements() {
+        use super::{OfferExclusion, ProjectStatus, excluded_market_offers, market};
+        let settings = crate::Settings {
+            project_id: "project-anchor".into(),
+            allowed_regions: vec!["eu-*".into(), "uk-south1".into()],
+            allowed_platforms: super::WORKER_PLATFORMS
+                .iter()
+                .map(|platform| (*platform).into())
+                .collect(),
+            excluded_projects: Vec::new(),
+            max_gpu_hour_cents: 200,
+        };
+        let prices = [
+            ("eu-west2", "gpu-b300-sxm", 1_900_000),
+            ("eu-west2", "gpu-b300-sxm", 3_800_000),
+            ("uk-south1", "gpu-b300-sxm", 1_900_000),
+            ("eu-north2", "gpu-b200-sxm", 1_950_000),
+            ("us-central1", "gpu-b200-sxm", 2_500_000),
+            ("eu-north1", "gpu-unlisted", 1_000_000),
+        ]
+        .map(|(region, platform, microusd)| market::Price {
+            region: region.into(),
+            platform: platform.into(),
+            gpu: platform.into(),
+            microusd,
+        });
+        let projects = [ProjectStatus {
+            project: "project-north".into(),
+            region: "eu-north2".into(),
+            quote: Some(1_950_000),
+            gpu: None,
+            diagnostic: None,
+        }];
+        let excluded = excluded_market_offers(&settings, &prices, &[], &projects);
+        assert_eq!(excluded.len(), 5);
+        for (region, amount, reason) in [
+            ("eu-west2", 3_800_000, OfferExclusion::AboveHourlyCap),
+            ("uk-south1", 1_900_000, OfferExclusion::NoProject),
+            ("eu-north2", 1_950_000, OfferExclusion::NoEligiblePlacement),
+            ("us-central1", 2_500_000, OfferExclusion::RegionExcluded),
+            ("eu-north1", 1_000_000, OfferExclusion::UnsupportedPlatform),
+        ] {
+            let quote = excluded
+                .iter()
+                .find(|quote| quote.region == region)
+                .unwrap();
+            assert_eq!(quote.gpu_hour_microusd, amount);
+            assert!(quote.reason == reason);
+        }
+    }
+
+    #[test]
     fn ranks_compatible_gpu_types_and_regions_below_the_cap() {
         use crate::Settings;
         use inferic_provider::{Offer, Placement};
@@ -254,9 +367,23 @@ mod tests {
             ("project-small", "eu-north1", "gpu-h100-sxm", 40_000, 64, 1),
             ("project-unpriced", "eu-north1", "gpu-h100-sxm", 0, 80, 1),
             ("project-multi", "eu-north1", "gpu-h100-sxm", 40_000, 80, 8),
-            ("project-b200", "us-central1", "gpu-b200-sxm", 75_000, 180, 1),
+            (
+                "project-b200",
+                "us-central1",
+                "gpu-b200-sxm",
+                75_000,
+                180,
+                1,
+            ),
             ("project-b300", "uk-south1", "gpu-b300-sxm", 90_000, 288, 1),
-            ("project-multi", "us-central1", "gpu-b200-sxm", 50_000, 180, 8),
+            (
+                "project-multi",
+                "us-central1",
+                "gpu-b200-sxm",
+                50_000,
+                180,
+                8,
+            ),
             (
                 "project-over-cap",
                 "uk-south1",

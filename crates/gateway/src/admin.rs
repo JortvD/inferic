@@ -1,5 +1,6 @@
 use crate::{
     app::Shared,
+    capacity::{self, CapacitySettings},
     dashboard_auth::{self, Auth, Listener, Principal},
     env,
     http::{ApiError, api_error, internal},
@@ -99,6 +100,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/placement", get(placement).post(save_placement))
         .route("/api/worker/settings", post(settings))
+        .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
@@ -282,6 +284,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "paused": paused,
         "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
+        "capacity": *app.capacity.lock().unwrap(),
     })))
 }
 
@@ -412,11 +415,12 @@ struct RequestQuery {
 
 async fn request_history(
     State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
     Query(query): Query<RequestQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     let page = app
         .store
-        .timings(query.page.unwrap_or(1), query.snapshot)
+        .timings(query.page.unwrap_or(1), query.snapshot, principal.owner())
         .map_err(internal)?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
@@ -597,6 +601,20 @@ async fn settings(
         .map_err(internal)?;
     *app.idle_secs.lock().unwrap() = value.idle_seconds;
     app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_capacity(
+    State(app): State<Shared>,
+    Json(settings): Json<CapacitySettings>,
+) -> Result<StatusCode, ApiError> {
+    settings.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let _admission = app.benchmark.lock().unwrap();
+    let mut capacity = app.capacity.lock().unwrap();
+    app.store.put(capacity::SETTING, &settings).map_err(internal)?;
+    app.active.resize(settings.active_requests);
+    app.admission.resize(settings.total_requests);
+    *capacity = settings;
     Ok(StatusCode::NO_CONTENT)
 }
 

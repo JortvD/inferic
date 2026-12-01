@@ -8,26 +8,38 @@ import "./style.css";
 
 const WorkerDetails = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerDetails })));
 const WorkerHistory = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerHistory })));
+const ApiKeys = lazy(() => import("./api-keys").then(module => ({ default: module.ApiKeys })));
 const Settings = lazy(() => import("./settings").then(module => ({ default: module.Settings })));
 
 const nav = [
   { href: "/", label: "Dashboard" },
   { href: "/workers", label: "Workers" },
   { href: "/settings", label: "Settings" },
+  { href: "/keys", label: "API keys" },
 ];
 
-function legacySettings(path: string) {
-  const benchmarkId = /^\/benchmarks\/([^/]+)$/.exec(path)?.[1];
-  if (path !== "/keys" && path !== "/benchmarks" && !benchmarkId) return null;
+function legacyPage(path: string) {
   const params = new URLSearchParams(window.location.search);
-  if (!benchmarkId) params.set("tab", path === "/keys" ? "keys" : "benchmarks");
+  const benchmarkId = /^\/benchmarks\/([^/]+)$/.exec(path)?.[1];
+  let target: string;
+  if (path === "/settings" && params.get("tab") === "keys") {
+    params.delete("tab");
+    target = "/keys";
+  } else if (benchmarkId) {
+    target = `/settings/benchmarks/${benchmarkId}`;
+  } else if (path === "/benchmarks") {
+    params.set("tab", "benchmarks");
+    target = "/settings";
+  } else {
+    return null;
+  }
   const query = params.toString();
-  return (benchmarkId ? `/settings/benchmarks/${benchmarkId}` : "/settings") + (query ? "?" + query : "") + window.location.hash;
+  return target + (query ? "?" + query : "") + window.location.hash;
 }
 
 function App() {
   const pathname = window.location.pathname.replace(/\/$/, "") || "/";
-  const legacy = legacySettings(pathname);
+  const legacy = legacyPage(pathname);
   if (legacy) return <LegacyRedirect target={legacy} />;
   if (pathname === "/signup") return <SignIn signup />;
   if (pathname === "/login") return <SignIn />;
@@ -83,8 +95,8 @@ function SignedInApp({ pathname }: { pathname: string }) {
   const admin = session.role === "admin";
   const workerId = /^\/workers\/([^/]+)$/.exec(pathname)?.[1];
   const benchmarkId = /^\/settings\/benchmarks\/([^/]+)$/.exec(pathname)?.[1];
-  const activeNav = pathname === "/settings" || benchmarkId ? "/settings" : pathname === "/workers" || workerId ? "/workers" : "/";
-  const canAccess = admin || (activeNav !== "/workers" && !benchmarkId);
+  const activeNav = pathname === "/settings" || benchmarkId ? "/settings" : pathname === "/workers" || workerId ? "/workers" : pathname === "/keys" ? "/keys" : "/";
+  const canAccess = admin || (activeNav !== "/workers" && activeNav !== "/settings");
   return <>
     <header className="border-b border-slate-200 bg-white">
       <div className={container + " flex min-h-16 flex-wrap items-center gap-x-4 gap-y-2 py-2.5 sm:gap-x-8"}>
@@ -93,7 +105,7 @@ function SignedInApp({ pathname }: { pathname: string }) {
           Inferic
         </a>
         <nav aria-label="Main navigation" className="order-3 flex w-full flex-wrap gap-1 sm:order-none sm:w-auto">
-          {nav.filter(entry => admin || entry.href !== "/workers").map(({ href, label }) => <a key={href} href={href}
+          {nav.filter(entry => admin || entry.href === "/" || entry.href === "/keys").map(({ href, label }) => <a key={href} href={href}
             aria-current={activeNav === href ? "page" : undefined}
             className="rounded-lg px-3 py-2 text-sm font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-950 aria-[current=page]:bg-blue-50 aria-[current=page]:text-accent">
             {label}
@@ -117,7 +129,8 @@ function SignedInApp({ pathname }: { pathname: string }) {
     {error && <div className={container + " pt-4"}><Notice tone="error">{error}</Notice></div>}
     <Suspense fallback={<main className={container + " py-8"}>Loading…</main>}>
       {!canAccess ? <Page><Notice tone="warning">Administrator access is required.</Notice></Page> :
-        activeNav === "/settings" ? <Settings admin={admin} benchmarkId={benchmarkId} /> :
+        activeNav === "/settings" ? <Settings benchmarkId={benchmarkId} /> :
+        activeNav === "/keys" ? <ApiKeys admin={admin} /> :
           workerId ? <WorkerDetails key={workerId} id={workerId} /> :
             activeNav === "/workers" ? <WorkerHistory /> : <Dashboard gateway={session.gateway} admin={admin} />}
     </Suspense>

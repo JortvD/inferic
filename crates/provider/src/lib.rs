@@ -89,10 +89,29 @@ pub struct ProjectStatus {
     pub diagnostic: Option<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OfferExclusion {
+    UnsupportedPlatform,
+    RegionExcluded,
+    AboveHourlyCap,
+    NoProject,
+    NoEligiblePlacement,
+}
+
+pub struct ExcludedOffer {
+    pub region: String,
+    pub platform: String,
+    pub gpu: String,
+    pub gpu_hour_microusd: u64,
+    pub reason: OfferExclusion,
+}
+
 #[derive(Default)]
 pub struct Inventory {
     pub placements: Vec<Placement>,
     pub projects: Vec<ProjectStatus>,
+    pub excluded_offers: Vec<ExcludedOffer>,
 }
 
 /// An authenticated tenant. The adapter normalizes cloud prices to micro-USD per GPU-hour.

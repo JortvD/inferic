@@ -1,6 +1,7 @@
 mod admin;
 mod app;
 mod benchmarks;
+mod capacity;
 mod dashboard_auth;
 mod gpu_scores;
 mod http;
@@ -25,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, watch};
+use tokio::sync::{Notify, watch};
 use uuid::Uuid;
 
 #[tokio::main]
@@ -59,6 +60,8 @@ async fn main() -> Result<()> {
         _ => anyhow::bail!("INFERIC_PUBLIC_DASHBOARD must be true or false"),
     };
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
+    let capacity: capacity::CapacitySettings = store.get(capacity::SETTING)?.unwrap_or_default();
+    capacity.validate().map_err(anyhow::Error::msg)?;
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(900);
@@ -85,8 +88,9 @@ async fn main() -> Result<()> {
         manifest: Mutex::new(manifest),
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
-        admission: Arc::new(Semaphore::new(20)),
-        active: Arc::new(Semaphore::new(4)),
+        capacity: Mutex::new(capacity),
+        admission: capacity::Limit::new(capacity.total_requests),
+        active: capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(paused),
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(false),

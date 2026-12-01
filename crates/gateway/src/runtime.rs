@@ -49,7 +49,7 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     app.status
         .lock()
         .unwrap()
-        .update_offers(cloud.provider.name(), &inventory.placements);
+        .update_offers(cloud.provider.name(), &inventory);
     *installed = Some(cloud);
     app.checkpoints_ready.store(false, Ordering::Release);
     app.staging_requested.store(true, Ordering::Release);
@@ -69,7 +69,7 @@ fn is_current(
 async fn publish_current_offers(
     app: &Shared,
     cloud: &Arc<installer::Installation>,
-    placements: &[inferic_provider::Placement],
+    inventory: &inferic_provider::Inventory,
 ) -> bool {
     let installed = app.installed.lock().await;
     if !is_current(&installed, cloud) {
@@ -78,14 +78,14 @@ async fn publish_current_offers(
     app.status
         .lock()
         .unwrap()
-        .update_offers(cloud.provider.name(), placements);
+        .update_offers(cloud.provider.name(), inventory);
     true
 }
 
 pub async fn refresh_cloud_offers(app: &Shared, cloud: &Arc<installer::Installation>) {
     match cloud.inventory().await {
         Ok(inventory) => {
-            publish_current_offers(app, cloud, &inventory.placements).await;
+            publish_current_offers(app, cloud, &inventory).await;
         }
         Err(error) => tracing::debug!(%error, "could not refresh dashboard offers"),
     }
@@ -141,7 +141,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 app.status
                     .lock()
                     .unwrap()
-                    .update_offers(cloud.provider.name(), &inventory.placements);
+                    .update_offers(cloud.provider.name(), &inventory);
             }
             *app.installed.lock().await = Some(cloud);
             *pending_startup = None;
@@ -236,7 +236,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     state(app, "looking_for_spot", None);
     let mut inventory = cloud.inventory().await?;
     crate::gpu_scores::Scores::load(&app.store)?.rank(&mut inventory.placements);
-    if !publish_current_offers(app, &cloud, &inventory.placements).await {
+    if !publish_current_offers(app, &cloud, &inventory).await {
         return Ok(());
     }
     if inventory.placements.is_empty() {
@@ -352,14 +352,16 @@ async fn open_slot(
     } else {
         None
     };
-    let cloud_init =
-        installer::bootstrap::user_data(&app.origin, id, &token, WorkerMode::Infer, bootstrap)?;
     // A settings save may finish during bootstrap preparation. Commit the launch
     // using the same installed-provider lock that the settings handler uses.
     let installed = app.installed.lock().await;
     if !is_current(&installed, cloud) || app.demand.load(Ordering::Acquire) == 0 {
         return Ok(None);
     }
+    let capacity = app.capacity.lock().unwrap().worker;
+    let cloud_init = installer::bootstrap::user_data(
+        &app.origin, id, &token, WorkerMode::Infer, capacity, bootstrap,
+    )?;
     app.store.start_spot_worker(id, &record, offer)?;
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
@@ -915,7 +917,7 @@ mod tests {
                 self.ready.notified().await;
                 Ok(inferic_provider::Inventory {
                     placements: vec![self.placement.clone()],
-                    projects: Vec::new(),
+                    ..Default::default()
                 })
             })
         }

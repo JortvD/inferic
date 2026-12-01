@@ -1085,6 +1085,7 @@ dependencies = [
  "inferic-installer",
  "inferic-protocol",
  "inferic-provider",
+ "libc",
  "reqwest",
  "rusqlite",
  "serde",

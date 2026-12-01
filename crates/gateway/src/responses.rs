@@ -1,5 +1,6 @@
 use crate::{
     app::Shared,
+    capacity::Permit,
     http::{ApiError, api_error, internal},
     journal::Journal,
     request_timing::{RequestTiming, ms, useful},
@@ -23,7 +24,7 @@ use std::{
     time::Duration,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, mpsc, watch},
+    sync::{mpsc, watch},
     time::{Instant, sleep_until},
 };
 use tokio_stream::wrappers::ReceiverStream;
@@ -78,7 +79,7 @@ fn admit(
             "Inferic artifact staging is incomplete",
         ));
     }
-    let permit = app.admission.clone().try_acquire_owned().map_err(|_| {
+    let permit = app.admission.try_acquire().map_err(|_| {
         api_error(
             StatusCode::TOO_MANY_REQUESTS,
             "Inferic's inference queue is full",
@@ -197,13 +198,13 @@ fn inline_images(value: &Value) -> bool {
 struct Demand {
     app: Shared,
     id: Uuid,
-    _permit: OwnedSemaphorePermit,
+    _permit: Permit,
     outcome: &'static str,
     output_tokens: u64,
 }
 
 impl Demand {
-    fn new(app: Shared, id: Uuid, permit: OwnedSemaphorePermit) -> Self {
+    fn new(app: Shared, id: Uuid, permit: Permit) -> Self {
         app.checkpoint_keys
             .lock()
             .unwrap()

@@ -1,6 +1,8 @@
 use anyhow::Result;
 use inferic_artifacts::{CONTEXT_LIMIT, IMAGE, MODEL, RELEASE, REVISION};
-use inferic_protocol::{BootstrapObject, WORKER_CONFIG_PATH, WorkerConfig, WorkerMode};
+use inferic_protocol::{
+    BootstrapObject, WORKER_CONFIG_PATH, WorkerCapacity, WorkerConfig, WorkerMode,
+};
 use uuid::Uuid;
 
 pub struct Bootstrap {
@@ -13,6 +15,7 @@ pub fn user_data(
     id: Uuid,
     token: &str,
     mode: WorkerMode,
+    capacity: WorkerCapacity,
     early: Option<Bootstrap>,
 ) -> Result<String> {
     let (binary, artifacts) = match early {
@@ -29,6 +32,7 @@ pub fn user_data(
         model: MODEL.into(),
         revision: REVISION.into(),
         context: CONTEXT_LIMIT,
+        capacity,
         bootstrap: artifacts,
     };
     let header = shell_quote(&format!("Authorization: Bearer {token}"));
@@ -106,6 +110,7 @@ mod tests {
             Uuid::nil(),
             "test-token",
             WorkerMode::Stage,
+            WorkerCapacity::default(),
             None,
         )
         .unwrap();

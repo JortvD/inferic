@@ -32,6 +32,43 @@ pub struct BootstrapArtifacts {
     pub urls: BTreeMap<String, String>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkerCapacity {
+    pub max_num_seqs: u32,
+    pub max_num_batched_tokens: u32,
+    pub kv_cache_gib: u32,
+}
+
+impl Default for WorkerCapacity {
+    fn default() -> Self {
+        Self {
+            max_num_seqs: 160,
+            max_num_batched_tokens: 8192,
+            kv_cache_gib: 0,
+        }
+    }
+}
+
+impl WorkerCapacity {
+    pub fn validate(self) -> Result<(), &'static str> {
+        if !(1..=512).contains(&self.max_num_seqs) {
+            return Err("Worker sequence slots must be between 1 and 512.");
+        }
+        // The default MTP profile can schedule two speculative tokens and one
+        // new token per sequence. Leave room for that full decode batch.
+        if !(1024.max(self.max_num_seqs * 3)..=65_536).contains(&self.max_num_batched_tokens) {
+            return Err(
+                "Use 1024–65536 batched tokens and budget at least three tokens per sequence slot.",
+            );
+        }
+        if self.kv_cache_gib > 512 {
+            return Err("KV cache size must be 0 (automatic) or up to 512 GiB.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub origin: String,
@@ -43,6 +80,8 @@ pub struct WorkerConfig {
     pub model: String,
     pub revision: String,
     pub context: u32,
+    #[serde(default)]
+    pub capacity: WorkerCapacity,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapObject>,
 }

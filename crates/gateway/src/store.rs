@@ -24,6 +24,7 @@ pub struct Store(Mutex<Connection>);
 #[derive(Serialize)]
 pub struct RequestTiming {
     id: String,
+    api_key_name: Option<String>,
     started: i64,
     first_output_ms: Option<i64>,
     recovery_ms: Option<i64>,
@@ -194,32 +195,40 @@ impl Store {
         Ok(true)
     }
 
-    pub fn timings(&self, page: u32, snapshot: Option<i64>) -> Result<RequestPage> {
+    pub fn timings(&self, page: u32, snapshot: Option<i64>, owner: Option<&str>) -> Result<RequestPage> {
         const PAGE_SIZE: u32 = 10;
         let db = self.0.lock().unwrap();
+        let scope = if owner.is_some() {
+            "r.api_key_id IN (SELECT id FROM api_keys WHERE owner=?1)"
+        } else {
+            "?1 IS NULL"
+        };
         let newest: i64 = db.query_row(
-            "SELECT coalesce(max(rowid), 0) FROM request_timings",
-            [],
+            &format!("SELECT coalesce(max(r.rowid), 0) FROM request_timings r WHERE {scope}"),
+            [owner],
             |row| row.get(0),
         )?;
         let snapshot = snapshot.unwrap_or(newest).clamp(0, newest);
         let total: u32 = db.query_row(
-            "SELECT count(*) FROM request_timings WHERE rowid<=?",
-            [snapshot],
+            &format!("SELECT count(*) FROM request_timings r WHERE ({scope}) AND r.rowid<=?2"),
+            params![owner, snapshot],
             |row| row.get(0),
         )?;
         let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
         let mut query = db.prepare(
-            "SELECT r.id, started, first_output_ms, recovery_ms, recoveries, outcome, numeric_json
+            &format!("SELECT r.id, r.started, first_output_ms, recovery_ms, recoveries, outcome, numeric_json, k.name
              FROM request_timings r LEFT JOIN request_telemetry t ON t.id=r.id
-             WHERE r.rowid<=? ORDER BY started DESC, r.rowid DESC LIMIT ? OFFSET ?",
+             LEFT JOIN api_keys k ON k.id=r.api_key_id
+             WHERE ({scope}) AND r.rowid<=?2
+             ORDER BY r.started DESC, r.rowid DESC LIMIT ?3 OFFSET ?4"),
         )?;
         let requests = query
             .query_map(
-                params![snapshot, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                params![owner, snapshot, PAGE_SIZE, (page - 1) * PAGE_SIZE],
                 |row| {
                     Ok(RequestTiming {
                         id: row.get(0)?,
+                        api_key_name: row.get(7)?,
                         started: row.get(1)?,
                         first_output_ms: row.get(2)?,
                         recovery_ms: row.get(3)?,

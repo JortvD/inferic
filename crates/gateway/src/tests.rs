@@ -26,7 +26,7 @@ use std::{
     },
     time::Duration,
 };
-use tokio::sync::{Notify, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, mpsc, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -72,6 +72,7 @@ fn test_manifest() -> artifacts::Manifest {
 pub(super) fn app(dir: &TestDir) -> Shared {
     let store = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
     store.seed_api_key(TOKEN, None).unwrap();
+    let capacity = crate::capacity::CapacitySettings::default();
     Arc::new(App {
         store,
         benchmark: Mutex::default(),
@@ -87,8 +88,9 @@ pub(super) fn app(dir: &TestDir) -> Shared {
         manifest: Mutex::new(Some(test_manifest())),
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
-        admission: Arc::new(Semaphore::new(20)),
-        active: Arc::new(Semaphore::new(4)),
+        capacity: Mutex::new(capacity),
+        admission: crate::capacity::Limit::new(capacity.total_requests),
+        active: crate::capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(false),
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(true),
@@ -367,7 +369,6 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         "/api/metrics",
         "/api/workers",
         "/api/benchmarks",
-        "/api/requests",
         "/api/worker/placement",
         "/api/users",
     ] {
@@ -422,6 +423,31 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         StatusCode::NOT_FOUND
     );
     assert!(app.store.authenticate_api_key(key).unwrap().is_some());
+
+    let alice_request = Uuid::new_v4();
+    assert!(app.store.admit_request(alice_request, key_id).unwrap());
+    assert!(app.store.revoke_api_key(Uuid::parse_str(key_id).unwrap(), Some("alice")).unwrap());
+    let bob_key = app.store.create_api_key("Bob's key", None, Some("bob")).unwrap().unwrap();
+    let bob_request = Uuid::new_v4();
+    assert!(app.store.admit_request(bob_request, &bob_key.id.to_string()).unwrap());
+    let unowned_request = Uuid::new_v4();
+    app.store.begin(unowned_request).unwrap();
+    for (cookie, id, key_name) in [
+        (&users[0], alice_request, "Alice's key"),
+        (&users[1], bob_request, "Bob's key"),
+    ] {
+        let (status, page, _) = call(&router, origin, "/api/requests?page=1&snapshot=9999", Some(cookie), None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["total"], 1);
+        assert_eq!(page["requests"][0]["id"], id.to_string());
+        assert_eq!(page["requests"][0]["api_key_name"], key_name);
+        assert_eq!(page["requests"].as_array().unwrap().len(), 1);
+    }
+    let (_, page, _) = call(&router, origin, "/api/requests", Some(&admin), None).await;
+    assert_eq!(page["total"], 3);
+    assert_eq!(call(&router, origin, "/api/requests", None, None).await.0, StatusCode::UNAUTHORIZED);
+
+    let alice_active = app.store.create_api_key("Active", None, Some("alice")).unwrap().unwrap();
 
     let cross_origin = Request::post("/api/keys")
         .header("host", host)
@@ -478,7 +504,7 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
             .0,
         StatusCode::UNAUTHORIZED
     );
-    assert!(app.store.authenticate_api_key(key).unwrap().is_none());
+    assert!(app.store.authenticate_api_key(&alice_active.key).unwrap().is_none());
     assert!(app.store.authenticate_api_key(TOKEN).unwrap().is_some());
 
     let expired = "A".repeat(43);
@@ -1022,7 +1048,7 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     assert_eq!(visible[5]["response"]["created_at"], 42);
     assert_eq!(visible[5]["sequence_number"], 5);
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
-    let rows = serde_json::to_value(app.store.timings(1, None).unwrap()).unwrap();
+    let rows = serde_json::to_value(app.store.timings(1, None, None).unwrap()).unwrap();
     let row = &rows["requests"][0];
     let timing = &row["timing"];
     assert!(
@@ -1110,7 +1136,7 @@ async fn pause_rejects_new_requests_and_allows_queued_requests_to_run() {
     let dir = TestDir::new();
     let app = app(&dir);
     let (worker, mut commands) = worker(&app);
-    let held = app.active.clone().acquire_many_owned(3).await.unwrap();
+    app.active.resize(1);
     let public = public_router(app.clone());
     let first = public.clone().oneshot(request()).await.unwrap();
     let Command::Infer { id: first_id, .. } = receive(&mut commands).await else {
@@ -1150,7 +1176,6 @@ async fn pause_rejects_new_requests_and_allows_queued_requests_to_run() {
     );
     assert_eq!(app.demand.load(Ordering::Acquire), 1);
     assert!(app.benchmark.lock().unwrap().idle_since.is_none());
-    drop(held);
     let second_id = loop {
         if let Command::Infer { id, .. } = receive(&mut commands).await {
             break id;
@@ -1902,7 +1927,7 @@ fn upgrade_removes_legacy_payloads_and_retains_timings() {
                       CREATE TABLE frames(body TEXT); INSERT INTO frames VALUES ('legacy response');").unwrap();
     drop(db);
     let store = store::Store::open(&path).unwrap();
-    assert_eq!(store.timings(1, None).unwrap().requests.len(), 1);
+    assert_eq!(store.timings(1, None, None).unwrap().requests.len(), 1);
     let db = rusqlite::Connection::open(&path).unwrap();
     let legacy: i64 = db
         .query_row(
@@ -1976,6 +2001,12 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(points.len(), 2);
     assert_eq!(points[0]["pending_checkpoint_bytes"], 0);
+    assert!(points[0]["gateway"]["cpu_percent"].is_null());
+    assert_eq!(points[1]["gateway"]["admission_limit"], 192);
+    #[cfg(unix)]
+    assert!(points[1]["gateway"]["cpu_percent"].as_f64().unwrap() >= 0.0);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    assert!(points[1]["gateway"]["resident_memory_bytes"].as_u64().unwrap() > 0);
     assert_eq!(points[1]["tokens_per_second"], 2.0);
     assert_eq!(points[1]["output_tokens_per_second"], 125.0);
     assert_eq!(points[1]["prefill_tokens_per_second"], 250.0);
@@ -2102,7 +2133,7 @@ async fn reservation_and_inference_admission_are_mutually_exclusive() {
     assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(busy.headers()["retry-after"], "30");
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
-    assert_eq!(app.store.timings(1, None).unwrap().total, 1);
+    assert_eq!(app.store.timings(1, None, None).unwrap().total, 1);
     let hardware = benchmark_event(
         1,
         "prepare",
@@ -2453,7 +2484,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
             .len(),
         1
     );
-    assert_eq!(app.store.timings(1, None).unwrap().total, 0);
+    assert_eq!(app.store.timings(1, None, None).unwrap().total, 0);
     server.abort();
 }
 
@@ -2480,7 +2511,17 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     app.status
         .lock()
         .unwrap()
-        .update_offers("Nebius", &placements);
+        .update_offers("Nebius", &inferic_provider::Inventory {
+            placements: placements.to_vec(),
+            excluded_offers: vec![inferic_provider::ExcludedOffer {
+                region: "region".into(),
+                platform: "gpu-b300-sxm".into(),
+                gpu: "B300".into(),
+                gpu_hour_microusd: 600_000,
+                reason: inferic_provider::OfferExclusion::AboveHourlyCap,
+            }],
+            ..Default::default()
+        });
     crate::gpu_scores::Scores::load(&app.store)
         .unwrap()
         .rank(&mut placements);
@@ -2539,6 +2580,9 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     assert_eq!(dashboard["gpu_scores"]["gpu-h200-sxm"], 1.5);
     assert_eq!(dashboard["gpu_scores"]["gpu-rtx6000"], 1.0);
     assert_eq!(dashboard["worker"]["offers"][0]["platform"], "gpu-h200-sxm");
+    assert_eq!(dashboard["worker"]["offers"][2]["platform"], "gpu-b300-sxm");
+    assert_eq!(dashboard["worker"]["offers"][2]["exclusion"], "above_hourly_cap");
+    assert!(dashboard["worker"]["offers"][2]["preset"].is_null());
 
     let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
     let scores = crate::gpu_scores::Scores::load(&reopened).unwrap();
@@ -2547,4 +2591,66 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     placements[0].offer.gpu_hour_microusd += 1;
     scores.rank(&mut placements);
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
+}
+
+#[tokio::test]
+async fn default_capacity_dispatches_160_and_keeps_32_queue_slots() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_worker, mut commands) = worker(&app);
+    let public = public_router(app.clone());
+    let mut admitted = Vec::new();
+    for _ in 0..192 {
+        let response = public.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        admitted.push(response);
+    }
+    let mut dispatched = std::collections::HashSet::new();
+    for _ in 0..160 {
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected an inference dispatch");
+        };
+        assert!(dispatched.insert(id));
+    }
+    assert!(tokio::time::timeout(Duration::from_millis(20), commands.recv()).await.is_err());
+    assert_eq!(app.demand.load(Ordering::Acquire), 192);
+    assert_eq!(public.oneshot(request()).await.unwrap().status(), StatusCode::TOO_MANY_REQUESTS);
+    drop(admitted);
+}
+
+#[tokio::test]
+async fn capacity_settings_validate_and_persist_new_limits() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = admin_router(app.clone());
+    let request = |active, total, sequences| {
+        Request::post("/api/worker/capacity")
+            .header("content-type", "application/json")
+            .body(Body::from(json!({
+                "active_requests": active,
+                "total_requests": total,
+                "worker": {
+                    "max_num_seqs": sequences,
+                    "max_num_batched_tokens": 4096,
+                    "kv_cache_gib": 40
+                }
+            }).to_string()))
+            .unwrap()
+    };
+    for (active, total, sequences) in [(12, 10, 12), (12, 16, 11)] {
+        assert_eq!(router.clone().oneshot(request(active, total, sequences)).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    }
+    assert_eq!(router.oneshot(request(12, 16, 14)).await.unwrap().status(), StatusCode::NO_CONTENT);
+    let active = (0..12).map(|_| app.active.try_acquire().unwrap()).collect::<Vec<_>>();
+    let admitted = (0..16).map(|_| app.admission.try_acquire().unwrap()).collect::<Vec<_>>();
+    assert!(app.active.try_acquire().is_err());
+    assert!(app.admission.try_acquire().is_err());
+    drop((active, admitted));
+    let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    let saved: crate::capacity::CapacitySettings = reopened.get(crate::capacity::SETTING).unwrap().unwrap();
+    assert_eq!(saved.active_requests, 12);
+    assert_eq!(saved.total_requests, 16);
+    assert_eq!(saved.worker.max_num_seqs, 14);
+    assert_eq!(saved.worker.max_num_batched_tokens, 4096);
+    assert_eq!(saved.worker.kv_cache_gib, 40);
 }

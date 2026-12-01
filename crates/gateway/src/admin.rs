@@ -48,6 +48,14 @@ fn dashboard_routes(app: Shared) -> Router {
             "/api/benchmarks/{id}/events",
             get(crate::benchmarks::events),
         )
+        .route(
+            "/api/benchmarks/{id}",
+            get(crate::benchmarks::export::detail),
+        )
+        .route(
+            "/api/benchmarks/{id}/export",
+            get(crate::benchmarks::export::export),
+        )
         .route("/api/keys", get(api_keys).post(create_api_key))
         .route("/api/keys/{id}", post(edit_api_key))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
@@ -62,6 +70,11 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
         .route_service("/", ServeFile::new(format!("{web}/index.html")))
+        .route_service("/benchmarks", ServeFile::new(format!("{web}/index.html")))
+        .route_service(
+            "/benchmarks/{id}",
+            ServeFile::new(format!("{web}/index.html")),
+        )
         .route_service("/keys", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))

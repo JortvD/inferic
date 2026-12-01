@@ -21,6 +21,10 @@ Use **Drain and pause** before shutting down Compose and wait until the dashboar
 
 Open **Workers** in the dashboard to browse launch attempts, including released workers and failures. Each worker has a detail page with its GPU, project, launch quote, startup timings, and lifecycle log. Inferic starts recording this history on the first launch after the update.
 
+Open **Benchmarks** when an inference worker is ready and idle. Simple and Deep target 30 and 120 minutes. A run reserves that VM, uses private vLLM, and restores the original profile before accepting Responses requests again. Engine restarts clear the warm prefix cache. Recommendations are informational and never change serving settings.
+
+The run page links to the summary JSON, comparison CSV, and gzip-compressed JSON Lines evidence. The authenticated dashboard API uses `POST /api/benchmarks` with `{"mode":"simple"}` or `{"mode":"deep"}`, `GET /api/benchmarks?before=<cursor>`, `GET /api/benchmarks/{id}`, and `POST /api/benchmarks/{id}/cancel`. Read committed records at `GET /api/benchmarks/{id}/events?after=<cursor>&kind=<kind>` using the returned `next_cursor`. Export a fixed snapshot at `GET /api/benchmarks/{id}/export?format=evidence` or use `format=json` or `format=csv`. The evidence stream starts with the ranking schema and ends with an export marker. Interrupted runs retain committed records and flag a potentially missing worker tail.
+
 ## Configure Codex
 
 Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Open **API keys** in the dashboard, generate a key for Codex, and copy it when it appears. Export it as `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.

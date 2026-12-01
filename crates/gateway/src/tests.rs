@@ -1736,3 +1736,112 @@ fn gateway_restart_keeps_benchmark_events_and_marks_the_unacknowledged_tail_unkn
         1
     );
 }
+
+#[tokio::test]
+async fn ranking_round_trips_from_the_gzip_evidence_export() {
+    use protocol::benchmark::{self, Evidence, Mode, Scenario, Status, Terminal};
+    use std::io::Read;
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let id = Uuid::new_v4();
+    let worker = Uuid::new_v4();
+    app.store
+        .benchmark_create(id, worker, Mode::Simple)
+        .unwrap();
+    let mut seq = 0;
+    let mut add = |candidate, evidence| {
+        seq += 1;
+        app.store
+            .benchmark_append(
+                id,
+                worker,
+                &benchmark_event(seq, "confirm", candidate, evidence),
+            )
+            .unwrap();
+    };
+    for (candidate, delta) in [
+        ("baseline", 1.0),
+        ("mixed_1024", 1.2),
+        ("decode_compiled", 1.2),
+    ] {
+        for group in benchmark::GROUPS {
+            let row = Scenario {
+                fixture: format!("{group:?}"),
+                scenario: Uuid::new_v4().to_string(),
+                group,
+                concurrency: 1,
+                achieved_concurrency: 1,
+                requests: 1,
+                correct: true,
+                scoreable: true,
+                first_useful_ms: Some(100.0 / delta),
+                decode_tokens_per_sec: Some(100.0 * delta),
+                p95_gap_ms: Some(10.0 / delta),
+            };
+            add(Some(candidate), Evidence::Scenario(row));
+        }
+        add(
+            Some(candidate),
+            Evidence::Transition(json!({"state":"trial_complete","eligible":true})),
+        );
+    }
+    add(
+        None,
+        Evidence::Terminal(Terminal {
+            status: Status::Completed,
+            restored: true,
+            reason: None,
+        }),
+    );
+    let router = admin_router(app);
+    let get = |suffix: &str| {
+        Request::get(format!("/api/benchmarks/{id}{suffix}"))
+            .header("host", "127.0.0.1:8781")
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router.clone().oneshot(get("")).await.unwrap();
+    let dashboard: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 128 * 1024).await.unwrap()).unwrap();
+    assert_eq!(
+        dashboard["ranking"]["results"]["recommendation"]["balanced"],
+        "decode_compiled"
+    );
+    let gzip = router
+        .clone()
+        .oneshot(get("/export?format=evidence"))
+        .await
+        .unwrap();
+    assert_eq!(gzip.headers()["content-type"], "application/gzip");
+    let compressed = to_bytes(gzip.into_body(), 512 * 1024).await.unwrap();
+    let mut lines = String::new();
+    flate2::read::GzDecoder::new(compressed.as_ref())
+        .read_to_string(&mut lines)
+        .unwrap();
+    let entries: Vec<Value> = lines
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(entries[0]["data"], dashboard);
+    assert_eq!(entries.last().unwrap()["kind"], "export_end");
+    let trial = |id: &str| {
+        entries
+            .iter()
+            .filter(|row| row["candidate"] == id && row["kind"] == "scenario")
+            .map(|row| serde_json::from_value::<Scenario>(row["data"].clone()).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let rebuilt = benchmark::compare(&trial("baseline"), &trial("decode_compiled"));
+    assert_eq!(
+        json!(rebuilt),
+        dashboard["ranking"]["results"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "decode_compiled")
+            .unwrap()["score"]
+    );
+    let csv = router.oneshot(get("/export?format=csv")).await.unwrap();
+    let csv = to_bytes(csv.into_body(), 128 * 1024).await.unwrap();
+    assert!(String::from_utf8_lossy(&csv).contains("1.200000"));
+}

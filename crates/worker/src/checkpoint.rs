@@ -497,6 +497,94 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn two_overlapping_puts_report_durability_in_ordinal_order() {
+        use axum::{
+            Json, Router,
+            body::Bytes as AxumBytes,
+            routing::{post, put},
+        };
+        use serde_json::json;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let second_finished = Arc::new(Notify::new());
+        let first_release = Arc::new(Notify::new());
+        let server = Router::new()
+            .route(
+                "/sign",
+                post(move || async move { Json(json!({"url":format!("http://{address}/put")})) }),
+            )
+            .route(
+                "/put",
+                put({
+                    let second_finished = second_finished.clone();
+                    let first_release = first_release.clone();
+                    move |body: AxumBytes| {
+                        let second_finished = second_finished.clone();
+                        let first_release = first_release.clone();
+                        async move {
+                            if body.windows(12).any(|bytes| bytes == b"first-object") {
+                                first_release.notified().await;
+                            } else {
+                                second_finished.notify_one();
+                            }
+                            StatusCode::OK
+                        }
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
+        let storage = Storage {
+            client: reqwest::Client::builder().no_proxy().build().unwrap(),
+            signer: format!("http://{address}/sign"),
+            token: "fixture".into(),
+            attempt: Uuid::new_v4(),
+            owner: Uuid::new_v4(),
+        };
+        let (reports, mut events) = mpsc::channel(8);
+        let id = Uuid::new_v4();
+        let mut writer = Writer::new(storage, reports.clone(), id, Flow::new());
+        for (ordinal, marker) in ["first-object", "second-object"].into_iter().enumerate() {
+            writer
+                .frame(
+                    &reports,
+                    id,
+                    ordinal as u64,
+                    Frame {
+                        chunk: None,
+                        events: vec![json!({"marker":marker,"padding":"x".repeat(BATCH_BYTES)})],
+                    },
+                )
+                .await
+                .unwrap();
+        }
+        tokio::time::timeout(Duration::from_secs(5), second_finished.notified())
+            .await
+            .unwrap();
+        assert!(matches!(
+            events.recv().await,
+            Some(Report::Frame { ordinal: 0, .. })
+        ));
+        assert!(matches!(
+            events.recv().await,
+            Some(Report::Frame { ordinal: 1, .. })
+        ));
+        assert!(events.try_recv().is_err());
+        first_release.notify_one();
+        for ordinal in 0..2 {
+            let report = tokio::time::timeout(Duration::from_secs(5), events.recv())
+                .await
+                .unwrap();
+            assert!(
+                matches!(report, Some(Report::BatchSaved {batch,..}) if batch.first == ordinal && batch.end == ordinal+1)
+            );
+        }
+        writer.finish().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn checkpoint_retry_budget_bounds_running_operations() {
         let result = retry(
             Duration::from_millis(20),

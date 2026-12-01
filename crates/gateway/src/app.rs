@@ -109,6 +109,15 @@ impl Dashboard {
         self.offers.dedup();
     }
 
+    pub(crate) fn sort_offers(&mut self, scores: &crate::gpu_scores::Scores) {
+        self.offers.sort_by(|a, b| {
+            scores.compare(
+                (&a.platform, a.gpu_hour_microusd),
+                (&b.platform, b.gpu_hour_microusd),
+            )
+        });
+    }
+
     pub(crate) fn staging_step(&mut self, step: StageStep, transfer: Option<StageTransfer>) {
         let now = crate::store::now();
         let status = self.staging.get_or_insert_with(|| StagingStatus {

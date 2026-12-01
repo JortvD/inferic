@@ -1,6 +1,7 @@
 mod admin;
 mod app;
 mod benchmarks;
+mod gpu_scores;
 mod http;
 mod journal;
 mod metrics;

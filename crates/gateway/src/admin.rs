@@ -67,6 +67,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/install/retry", post(retry_staging))
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/settings", post(settings))
+        .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
         .route_service("/", ServeFile::new(format!("{web}/index.html")))
@@ -201,9 +202,13 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         .await
         .as_ref()
         .map(|cloud| cloud.bucket_project.clone());
+    let scores = crate::gpu_scores::Scores::load(&app.store).map_err(internal)?;
+    let mut worker = app.status.lock().unwrap().clone();
+    worker.sort_offers(&scores);
     Ok(Json(json!({
         "gateway": format!("{}/v1", app.origin),
-        "worker": app.status.lock().unwrap().clone(),
+        "worker": worker,
+        "gpu_scores": scores.values(),
         "artifact_ready": app.manifest.lock().unwrap().is_some(),
         "configured": bucket_project.is_some(),
         "bucket_project": bucket_project,
@@ -495,6 +500,25 @@ async fn settings(
         .put("idle_secs", &value.idle_seconds)
         .map_err(internal)?;
     *app.idle_secs.lock().unwrap() = value.idle_seconds;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GpuScores {
+    scores: std::collections::BTreeMap<String, f64>,
+}
+
+async fn gpu_scores(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(value): Json<GpuScores>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let scores = crate::gpu_scores::Scores::from_values(value.scores)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    scores.save(&app.store).map_err(internal)?;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

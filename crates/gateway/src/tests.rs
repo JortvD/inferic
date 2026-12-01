@@ -1949,3 +1949,84 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     assert_eq!(app.store.timings(1, None).unwrap().total, 0);
     server.abort();
 }
+
+#[tokio::test]
+async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
+    use inferic_provider::{Offer, Placement};
+
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let mut placements =
+        [("gpu-h100-sxm", 1_000_000), ("gpu-h200-sxm", 1_500_000)].map(|(gpu, price)| Placement {
+            offer: Offer {
+                project_id: "project".into(),
+                region: "region".into(),
+                platform: gpu.into(),
+                preset: "single".into(),
+                gpu: gpu.into(),
+                count: 1,
+                vram_gb_per_gpu: 96,
+                gpu_hour_microusd: price,
+            },
+            subnet_id: "subnet".into(),
+        });
+    app.status
+        .lock()
+        .unwrap()
+        .update_offers("Nebius", &placements);
+    crate::gpu_scores::Scores::load(&app.store)
+        .unwrap()
+        .rank(&mut placements);
+    assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
+
+    let router = admin_router(app.clone());
+    let configure = |score: f64, origin: &str| {
+        Request::post("/api/worker/gpu-scores")
+            .header("host", "127.0.0.1:8781")
+            .header("origin", origin)
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"scores":{"gpu-h100-sxm":1,"gpu-h200-sxm":score}}).to_string(),
+            ))
+            .unwrap()
+    };
+
+    for (score, origin, status) in [
+        (1.5, "https://different.example", StatusCode::FORBIDDEN),
+        (0.0, "http://127.0.0.1:8781", StatusCode::BAD_REQUEST),
+        (1.5, "http://127.0.0.1:8781", StatusCode::NO_CONTENT),
+    ] {
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(configure(score, origin))
+                .await
+                .unwrap()
+                .status(),
+            status
+        );
+    }
+
+    let response = router
+        .oneshot(
+            Request::get("/api/status")
+                .header("host", "127.0.0.1:8781")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let dashboard: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(dashboard["gpu_scores"]["gpu-h200-sxm"], 1.5);
+    assert_eq!(dashboard["gpu_scores"]["gpu-rtx6000"], 1.0);
+    assert_eq!(dashboard["worker"]["offers"][0]["platform"], "gpu-h200-sxm");
+
+    let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    let scores = crate::gpu_scores::Scores::load(&reopened).unwrap();
+    scores.rank(&mut placements);
+    assert_eq!(placements[0].offer.platform, "gpu-h200-sxm");
+    placements[0].offer.gpu_hour_microusd += 1;
+    scores.rank(&mut placements);
+    assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
+}

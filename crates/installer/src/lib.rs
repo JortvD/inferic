@@ -2,6 +2,7 @@ pub mod bootstrap;
 mod signing;
 mod staging;
 
+pub use inferic_nebius::WORKER_PLATFORMS;
 pub use signing::ArtifactStore;
 pub use staging::{Staging, StagingConnection, StagingEvent, StagingReporter, staging_channel};
 

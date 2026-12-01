@@ -37,6 +37,7 @@ interface Status {
   installing: boolean;
   paused: boolean;
   idle_seconds: number;
+  gpu_scores: Record<string, number>;
 }
 
 const labels: Record<string, string> = {
@@ -56,6 +57,15 @@ const labels: Record<string, string> = {
   paused: "Paused",
   error: "Needs attention",
 };
+
+const gpuNames: Record<string, string> = {
+  "gpu-h100-sxm": "H100",
+  "gpu-h200-sxm": "H200",
+  "gpu-rtx6000": "RTX PRO 6000",
+  "gpu-rtx6000-a": "RTX PRO 6000 (A)",
+};
+
+const formatScore = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format;
 
 export function Dashboard() {
   const [status, setStatus] = useState<Status | null>(null);
@@ -183,13 +193,34 @@ export function Dashboard() {
           </Button>
         </Actions>
       </div>
+      <form className="mt-4 space-y-3 border-t border-slate-100 pt-4"
+        key={JSON.stringify(status.gpu_scores)}
+        onSubmit={event => {
+          event.preventDefault();
+          const values = new FormData(event.currentTarget);
+          const scores = Object.fromEntries([...values].map(([platform, score]) => [platform, Number(score)]));
+          void act("/api/worker/gpu-scores", { scores });
+        }}>
+        <h3 className="text-sm font-semibold text-slate-900">GPU performance scores</h3>
+        <p className={muted}>New workers favor the highest score per dollar among eligible offers. Equal value favors the higher score. Every GPU starts at 1.</p>
+        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          {Object.entries(status.gpu_scores).map(([platform, score]) =>
+            <label className="grid gap-1 text-sm text-slate-700" key={platform}>
+              {gpuNames[platform] ?? platform}
+              <Input type="number" name={platform} min="0.001" max="1000000" step="0.001"
+                defaultValue={score} required />
+            </label>
+          )}
+        </div>
+        <Button type="submit" disabled={working}>Save GPU scores</Button>
+      </form>
     </Card>
     {worker.detail && worker.detail !== worker.staging?.failure && <Notice tone="warning">{worker.detail}</Notice>}
     <Suspense fallback={<p className={muted}>Loading live overview…</p>}><LiveOverview /></Suspense>
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
       {offers.length === 0 ? <p className={muted}>No eligible spot offers are available under the current cap.</p> :
-        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour"]}>
+        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar"]}>
           {offers.map(offer => <tr key={JSON.stringify(offer)}>
             <td>{offer.provider}</td>
             <td><span className="font-medium">{offer.gpu || offer.platform}</span>
@@ -197,6 +228,8 @@ export function Dashboard() {
             <td className="whitespace-nowrap">{offer.region}</td>
             <td><code>{offer.preset}</code></td>
             <td className="whitespace-nowrap font-medium tabular-nums">{formatPrice(offer.gpu_hour_microusd)}</td>
+            <td>{formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
+            <td>{formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
           </tr>)}
         </DataTable>}
     </Card>

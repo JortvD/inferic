@@ -372,7 +372,11 @@ async fn open_slot(
             id,
             launch,
             cloud_init,
-            boot_disk_gib: installer::BOOT_DISK_GIB,
+            boot_disk_gib: if staging {
+                installer::STAGING_BOOT_DISK_GIB
+            } else {
+                installer::BOOT_DISK_GIB
+            },
             minimum_vram_gb: installer::MINIMUM_VRAM_GB,
         },
     ))

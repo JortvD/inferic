@@ -21,6 +21,8 @@ pub struct Installation {
 
 pub const MINIMUM_VRAM_GB: u32 = 80;
 pub const BOOT_DISK_GIB: i64 = 256;
+// Nebius Network SSD reaches its 450 MiB/s bandwidth ceiling at 960 GiB.
+pub const STAGING_BOOT_DISK_GIB: i64 = 960;
 
 impl Installation {
     pub async fn inventory(&self) -> Result<Inventory> {

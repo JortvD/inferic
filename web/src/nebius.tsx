@@ -332,6 +332,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
 
       {active === 4 && (artifactReady ? <>
         <Notice tone="success">The Qwen3.8-27B-FP8 model files are ready in Object Storage. The next Codex request can start a worker.</Notice>
+        {staging?.step === "ready" && <ArtifactStaging staging={staging} busy={false} detail={null} />}
         <a href="#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
       </> : <>
         {storageSetupRequired && !busy

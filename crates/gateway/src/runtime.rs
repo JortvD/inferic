@@ -172,10 +172,11 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         if let Err(error) = result {
             let message = format!("{error:#}");
             let mut status = app.status.lock().unwrap();
-            if let Some(staging) = &mut status.staging {
-                staging.failure = Some(message.clone());
-                staging.updated_at = crate::store::now();
-            }
+            let phase_failed = status
+                .staging
+                .as_ref()
+                .is_some_and(|run| run.failure.is_none());
+            status.staging_failure(message.clone(), phase_failed);
             status.state = "install_failed".into();
             status.detail = Some(message);
             return Ok(());
@@ -580,6 +581,10 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
     worker::require_worker_binary().await?;
     let staging = cloud.staging()?;
     staging.prepare_bucket().await?;
+    app.status
+        .lock()
+        .unwrap()
+        .staging_step(StageStep::CheckRelease, None);
     if let Some(manifest) = cloud
         .artifacts
         .read_manifest()
@@ -587,21 +592,37 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
         .context("read the Object Storage release manifest")?
     {
         save_manifest(app, manifest)?;
-        app.status
-            .lock()
-            .unwrap()
-            .staging_step(StageStep::Ready, None);
+        finish_staging(app);
         return Ok(());
     }
     app.status
         .lock()
         .unwrap()
-        .staging_step(StageStep::StartVm, None);
+        .staging_step(StageStep::PlanVm, None);
     let launch = staging.plan_worker().await?;
     let (reports, events) = installer::staging_channel();
     let (record, request) = open_slot(app, launch, Allocation::Staging(reports), None).await?;
+    {
+        let mut status = app.status.lock().unwrap();
+        status.staging_step(StageStep::StartVm, None);
+        if let Some(run) = &mut status.staging {
+            run.cpu_preset = Some(request.launch.preset.clone());
+            run.disk_gib = Some(request.boot_disk_gib);
+        }
+    }
     let result = async {
-        staging.run_worker(&app.origin, &request, events).await?;
+        staging
+            .run_worker(&app.origin, &request, events, || {
+                let mut status = app.status.lock().unwrap();
+                if status
+                    .staging
+                    .as_ref()
+                    .is_some_and(|run| run.step == StageStep::StartVm)
+                {
+                    status.staging_step(StageStep::BootVm, None);
+                }
+            })
+            .await?;
         app.status
             .lock()
             .unwrap()
@@ -615,18 +636,22 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
     .await;
     {
         let mut status = app.status.lock().unwrap();
-        if let Err(error) = &result
-            && let Some(staging) = &mut status.staging
-        {
-            staging.failure = Some(format!("{error:#}"));
+        if let Err(error) = &result {
+            status.staging_failure(format!("{error:#}"), true);
         }
-        if result.is_ok() {
-            status.staging_step(StageStep::ReleaseVm, None);
-        }
+        status.staging_step(StageStep::ReleaseVm, None);
     }
     let release = cleanup(app, cloud, &record)
         .await
         .context("release the staging VM and boot disk");
+    if result.is_err() {
+        let mut status = app.status.lock().unwrap();
+        if let Err(error) = &release {
+            status.staging_failure(format!("{error:#}"), true);
+        } else {
+            status.finish_staging_phase();
+        }
+    }
     let manifest = match (result, release) {
         (Ok(manifest), Ok(())) => manifest,
         (Err(staging), Err(cleanup)) => {
@@ -635,11 +660,19 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
         (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error),
     };
     save_manifest(app, manifest)?;
-    app.status
-        .lock()
-        .unwrap()
-        .staging_step(StageStep::Ready, None);
+    finish_staging(app);
     Ok(())
+}
+
+fn finish_staging(app: &Shared) {
+    let history = {
+        let mut status = app.status.lock().unwrap();
+        status.staging_step(StageStep::Ready, None);
+        status.staging.clone()
+    };
+    if let Err(error) = app.store.put("staging_history", &history) {
+        tracing::warn!(%error, "could not save artifact staging history");
+    }
 }
 
 fn restore_artifact_staging(app: &Shared) -> Result<()> {

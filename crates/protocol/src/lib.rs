@@ -132,10 +132,17 @@ pub enum Command {
 #[serde(rename_all = "snake_case")]
 pub enum StageStep {
     PrepareBucket,
+    CheckRelease,
+    PlanVm,
     StartVm,
+    BootVm,
+    ConnectWorker,
+    PrepareWorkspace,
     PrepareRuntime,
+    InspectModel,
     DownloadModel,
     UploadArtifacts,
+    PublishManifest,
     VerifyRelease,
     ReleaseVm,
     Ready,
@@ -147,6 +154,20 @@ pub struct Transfer {
     pub total_bytes: u64,
     pub files: usize,
     pub total_files: usize,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct StageTransfer {
+    pub bytes: u64,
+    pub total_bytes: u64,
+    pub files: usize,
+    pub total_files: usize,
+    #[serde(default)]
+    pub verified_bytes: u64,
+    #[serde(default)]
+    pub reused_bytes: u64,
+    #[serde(default)]
+    pub reused_files: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -234,7 +255,7 @@ pub enum Report {
     },
     StageProgress {
         step: StageStep,
-        transfer: Option<Transfer>,
+        transfer: Option<StageTransfer>,
     },
     Staged {
         manifest: Manifest,

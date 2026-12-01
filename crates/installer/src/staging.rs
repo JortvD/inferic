@@ -105,11 +105,13 @@ impl Staging<'_> {
         origin: &str,
         request: &InstanceRequest,
         mut connection: StagingConnection,
+        submitted: impl FnOnce(),
     ) -> Result<()> {
         self.project
             .start_staging(request)
             .await
             .context("start the staging VM")?;
+        submitted();
         self.wait_for_worker(origin, request.id, &mut connection)
             .await?;
 
@@ -269,7 +271,7 @@ mod tests {
         reports.send(StagingEvent::Connected);
         reports.send(StagingEvent::Published);
         staging
-            .run_worker("https://example.test", &request, connection)
+            .run_worker("https://example.test", &request, connection, || {})
             .await
             .unwrap();
         assert!(started.load(Ordering::Acquire));
@@ -277,7 +279,7 @@ mod tests {
         let (reports, connection) = staging_channel();
         reports.binary_requested();
         let error = staging
-            .run_worker("https://example.test", &request, connection)
+            .run_worker("https://example.test", &request, connection, || {})
             .await
             .unwrap_err();
         assert!(error.to_string().contains("Fixture staging VM fixture-vm"));

@@ -7,15 +7,16 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, Manifest, valid_path};
-use inferic_protocol::{Report, StageStep, Transfer};
+use inferic_protocol::{Report, StageStep, StageTransfer};
 use reqwest::Client;
 use serde::Deserialize;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
-    time::Instant,
+    time::{Duration, Instant},
 };
-use tokio::{fs, io::AsyncWriteExt, sync::mpsc};
+use tokio::{fs, io::AsyncWriteExt, sync::mpsc, time};
 
 pub async fn stage(
     config: &Config,
@@ -23,28 +24,31 @@ pub async fn stage(
     reports: &mpsc::Sender<Report>,
     root: &Path,
 ) -> Result<Manifest> {
-    stage_progress(reports, StageStep::DownloadModel, None).await;
+    stage_progress(reports, StageStep::InspectModel, None).await;
     tracing::info!(model = %config.model, revision = %config.revision, "downloading the pinned model snapshot");
     let files = stage_model(config, root, reports)
         .await
         .context("download and verify the model snapshot")?;
     let bytes = files.iter().map(|file| file.bytes).sum();
     let began = Instant::now();
-    let mut transfer = Transfer {
+    let mut transfer = StageTransfer {
         bytes: 0,
         total_bytes: bytes,
         files: 0,
         total_files: files.len(),
+        verified_bytes: 0,
+        reused_bytes: 0,
+        reused_files: 0,
     };
     stage_progress(reports, StageStep::UploadArtifacts, Some(transfer)).await;
     for entry in &files {
         let copied = AtomicU64::new(transfer.bytes);
-        storage
+        let uploaded = storage
             .upload(root, entry, |bytes| {
                 let copied_bytes = copied.fetch_add(bytes, Ordering::Relaxed) + bytes;
                 let _ = reports.try_send(Report::StageProgress {
                     step: StageStep::UploadArtifacts,
-                    transfer: Some(Transfer {
+                    transfer: Some(StageTransfer {
                         bytes: copied_bytes,
                         ..transfer
                     }),
@@ -53,10 +57,16 @@ pub async fn stage(
             .await
             .with_context(|| format!("upload {}", entry.path))?;
         transfer.bytes = copied.load(Ordering::Relaxed);
+        if !uploaded {
+            transfer.bytes += entry.bytes;
+            transfer.reused_bytes += entry.bytes;
+            transfer.reused_files += 1;
+        }
+        transfer.verified_bytes += entry.bytes;
         transfer.files += 1;
         stage_progress(reports, StageStep::UploadArtifacts, Some(transfer)).await;
     }
-    stage_progress(reports, StageStep::VerifyRelease, None).await;
+    stage_progress(reports, StageStep::PublishManifest, None).await;
     let manifest = Manifest {
         release: config.release.clone(),
         revision: config.revision.clone(),
@@ -128,13 +138,17 @@ async fn stage_model(
             )
         })
         .collect();
-    let mut transfer = Transfer {
+    let mut transfer = StageTransfer {
         bytes: 0,
         total_bytes: entries.iter().map(|entry| entry.size).sum(),
         files: 0,
         total_files: entries.len(),
+        verified_bytes: 0,
+        reused_bytes: 0,
+        reused_files: 0,
     };
     stage_progress(reports, StageStep::DownloadModel, Some(transfer)).await;
+    let written = &AtomicU64::new(0);
     let mut downloads = stream::iter(entries)
         .map(|entry| {
             let mut url = base.clone();
@@ -149,7 +163,15 @@ async fn stage_model(
                 let destination = root.join("model").join(&entry.rfilename);
                 fs::create_dir_all(destination.parent().context("model path has no parent")?)
                     .await?;
-                retry(|| download(client, url.clone(), &destination, entry.size)).await?;
+                let high_water = Cell::new(0);
+                retry(|| {
+                    download(client, url.clone(), &destination, entry.size, |bytes| {
+                        if bytes > high_water.get() {
+                            written.fetch_add(bytes - high_water.replace(bytes), Ordering::Relaxed);
+                        }
+                    })
+                })
+                .await?;
                 let item = artifact(root, destination).await?;
                 if let Some(lfs) = entry.lfs {
                     ensure!(
@@ -162,24 +184,39 @@ async fn stage_model(
         })
         .buffer_unordered(6);
     let mut files = Vec::with_capacity(transfer.total_files);
-    while let Some(artifact) = downloads.try_next().await? {
-        transfer.bytes += artifact.bytes;
-        transfer.files += 1;
-        files.push(artifact);
+    let mut tick = time::interval(Duration::from_secs(1));
+    tick.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            item = downloads.try_next() => {
+                let Some(artifact) = item? else { break };
+                transfer.verified_bytes += artifact.bytes;
+                transfer.files += 1;
+                files.push(artifact);
+            }
+            _ = tick.tick() => {}
+        }
+        transfer.bytes = written.load(Ordering::Relaxed);
         stage_progress(reports, StageStep::DownloadModel, Some(transfer)).await;
     }
     Ok(files)
 }
 
-async fn stage_progress(
+pub(crate) async fn stage_progress(
     reports: &mpsc::Sender<Report>,
     step: StageStep,
-    transfer: Option<Transfer>,
+    transfer: Option<StageTransfer>,
 ) {
     let _ = reports.send(Report::StageProgress { step, transfer }).await;
 }
 
-async fn download(client: &Client, url: reqwest::Url, destination: &Path, size: u64) -> Result<()> {
+async fn download(
+    client: &Client,
+    url: reqwest::Url,
+    destination: &Path,
+    size: u64,
+    progress: impl Fn(u64),
+) -> Result<()> {
     let mut response = checked(client.get(url).send().await?).await?;
     let mut file = fs::File::create(destination).await?;
     let mut written = 0;
@@ -190,6 +227,7 @@ async fn download(client: &Client, url: reqwest::Url, destination: &Path, size: 
             "model snapshot file exceeds its published length"
         );
         file.write_all(&chunk).await?;
+        progress(written);
     }
     ensure!(written == size, "model snapshot file length differs");
     file.flush().await?;

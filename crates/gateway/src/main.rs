@@ -48,6 +48,11 @@ async fn main() -> Result<()> {
     let idle_secs = store.get("idle_secs")?.unwrap_or(300);
     let paused = store.get("paused")?.unwrap_or(false);
     let manifest = store::cached_manifest(&store)?;
+    let staging = if manifest.is_some() {
+        store.get("staging_history")?
+    } else {
+        None
+    };
     let install = store.unseal::<NebiusSetup>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,
@@ -70,7 +75,10 @@ async fn main() -> Result<()> {
         checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
-        status: Mutex::new(Dashboard::default()),
+        status: Mutex::new(Dashboard {
+            staging,
+            ..Dashboard::default()
+        }),
     });
     tokio::spawn(runtime::supervise(app.clone(), install));
     tokio::spawn(metrics::sample(app.clone()));

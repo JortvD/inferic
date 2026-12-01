@@ -5,9 +5,9 @@ use crate::{
 };
 use inferic_artifacts::Manifest;
 use inferic_installer::Installation;
-use inferic_protocol::{StageStep, Transfer};
+use inferic_protocol::{StageStep, StageTransfer};
 use inferic_provider::Placement;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::{
@@ -65,13 +65,25 @@ pub(crate) struct DashboardOffer {
     vram_gb_per_gpu: u32,
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct StagingStatus {
     pub(crate) step: StageStep,
-    pub(crate) transfer: Option<Transfer>,
+    pub(crate) transfer: Option<StageTransfer>,
     pub(crate) started_at: u64,
     pub(crate) updated_at: u64,
     pub(crate) failure: Option<String>,
+    pub(crate) phases: Vec<StagingPhase>,
+    pub(crate) disk_gib: Option<i64>,
+    pub(crate) cpu_preset: Option<String>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(crate) struct StagingPhase {
+    step: StageStep,
+    transfer: Option<StageTransfer>,
+    started_at: u64,
+    finished_at: Option<u64>,
+    failed: bool,
 }
 
 impl Dashboard {
@@ -96,16 +108,107 @@ impl Dashboard {
         self.offers.dedup();
     }
 
-    pub(crate) fn staging_step(&mut self, step: StageStep, transfer: Option<Transfer>) {
+    pub(crate) fn staging_step(&mut self, step: StageStep, transfer: Option<StageTransfer>) {
         let now = crate::store::now();
-        let previous = self.staging.as_ref();
-        self.staging = Some(StagingStatus {
+        let status = self.staging.get_or_insert_with(|| StagingStatus {
             step,
-            transfer,
-            started_at: previous.map_or(now, |status| status.started_at),
+            transfer: None,
+            started_at: now,
             updated_at: now,
-            failure: previous.and_then(|status| status.failure.clone()),
+            failure: None,
+            phases: Vec::new(),
+            disk_gib: None,
+            cpu_preset: None,
         });
+        if status.step != step || status.phases.is_empty() {
+            if let Some(previous) = status.phases.last_mut() {
+                previous.finished_at.get_or_insert(now);
+            }
+            if step != StageStep::Ready {
+                tracing::info!(?step, "artifact staging phase started");
+                status.phases.push(StagingPhase {
+                    step,
+                    transfer,
+                    started_at: now,
+                    finished_at: None,
+                    failed: false,
+                });
+            }
+        } else if let Some(phase) = status.phases.last_mut() {
+            phase.transfer = transfer;
+        }
+        status.step = step;
+        status.transfer = transfer;
+        status.updated_at = now;
+    }
+
+    pub(crate) fn staging_failure(&mut self, error: String, phase_failed: bool) {
+        if let Some(status) = &mut self.staging {
+            let now = crate::store::now();
+            if phase_failed && let Some(phase) = status.phases.last_mut() {
+                phase.finished_at.get_or_insert(now);
+                phase.failed = true;
+            }
+            status.failure = Some(error);
+            status.updated_at = now;
+        }
+    }
+
+    pub(crate) fn finish_staging_phase(&mut self) {
+        if let Some(status) = &mut self.staging {
+            let now = crate::store::now();
+            if let Some(phase) = status.phases.last_mut() {
+                phase.finished_at.get_or_insert(now);
+            }
+            status.updated_at = now;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn staging_keeps_final_transfer_and_failed_phase_after_cleanup() {
+        let mut dashboard = Dashboard::default();
+        let transfer = StageTransfer {
+            bytes: 42,
+            total_bytes: 100,
+            files: 1,
+            total_files: 2,
+            verified_bytes: 42,
+            reused_bytes: 42,
+            reused_files: 1,
+        };
+        dashboard.staging_step(StageStep::UploadArtifacts, None);
+        dashboard.staging_step(StageStep::UploadArtifacts, Some(transfer));
+        dashboard.staging_failure("publish failed".into(), true);
+        dashboard.staging_step(StageStep::ReleaseVm, None);
+        dashboard.finish_staging_phase();
+        let status = dashboard.staging.unwrap();
+        assert_eq!(status.phases.len(), 2);
+        assert!(status.phases[0].failed);
+        assert_eq!(status.phases[0].transfer.unwrap().reused_bytes, 42);
+        assert!(status.phases[1].finished_at.is_some());
+        assert!(!status.phases[1].failed);
+    }
+
+    #[test]
+    fn an_existing_release_only_records_phases_that_ran() {
+        let mut dashboard = Dashboard::default();
+        dashboard.staging_step(StageStep::PrepareBucket, None);
+        dashboard.staging_step(StageStep::CheckRelease, None);
+        dashboard.staging_step(StageStep::Ready, None);
+        let status = dashboard.staging.unwrap();
+        assert_eq!(status.step, StageStep::Ready);
+        assert_eq!(status.phases.len(), 2);
+        assert!(
+            status
+                .phases
+                .iter()
+                .all(|phase| phase.finished_at.is_some())
+        );
     }
 }
 

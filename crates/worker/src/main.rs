@@ -96,6 +96,9 @@ async fn service(
     mut notice: watch::Receiver<Option<Instant>>,
 ) -> Result<()> {
     let root = Path::new("/var/lib/inferic");
+    if config.mode == WorkerMode::Stage {
+        staging::stage_progress(reports, inferic_protocol::StageStep::PrepareWorkspace, None).await;
+    }
     tokio::fs::create_dir_all(root).await?;
     let storage = storage::Storage::new(&config)?;
     if config.mode == WorkerMode::Stage {

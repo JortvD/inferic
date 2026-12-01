@@ -174,12 +174,11 @@ impl Storage {
         root: &Path,
         artifact: &Artifact,
         copied: impl Fn(u64),
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let key = artifact.key();
         let path = root.join(&artifact.path);
         if retry(|| self.exists(&key, artifact.bytes)).await? {
-            copied(artifact.bytes);
-            return Ok(());
+            return Ok(false);
         }
         if artifact.bytes <= PART_BYTES {
             let bytes = fs::read(path).await?;
@@ -200,7 +199,7 @@ impl Storage {
             retry(|| self.exists(&key, artifact.bytes)).await?,
             "uploaded object is unavailable"
         );
-        Ok(())
+        Ok(true)
     }
 
     async fn multipart(

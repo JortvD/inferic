@@ -235,6 +235,15 @@ pub(crate) async fn worker_file(
         && let SlotReports::Staging(reports) = &slot.reports
     {
         reports.binary_requested();
+        let mut status = app.status.lock().unwrap();
+        if status.staging.as_ref().is_some_and(|run| {
+            matches!(
+                run.step,
+                inferic_protocol::StageStep::StartVm | inferic_protocol::StageStep::BootVm
+            )
+        }) {
+            status.staging_step(inferic_protocol::StageStep::ConnectWorker, None);
+        }
     }
     Ok((response_headers, bytes).into_response())
 }
@@ -581,7 +590,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             record_spot(app.store.worker_phase(id, update));
                         }
                         Report::StageProgress { step, transfer } if staging => {
-                            app.status.lock().unwrap().staging_step(step, transfer);
+                            let mut status = app.status.lock().unwrap();
+                            if status.staging.as_ref().is_some_and(|run| {
+                                !matches!(
+                                    run.step,
+                                    inferic_protocol::StageStep::ReleaseVm
+                                        | inferic_protocol::StageStep::Ready
+                                )
+                            }) {
+                                status.staging_step(step, transfer);
+                            }
                         }
                         Report::StageProgress { .. } => {}
                         Report::Staged { .. } => match &events {

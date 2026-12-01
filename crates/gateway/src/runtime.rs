@@ -124,11 +124,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             }
             *app.installed.lock().await = Some(cloud);
             *pending_startup = None;
-            if app.manifest.lock().unwrap().is_none() {
-                app.staging_requested.store(true, Ordering::Release);
-            } else {
-                app.installing.store(false, Ordering::Release);
-            }
+            restore_artifact_staging(app)?;
         }
     }
     let Some(cloud) = app.installed.lock().await.clone() else {
@@ -642,8 +638,27 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
     Ok(())
 }
 
+fn restore_artifact_staging(app: &Shared) -> Result<()> {
+    let artifacts_missing = app.manifest.lock().unwrap().is_none();
+    if artifacts_missing
+        && !app
+            .store
+            .get::<bool>("object_storage_setup_required")?
+            .unwrap_or(false)
+    {
+        app.staging_requested.store(true, Ordering::Release);
+    } else {
+        app.installing.store(false, Ordering::Release);
+        if artifacts_missing {
+            state(app, "object_storage_setup_required", None);
+        }
+    }
+    Ok(())
+}
+
 fn save_manifest(app: &Shared, manifest: artifacts::Manifest) -> Result<()> {
     app.store.put("manifest", &manifest)?;
+    app.store.clear("object_storage_setup_required")?;
     *app.manifest.lock().unwrap() = Some(manifest);
     Ok(())
 }
@@ -868,6 +883,28 @@ fn record_attempt(app: &Shared, project: &str, reason: String) {
 mod tests {
     use super::*;
     use crate::tests::{TestDir, app};
+
+    #[test]
+    fn resetting_artifact_setup_waits_for_operator_without_restaging() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        *app.manifest.lock().unwrap() = None;
+        app.store
+            .put("object_storage_setup_required", &true)
+            .unwrap();
+        app.installing.store(true, Ordering::Release);
+        restore_artifact_staging(&app).unwrap();
+        assert!(!app.staging_requested.load(Ordering::Acquire));
+        assert!(!app.installing.load(Ordering::Acquire));
+        assert_eq!(
+            app.status.lock().unwrap().state,
+            "object_storage_setup_required"
+        );
+
+        app.store.clear("object_storage_setup_required").unwrap();
+        restore_artifact_staging(&app).unwrap();
+        assert!(app.staging_requested.load(Ordering::Acquire));
+    }
 
     #[tokio::test]
     async fn failed_startup_keeps_the_saved_provider_setup_for_retry() {

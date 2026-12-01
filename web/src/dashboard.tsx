@@ -50,6 +50,7 @@ const labels: Record<string, string> = {
   waiting_for_vm_stop: "Waiting for previous VM to stop",
   ready: "Worker ready",
   staging: "Staging artifacts",
+  object_storage_setup_required: "Object Storage setup required",
   cleaning_up: "Releasing worker",
   install_failed: "Setup failed",
   paused: "Paused",
@@ -149,6 +150,7 @@ export function Dashboard() {
     {(!status.artifact_ready || worker.staging) && <NebiusSetup
       busy={status.installing} configured={status.configured} bucketProject={status.bucket_project}
       artifactReady={status.artifact_ready} staging={worker.staging} detail={worker.detail}
+      storageSetupRequired={worker.state === "object_storage_setup_required"}
       gateway={status.gateway} refresh={refresh}
     />}
     <Card title="Worker settings">

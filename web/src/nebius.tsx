@@ -41,11 +41,12 @@ function downloadPublicKey(contents: string) {
   window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
 
-export function NebiusSetup({ busy, configured, bucketProject, artifactReady, staging, detail, gateway, refresh }: {
+export function NebiusSetup({ busy, configured, bucketProject, artifactReady, storageSetupRequired, staging, detail, gateway, refresh }: {
   busy: boolean;
   configured: boolean;
   bucketProject: string | null;
   artifactReady: boolean;
+  storageSetupRequired: boolean;
   staging: StagingStatus | null;
   detail: string | null;
   gateway: string;
@@ -210,7 +211,7 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
 
   const storageProject = discovery?.projects.find(project => project.id === bucket);
   const projectLabel = storageProject ? [(storageProject.name || storageProject.id), storageProject.region].join(" · ") : bucket;
-  const stagingFailed = !busy && configured && !artifactReady;
+  const canStartStaging = !busy && configured && !artifactReady;
 
   return <Card title="Set up Nebius" titleId="setup-title">
     <SetupProgress active={active} complete={artifactReady} />
@@ -330,12 +331,14 @@ export function NebiusSetup({ busy, configured, bucketProject, artifactReady, st
       </form>}
 
       {active === 4 && (artifactReady ? <>
-        <Notice tone="success">Qwen3.8-27B-FP8 and vLLM are ready in Object Storage. The next Codex request can start a worker.</Notice>
+        <Notice tone="success">The Qwen3.8-27B-FP8 model files are ready in Object Storage. The next Codex request can start a worker.</Notice>
         <a href="#response-gateway" className={link + " text-sm"}>Go to Response gateway</a>
       </> : <>
-        <ArtifactStaging staging={staging} busy={busy || working || !stagingFailed} detail={detail} />
-        {stagingFailed && <Actions>
-          <Button variant="primary" onClick={() => void retry()} disabled={working}>Retry artifact staging</Button>
+        {storageSetupRequired && !busy
+          ? <Notice>Nebius is connected. Start Object Storage setup to prepare the bucket and stage the model files.</Notice>
+          : <ArtifactStaging staging={staging} busy={busy || working || !canStartStaging} detail={detail} />}
+        {canStartStaging && <Actions>
+          <Button variant="primary" onClick={() => void retry()} disabled={working}>{storageSetupRequired ? "Set up Object Storage" : "Retry artifact staging"}</Button>
           <Button onClick={() => { setEditing(true); goTo(1); }} disabled={working}>Change credentials or price limit</Button>
         </Actions>}
       </>)}

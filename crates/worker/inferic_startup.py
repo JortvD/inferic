@@ -56,3 +56,50 @@ def wait_for_weights():
             if time.monotonic() >= deadline:
                 raise TimeoutError("Inferic timed out waiting for verified model weights")
             time.sleep(0.1)
+
+
+def measured_profile(function):
+    """Publish an allowlisted snapshot after graph and attention resolution."""
+    @wraps(function)
+    def run(worker, *args, **kwargs):
+        result = function(worker, *args, **kwargs)
+        try:
+            emit_profile(worker)
+        except (AttributeError, OSError, TypeError, ValueError):
+            print("INFERIC_PROFILE {}", flush=True)
+        return result
+
+    return run
+
+
+
+def emit_profile(worker):
+    runner = worker.model_runner
+    config = worker.vllm_config
+    manager = getattr(runner, "cudagraph_manager", None)
+    groups = getattr(runner, "attn_groups", ())
+    graph_mode = config.compilation_config.cudagraph_mode
+    spec = getattr(runner, "speculative_config", None)
+    payload = {
+        "graph_mode": getattr(graph_mode, "name", None),
+        "capture_token_counts": sorted(manager.captured_token_counts()) if manager else [],
+        "attention_backends": sorted({group.backend.__name__
+                                      for groups_per_cache in (groups or ())
+                                      for group in groups_per_cache}),
+        "kv_dtype": config.cache_config.cache_dtype,
+        "kv_bytes": config.cache_config.kv_cache_memory_bytes,
+        "kv_blocks": getattr(getattr(runner, "kv_cache_config", None), "num_blocks", None),
+        "prefill_budget": config.scheduler_config.max_num_batched_tokens,
+        "mtp_depth": getattr(spec, "num_speculative_tokens", 0),
+        "speculation_method": getattr(spec, "method", None),
+        "adaptive_verification": getattr(runner, "adaptive_verification", None) is not None,
+        "handoff_connector": getattr(config.kv_transfer_config, "kv_connector", None),
+    }
+    data = json.dumps(payload, separators=(",", ":"))
+    print("INFERIC_PROFILE " + data, flush=True)
+    directory = Path("/inferic-profile")
+    if directory.is_dir():
+        path = directory / "resolved.json"
+        pending = directory / "resolved.partial"
+        pending.write_text(data)
+        pending.replace(path)

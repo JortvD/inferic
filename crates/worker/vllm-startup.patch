@@ -4,7 +4,7 @@
  from torch.distributed import ReduceOp
 
  import vllm.envs as envs
-+from inferic_startup import phase, timed
++from inferic_startup import measured_profile, phase, timed
  from vllm.config import (
      CUDAGraphMode,
      VllmConfig,
@@ -34,15 +34,16 @@
              # If the connector provides a custom memory pool (e.g. Mooncake
              # NVLink/BAREX), use it for KV cache allocation; otherwise fall
              # back to the standard CuMem pool.
-@@ -1014,6 +1018,7 @@
+@@ -1014,6 +1018,8 @@
              self.model_runner.profile_adaptive_verification()
 
      @instrument(span_name="Warmup (GPU)")
++    @measured_profile
 +    @timed("warmup")
      def compile_or_warm_up_model(self) -> CompilationTimes:
          # Warmup forwards record expert load like real ones.
          with self.model_runner.eplb.suppress():
-@@ -1099,7 +1104,7 @@
+@@ -1099,7 +1105,7 @@
 
          cuda_graph_memory_bytes = 0
          if not self.model_config.enforce_eager:

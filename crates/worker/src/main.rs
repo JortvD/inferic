@@ -152,7 +152,7 @@ async fn service(
         }
     };
     let cache = gpu_checkpoint::prepare(root).await?;
-    let (docker, gpu_checkpoint, weights_to_reclaim) =
+    let (engine, weights_to_reclaim) =
         engine::start(&config, &storage, reports, root, manifest, &urls).await?;
     tracing::info!(context = config.context, "worker is ready for inference");
     reports
@@ -169,15 +169,15 @@ async fn service(
         storage: checkpoint::Storage::new(&config, owner)?,
         reports: reports.clone(),
         client,
-        cache: gpu_checkpoint.then_some(cache),
+        cache: engine.baseline.gpu_checkpoint.then_some(cache),
         importing: Arc::default(),
         finished: Arc::default(),
     };
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
-    let engine_exit = engine::wait_for_exit(&docker);
-    let reclaim = engine::reclaim(&docker, reports, root, weights_to_reclaim);
+    let engine_exit = engine::wait_for_exit(&engine.docker);
+    let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
     tokio::pin!(engine_exit, reclaim);
     let mut reclaim_pending = true;
     loop {

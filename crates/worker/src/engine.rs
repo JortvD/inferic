@@ -1,3 +1,5 @@
+pub(crate) mod fastokens;
+pub(crate) mod profile;
 mod startup;
 mod weights;
 
@@ -13,23 +15,20 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
+use profile::EngineProfile;
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
     collections::BTreeMap,
-    path::Path,
+    path::{Path, PathBuf},
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, oneshot};
 
 const PORT: u16 = 18765;
-const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
-const ENGINE_NAME: &str = "inferic-engine";
-const FAST_COMPILATION: &str = r#"{"mode":"NONE","cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
-const COMPILED: &str =
-    r#"{"cudagraph_mode":"FULL_DECODE_ONLY","decode_cudagraph_capture_request_sizes":[1,2,4]}"#;
+pub(crate) const ENGINE_NAME: &str = "inferic-engine";
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
 pub fn responses_url() -> String {
@@ -220,6 +219,102 @@ async fn restore_model(
     Ok(())
 }
 
+pub struct Engine {
+    pub docker: EngineDocker,
+    pub baseline: EngineProfile,
+    pub root: PathBuf,
+    pub patch_mounts: Vec<String>,
+    files: Vec<Artifact>,
+}
+
+impl Engine {
+    pub async fn verify_weights(
+        &self,
+        storage: &Storage,
+        reports: &mpsc::Sender<Report>,
+    ) -> Result<usize> {
+        let missing = stream::iter(&self.files)
+            .map(|file| async move {
+                let path = self.root.join(&file.path);
+                let digest = file.sha256.clone();
+                let valid = tokio::task::spawn_blocking(move || -> Result<bool> {
+                    use sha2::{Digest, Sha256};
+                    let mut input = std::fs::File::open(path)?;
+                    let mut hash = Sha256::new();
+                    std::io::copy(&mut input, &mut hash)?;
+                    Ok(hex::encode(hash.finalize()) == digest)
+                })
+                .await?
+                .unwrap_or(false);
+                Ok::<_, anyhow::Error>((file, valid))
+            })
+            .buffered(4)
+            .try_filter_map(|(file, valid)| async move { Ok((!valid).then_some(file)) })
+            .try_collect::<Vec<_>>()
+            .await?;
+        if !missing.is_empty() {
+            restore_model(
+                &missing,
+                storage,
+                reports,
+                &self.root,
+                &BTreeMap::new(),
+                self.baseline.model_in_ram,
+                false,
+            )
+            .await?;
+        }
+        Ok(missing.len())
+    }
+
+    pub async fn restart(
+        &self,
+        config: &Config,
+        profile: EngineProfile,
+        reports: &mpsc::Sender<Report>,
+        client: &Client,
+    ) -> Result<()> {
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let phase = Phase::start(
+            reports,
+            "benchmark_engine",
+            "Restart benchmark engine",
+            None,
+            None,
+        )
+        .await;
+        let mut startup = startup::Startup::new(reports, "benchmark_engine", &phase);
+        let result = tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), async {
+            if let Err(error) = self.docker.output(["rm", "-f", ENGINE_NAME]).await
+                && !error.to_string().contains("No such container")
+            {
+                return Err(error);
+            }
+            let ready = start_engine(
+                &self.docker,
+                config.context,
+                &self.root,
+                &self.patch_mounts,
+                &config.image,
+                client,
+                deadline,
+                profile,
+                &mut startup,
+            )
+            .await?;
+            startup.finish(ready, true).await;
+            readiness_checks(reports, "benchmark_engine", client).await
+        })
+        .await
+        .context("benchmark engine startup safety timeout")?;
+        match &result {
+            Ok(()) => phase.done(None, None).await,
+            Err(error) => phase.failed(error).await,
+        }
+        result
+    }
+}
+
 pub async fn start(
     config: &Config,
     storage: &Storage,
@@ -227,7 +322,7 @@ pub async fn start(
     root: &Path,
     manifest: Manifest,
     urls: &BTreeMap<String, String>,
-) -> Result<(EngineDocker, bool, Vec<Artifact>)> {
+) -> Result<(Engine, Vec<Artifact>)> {
     let planning = Phase::start(
         reports,
         "storage",
@@ -356,7 +451,7 @@ pub async fn start(
     } else {
         tokio::try_join!(&mut model, inference).map(|((), checkpoint)| checkpoint)
     };
-    let gpu_checkpoint = match started {
+    let baseline = match started {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
             let _ = tokio::time::timeout(
@@ -370,12 +465,22 @@ pub async fn start(
     if docker.in_ram() {
         tracing::info!("keeping vLLM image layers in tmpfs while its container is running");
     }
-    let reclaim = if plan.model_in_ram {
-        files.into_iter().cloned().collect()
+    let files: Vec<_> = files.into_iter().cloned().collect();
+    let reclaim = if baseline.model_in_ram {
+        files.clone()
     } else {
         Vec::new()
     };
-    Ok((docker, gpu_checkpoint, reclaim))
+    Ok((
+        Engine {
+            docker,
+            baseline,
+            files,
+            root: root.to_path_buf(),
+            patch_mounts,
+        },
+        reclaim,
+    ))
 }
 
 async fn start_profiles(
@@ -385,7 +490,7 @@ async fn start_profiles(
     root: &Path,
     patch_mounts: &[String],
     model_in_ram: bool,
-) -> Result<bool> {
+) -> Result<EngineProfile> {
     let client = super::client(false)?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(300);
@@ -411,7 +516,7 @@ async fn start_profiles(
     ]
     .into_iter()
     .peekable();
-    let gpu_checkpoint =
+    let selected =
         loop {
             let (key, title, fast, gpu_checkpoint) =
                 profiles.next().expect("at least one engine profile");
@@ -427,11 +532,7 @@ async fn start_profiles(
             None,
         )
         .await;
-            let profile = EngineProfile {
-                fast,
-                model_in_ram,
-                gpu_checkpoint,
-            };
+            let profile = EngineProfile::serving(fast, model_in_ram, gpu_checkpoint);
             let mut milestones = startup::Startup::new(reports, key, &phase);
             let result = start_engine(
                 docker,
@@ -466,7 +567,7 @@ async fn start_profiles(
                             None,
                         )
                         .await;
-                    break gpu_checkpoint;
+                    break profile;
                 }
                 Err(error) => {
                     let error = engine_error(docker, error).await;
@@ -486,7 +587,7 @@ Trying the next startup profile."
                 }
             }
         };
-    Ok(gpu_checkpoint)
+    Ok(selected)
 }
 
 pub async fn reclaim(
@@ -584,12 +685,6 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
     }
 }
 
-struct EngineProfile {
-    fast: bool,
-    model_in_ram: bool,
-    gpu_checkpoint: bool,
-}
-
 async fn start_engine(
     docker: &EngineDocker,
     context: u32,
@@ -601,11 +696,9 @@ async fn start_engine(
     profile: EngineProfile,
     startup: &mut startup::Startup<'_>,
 ) -> Result<u64> {
-    let EngineProfile {
-        fast,
-        model_in_ram,
-        gpu_checkpoint,
-    } = profile;
+    let fast = profile.skip_mm_profiling;
+    let model_in_ram = profile.model_in_ram;
+    let gpu_checkpoint = profile.gpu_checkpoint;
     let volume = format!("{}:/model:ro", path(&root.join("model"))?);
     let cache = format!(
         "{}:{}",
@@ -618,7 +711,16 @@ async fn start_engine(
         weights::MOUNT
     );
     let context_limit = context.to_string();
-    let cache_bytes = KV_CACHE_BYTES.to_string();
+    let profile_flags = profile.flags();
+    let evidence = root.join("engine-profile");
+    tokio::fs::create_dir_all(&evidence).await?;
+    match tokio::fs::remove_file(evidence.join("resolved.json")).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let evidence_mount = format!("{}:/inferic-profile", path(&evidence)?);
+    let fastokens_mount = format!("{}:/inferic-fastokens:ro", path(&root.join("fastokens"))?);
     let port = PORT.to_string();
     let mut args = vec![
         "run",
@@ -645,9 +747,18 @@ async fn start_engine(
         &cache,
         "-v",
         &weight_barrier,
+        "-v",
+        &evidence_mount,
         "-e",
-        "PYTHONPATH=/inferic-startup:/inferic-kv",
+        if profile.fastokens {
+            "PYTHONPATH=/inferic-fastokens:/inferic-startup:/inferic-kv"
+        } else {
+            "PYTHONPATH=/inferic-startup:/inferic-kv"
+        },
     ];
+    if profile.fastokens {
+        args.extend(["-e", "VLLM_USE_FASTOKENS=1", "-v", &fastokens_mount]);
+    }
     for mount in patch_mounts {
         args.extend(["-v", mount]);
     }
@@ -673,8 +784,6 @@ async fn start_engine(
         } else {
             "lazy"
         },
-        "--kv-cache-memory-bytes",
-        &cache_bytes,
         "--max-num-seqs",
         "4",
         "--reasoning-parser",
@@ -682,22 +791,13 @@ async fn start_engine(
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "qwen3_coder",
-        "--gdn-prefill-backend",
-        "triton",
-        "--kernel-config",
-        if fast {
-            r#"{"enable_jit_warmup":false,"enable_flashinfer_autotune":false}"#
-        } else {
-            r#"{"enable_jit_warmup":false}"#
-        },
-        "--max-num-batched-tokens",
-        "4096",
         "--enable-chunked-prefill",
-        "--compilation-config",
-        if fast { FAST_COMPILATION } else { COMPILED },
+        "--cudagraph-metrics",
+        "--no-enable-log-requests",
         "--limit-mm-per-prompt",
         r#"{"image":4,"video":0,"audio":0}"#,
     ]);
+    args.extend(profile_flags.iter().map(String::as_str));
     if parallel_weights {
         args.extend([
             "--model-loader-extra-config",

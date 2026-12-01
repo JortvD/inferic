@@ -300,6 +300,14 @@ pub enum Report {
         id: Uuid,
         object: CheckpointObject,
     },
+    CheckpointUsage {
+        event: Uuid,
+        id: Uuid,
+        key: String,
+        write: bool,
+        bytes: usize,
+        stored: bool,
+    },
     BatchSaved {
         id: Uuid,
         batch: CheckpointBatch,

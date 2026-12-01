@@ -187,7 +187,9 @@ pub(crate) async fn guard(
         let public = matches!(path, "/api/auth/login" | "/api/auth/signup");
         let account_route = matches!(path, "/api/auth/session" | "/api/auth/logout" | "/api/keys")
             || path.starts_with("/api/keys/")
-            || (safe && (path == "/api/requests" || path.starts_with("/api/requests/")));
+            || (safe
+                && (matches!(path, "/api/requests" | "/api/costs")
+                    || path.starts_with("/api/requests/")));
         let mut principal = listener.auth.session(request.headers(), listener.secure);
         if let Some(Principal::User(username)) = &principal {
             match listener.app.store.account_enabled(username) {

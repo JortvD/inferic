@@ -39,17 +39,41 @@ pub struct Storage {
     token: String,
     pub attempt: Uuid,
     owner: Uuid,
+    reports: Option<mpsc::Sender<Report>>,
 }
 
 impl Storage {
-    pub fn new(config: &super::Config, owner: Uuid) -> Result<Self> {
+    pub fn new(config: &super::Config, owner: Uuid, reports: mpsc::Sender<Report>) -> Result<Self> {
         Ok(Self {
             client: super::client(false)?,
             signer: format!("{}/worker/{}/checkpoint", config.origin, config.id),
             token: config.token.clone(),
             attempt: config.id,
             owner,
+            reports: Some(reports),
         })
+    }
+
+    async fn report_usage(
+        &self,
+        id: Uuid,
+        object: &CheckpointObject,
+        write: bool,
+        bytes: usize,
+        stored: bool,
+    ) {
+        if let Some(reports) = &self.reports {
+            let _ = reports
+                .send(Report::CheckpointUsage {
+                    event: Uuid::new_v4(),
+                    id,
+                    key: object.key.clone(),
+                    write,
+                    bytes,
+                    stored,
+                })
+                .await;
+        }
     }
 
     async fn url(&self, request: Uuid, object: &CheckpointObject, write: bool) -> Result<String> {
@@ -116,6 +140,9 @@ impl Storage {
                 .send()
                 .await
                 .map_err(reqwest::Error::without_url)?;
+            let stored = response.status().is_success();
+            self.report_usage(id, &object, true, bytes.len(), stored)
+                .await;
             if response.status() != reqwest::StatusCode::PRECONDITION_FAILED {
                 response
                     .error_for_status()
@@ -134,12 +161,16 @@ impl Storage {
     pub async fn get_bytes(&self, id: Uuid, object: &CheckpointObject) -> Result<Vec<u8>> {
         retry(OPERATION_BUDGET, || async {
             let url = self.url(id, object, false).await?;
-            let mut response = self
+            let response = self
                 .client
                 .get(url)
                 .send()
                 .await
-                .map_err(reqwest::Error::without_url)?
+                .map_err(reqwest::Error::without_url)?;
+            if !response.status().is_success() {
+                self.report_usage(id, object, false, 0, false).await;
+            }
+            let mut response = response
                 .error_for_status()
                 .map_err(reqwest::Error::without_url)?;
             let mut bytes = Vec::new();
@@ -154,6 +185,8 @@ impl Storage {
                 );
                 bytes.extend_from_slice(&chunk);
             }
+            self.report_usage(id, object, false, bytes.len(), false)
+                .await;
             ensure!(
                 bytes.len() == object.bytes && hex::encode(Sha256::digest(&bytes)) == object.sha256,
                 "checkpoint checksum mismatch"
@@ -445,6 +478,7 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
         let storage = Storage {
+            reports: None,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),
@@ -554,6 +588,7 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
         let storage = Storage {
+            reports: None,
             client: reqwest::Client::builder().no_proxy().build().unwrap(),
             signer: format!("http://{address}/sign"),
             token: "fixture".into(),

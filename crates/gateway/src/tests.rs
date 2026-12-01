@@ -444,6 +444,17 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         assert_eq!(page["requests"][0]["api_key_name"], key_name);
         assert_eq!(page["requests"].as_array().unwrap().len(), 1);
     }
+    app.store.end(alice_request, "Completed", 1).unwrap();
+    app.store.end(bob_request, "Completed", 1).unwrap();
+    let (status, costs, _) = call(&router, origin, "/api/costs", Some(&users[0]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(costs["inference"]["completed"], 1);
+    assert!(costs["rates"].is_null());
+    assert_eq!(costs["keys"].as_object().unwrap().len(), 1);
+    assert!(costs["keys"][bob_key.id.to_string()].is_null());
+    assert_eq!(costs["turns"][alice_request.to_string()]["completed"], 1);
+    assert_eq!(call(&router, origin, "/api/costs/rates", Some(&users[0]), Some(json!({}))).await.0,
+        StatusCode::FORBIDDEN);
     let timeline_path = format!("/api/requests/{alice_request}/timeline");
     let (status, timeline, _) = call(&router, origin, &timeline_path, Some(&users[0]), None).await;
     assert_eq!(status, StatusCode::OK);

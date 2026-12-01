@@ -92,6 +92,8 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/keys/{id}", post(edit_api_key))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
         .route("/api/requests", get(request_history))
+        .route("/api/costs", get(costs))
+        .route("/api/costs/rates", post(save_cost_rates))
         .route("/api/requests/{id}/timeline", get(request_timeline))
         .route("/api/metrics", get(metrics::history))
         .route("/api/install", post(install))
@@ -453,6 +455,46 @@ async fn request_history(
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(page),
     ))
+}
+
+#[derive(Deserialize)]
+struct CostQuery {
+    days: Option<u8>,
+}
+
+async fn costs(
+    State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
+    Query(query): Query<CostQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    let days = query.days.unwrap_or(7);
+    if !(1..=90).contains(&days) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Choose a period between 1 and 90 days.",
+        ));
+    }
+    let report =
+        tokio::task::spawn_blocking(move || app.store.cost_report(days, principal.owner()))
+            .await
+            .map_err(|error| internal(error.into()))?
+            .map_err(internal)?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(report),
+    ))
+}
+
+async fn save_cost_rates(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(rates): Json<store::costs::Rates>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    app.store
+        .put(store::costs::SETTING, &rates)
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn request_timeline(

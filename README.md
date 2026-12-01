@@ -33,6 +33,8 @@ The run page links to the summary JSON, comparison CSV, and gzip-compressed JSON
 
 Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Open **API keys**, generate a key for Codex, and copy it when it appears. Export it as `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
 
+Configure optional rates under **Settings → Worker → Cloud cost rates**. The cost dashboard combines recorded spot GPU time, boot disk time and checkpoint storage activity. It shares idle and unsuccessful work across completed turns for each UTC day, and keeps benchmark spend separate. Totals list missing rates and provider-side usage that the gateway has not measured.
+
 Generate a separate named key for each person or client. Each key can have an expiry, be replaced, or be revoked. The dashboard shows accepted requests, completed and failed requests, output tokens, and when each key was last used for inference. The gateway stores only key hashes and display prefixes. Revocation rejects new requests immediately and allows accepted requests to finish.
 
 When upgrading from the environment-configured key, generate a new key in the dashboard and update each client. The old gateway environment key is no longer accepted.

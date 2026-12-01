@@ -250,6 +250,7 @@ struct Attempt {
     id: Uuid,
     frames: mpsc::UnboundedReceiver<WorkerEvent>,
     finished: bool,
+    number: u32,
 }
 
 impl Attempt {
@@ -259,6 +260,7 @@ impl Attempt {
         id: Uuid,
         request: Option<Arc<Value>>,
         journal: &Journal<'_>,
+        number: u32,
     ) -> Option<Self> {
         let (sender, frames) = mpsc::unbounded_channel();
         {
@@ -276,6 +278,7 @@ impl Attempt {
             id,
             frames,
             finished: false,
+            number,
         };
         attempt
             .worker
@@ -289,12 +292,19 @@ impl Attempt {
                 gpu: journal.gpu.as_deref().cloned(),
             })
             .ok()?;
+        crate::app::record_spot(app.store.cost_attempt(attempt.worker.id, id, number, true));
         Some(attempt)
     }
 }
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        crate::app::record_spot(self.app.store.cost_attempt(
+            self.worker.id,
+            self.id,
+            self.number,
+            false,
+        ));
         self.worker.unregister(self.id);
         self.app.metrics.undispatched();
         if let Some(state) = self.app.checkpoint_keys.lock().unwrap().get_mut(&self.id)
@@ -391,7 +401,9 @@ async fn stream(
         previous_worker = Some(worker.id);
         attempt_number += 1;
         let worker_id = worker.id;
-        let Some(mut attempt) = Attempt::open(app, worker, id, request.clone(), &journal) else {
+        let Some(mut attempt) =
+            Attempt::open(app, worker, id, request.clone(), &journal, attempt_number)
+        else {
             app.store.record_timeline(
                 id,
                 TimelineEvent::new(TimelineKind::DispatchUnavailable)

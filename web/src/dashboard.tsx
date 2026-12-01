@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
 import { formatPrice } from "./format";
+import { CostPeriod, CostSummary, useCosts } from "./costs";
 import type { StagingStatus } from "./artifact-staging";
 import { RecentRequests } from "./recent-requests";
 import { Badge, Button, Card, DataTable, link, muted, Notice, Page } from "./ui";
@@ -180,9 +181,18 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
 export function Dashboard({ gateway, admin }: { gateway: string; admin: boolean }) {
   if (!admin) return <Page>
     <InferenceUrl gateway={gateway} />
-    <RecentRequests />
+    <DashboardCosts admin={false} />
   </Page>;
   return <AdminDashboard gateway={gateway} />;
+}
+
+function DashboardCosts({ admin }: { admin: boolean }) {
+  const [days, setDays] = useState(7);
+  const costs = useCosts(days);
+  return <>
+    <CostSummary data={costs} admin={admin} period={<CostPeriod days={days} choose={setDays} />} />
+    <RecentRequests workerLinks={admin} turnCosts={costs.report?.turns} />
+  </>;
 }
 
 function AdminDashboard({ gateway }: { gateway: string }) {
@@ -232,7 +242,7 @@ function AdminDashboard({ gateway }: { gateway: string }) {
         {draining ? "Draining requests" : current?.state === "draining" ? "Worker draining" : labels[worker.state] ?? "Connecting"}
       </Badge>} />
     </Suspense>
-    <RecentRequests workerLinks />
+    <DashboardCosts admin />
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
       {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :

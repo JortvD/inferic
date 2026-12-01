@@ -2,6 +2,7 @@ import { Fragment, useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
 import { Badge, Button, Card, DataTable, Input, muted, Notice } from "./ui";
 
+import { CostValue, type Cost } from "./costs";
 import { RequestTimeline } from "./request-timeline";
 
 interface RequestTiming {
@@ -56,7 +57,7 @@ interface RequestPage { requests: RequestTiming[]; page: number; total: number; 
 const pageSize = 10;
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 
-export function RecentRequests({ workerLinks = false }: { workerLinks?: boolean }) {
+export function RecentRequests({ workerLinks = false, turnCosts }: { workerLinks?: boolean; turnCosts?: Record<string, Cost> }) {
   const [query, setQuery] = useState<{ page: number; snapshot?: number }>({ page: 1 });
   const { page, snapshot } = query;
   const [searchText, setSearchText] = useState("");
@@ -130,7 +131,7 @@ export function RecentRequests({ workerLinks = false }: { workerLinks?: boolean 
     {data?.total === 0 && <p className={muted}>{responseId ? "No request matches this response ID." : "Request timings will appear after the first response."}</p>}
     {!!data?.requests.length && <>
       <div aria-busy={changing} className={changing ? "opacity-60" : undefined}>
-        <DataTable label="Recent requests" columns={["Started", "API key", "First model token", "First useful output", "End of turn", "Last recovery", "Status"]}>
+        <DataTable label="Recent requests" columns={["Started", "API key", "First model token", "First useful output", "End of turn", "Last recovery", "Estimated cost", "Status"]}>
           {data.requests.map(request => <Fragment key={request.id}>
             <tr>
               <td className="whitespace-nowrap"><button type="button" className="underline decoration-slate-300 underline-offset-4"
@@ -145,10 +146,11 @@ export function RecentRequests({ workerLinks = false }: { workerLinks?: boolean 
               <td>{duration(request.timing?.terminal_ms)}</td>
               <td className="whitespace-nowrap">{request.recovery_ms === null ? "—" :
                 `${duration(request.recovery_ms)} · ${request.recoveries} ${request.recoveries === 1 ? "recovery" : "recoveries"}`}</td>
+              <td><CostValue value={turnCosts?.[request.id]} admin={workerLinks} /></td>
               <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
                 request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
             </tr>
-            {expanded === request.id && <tr id={`timing-${request.id}`}><td colSpan={7} className="bg-slate-50/70">
+            {expanded === request.id && <tr id={`timing-${request.id}`}><td colSpan={8} className="bg-slate-50/70">
               <RequestTimeline key={request.id} id={request.id} running={!request.outcome} workerLinks={workerLinks} />
               {request.timing && <dl className="mt-4 grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-4">
                 {timingFields.map(([label, field]) => <div key={field}>

@@ -122,6 +122,7 @@ impl Store {
             ],
         )?;
         super::readiness::start(&tx, worker_id, provider, offer)?;
+        super::costs::worker_start(&tx, &id, offer.gpu_hour_microusd)?;
         entry(
             &tx,
             &id,
@@ -151,6 +152,7 @@ impl Store {
             params![instance_id, id],
         )? > 0
         {
+            super::costs::disk_start(&tx, &id)?;
             entry(
                 &tx,
                 &id,
@@ -173,6 +175,7 @@ impl Store {
             [&id],
         )? > 0
         {
+            super::costs::gpu_start(&tx, &id)?;
             entry(
                 &tx,
                 &id,
@@ -267,6 +270,7 @@ impl Store {
             params![elapsed_ms as i64, id],
         )? > 0 {
             super::readiness::finish(&tx, &id, true)?;
+            super::costs::gpu_start(&tx, &id)?;
             entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
         }
         lifecycle(
@@ -411,6 +415,7 @@ impl Store {
                 |row| row.get::<_, bool>(0),
             )?
         {
+            super::costs::gpu_end(&tx, &id)?;
             let detail = "Nebius confirmed the VM stopped or disappeared. Boot disk and pricing policy cleanup continues.";
             entry(&tx, &id, "info", detail, None, None)?;
             lifecycle(
@@ -450,6 +455,7 @@ impl Store {
         )?;
         tx.execute("DELETE FROM worker_cleanup WHERE id=?", [&id])?;
         if finished > 0 {
+            super::costs::worker_end(&tx, &id)?;
             lifecycle(
                 &tx,
                 &id,

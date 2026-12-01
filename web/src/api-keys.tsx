@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { apiFetch, errorMessage, post } from "./api";
+import { CostPeriod, CostValue, useCosts } from "./costs";
 import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Page, PageHeading, Select } from "./ui";
 
 type Status = "active" | "expired" | "revoked";
@@ -33,6 +34,8 @@ function localDate(value: number) {
 }
 
 export function ApiKeys({ admin }: { admin: boolean }) {
+  const [days, setDays] = useState(7);
+  const costs = useCosts(days);
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [readError, setReadError] = useState("");
   const [form, setForm] = useState<Form | null>(null);
@@ -150,10 +153,12 @@ export function ApiKeys({ admin }: { admin: boolean }) {
         </Select>
       </div> : undefined}>
       {readError && <Notice tone="error">{readError}</Notice>}
+      {costs.error && <Notice tone="error">{costs.error}</Notice>}
+      <div className="mb-3"><CostPeriod days={days} choose={setDays} /></div>
       {!keys && !readError && <p className={muted}>Loading keys…</p>}
       {keys?.length === 0 && <p className={muted}>Generate a key to connect Codex or another API client.</p>}
       {!!keys?.length && visible?.length === 0 && <p className={muted}>No keys match this status.</p>}
-      {!!visible?.length && <DataTable label="API key usage" columns={["Key", ...(admin ? ["Owner"] : []), "Expiry", "Usage", "Last used", "Actions"]}>
+      {!!visible?.length && <DataTable label="API key usage" columns={["Key", ...(admin ? ["Owner"] : []), "Expiry", "Usage", "Estimated cost", "Last used", "Actions"]}>
         {visible.map(key => <tr key={key.id} className="align-top">
           <td>
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
@@ -168,6 +173,12 @@ export function ApiKeys({ admin }: { admin: boolean }) {
             <p>{count.format(key.requests)} requests</p>
             <p className="text-xs">{count.format(key.completed)} completed · {count.format(key.failed)} failed</p>
             <p className="text-xs">{count.format(key.output_tokens)} output tokens</p>
+          </td>
+          <td className="min-w-32">
+            <CostValue value={costs.report?.keys[key.id]} admin={admin} />
+            {costs.report?.keys[key.id] && <p className="mt-1 text-xs text-slate-600">
+              {costs.report.keys[key.id].completed} completed · <CostValue value={costs.report.keys[key.id]} perTurn /> per turn
+            </p>}
           </td>
           <td className="text-slate-700">{key.last_used_at === null ? "Never" : time.format(key.last_used_at * 1000)}</td>
           <td>

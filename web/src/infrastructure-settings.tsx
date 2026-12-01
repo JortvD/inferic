@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
 import { useStatus, type CapacitySettings, type WarmSchedule } from "./dashboard";
+import { CostRates } from "./costs";
 import { NebiusSetup } from "./nebius";
 import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
 
@@ -86,6 +87,7 @@ export function WorkerSettings() {
     <WarmScheduleForm schedule={status.schedule} working={working} save={settings => void act("/api/worker/schedule", settings)} />
     <CapacityForm capacity={status.capacity} working={working} save={settings => void act("/api/worker/capacity", settings)} />
     <PlacementSettings configured={status.configured} />
+    <CostRates />
   </>;
 }
 

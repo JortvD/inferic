@@ -1,5 +1,6 @@
 pub(crate) mod accounts;
 pub(crate) mod benchmarks;
+pub(crate) mod costs;
 mod keys;
 pub(crate) mod readiness;
 pub(crate) mod timelines;
@@ -109,6 +110,7 @@ impl Store {
         )?;
         upgrade.execute_batch(timelines::SCHEMA)?;
         upgrade.execute_batch(readiness::SCHEMA)?;
+        upgrade.execute_batch(costs::SCHEMA)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",
@@ -129,6 +131,7 @@ impl Store {
             [],
         )?;
         timelines::close_interrupted(&tx)?;
+        costs::recover(&tx)?;
         tx.execute(
             "UPDATE request_timings SET outcome='Gateway restarted' WHERE outcome IS NULL",
             [],
@@ -196,6 +199,7 @@ impl Store {
             "INSERT INTO request_timings(id,started,api_key_id) VALUES (?,?,?)",
             params![id.to_string(), now, key_id],
         )?;
+        costs::admit(&tx, &id.to_string(), key_id)?;
         timelines::insert(
             &tx,
             &id.to_string(),
@@ -311,6 +315,7 @@ impl Store {
             |row| row.get(0),
         ).optional()?;
         if key_id.is_some() {
+            costs::terminal(&tx, &id.to_string(), outcome == "Completed")?;
             let code = match outcome {
                 "Completed" => "completed",
                 "Incomplete" => "incomplete",

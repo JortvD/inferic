@@ -363,12 +363,24 @@ fn delete_checkpoints(app: &Shared, id: Uuid, state: CheckpointAccessState) {
             let mut results = futures::stream::iter(state.keys.clone())
                 .map(|key| {
                     let cloud = cloud.clone();
-                    async move { cloud.artifacts.delete_checkpoint(owner, id, &key).await }
+                    async move {
+                        let result = cloud.artifacts.delete_checkpoint(owner, id, &key).await;
+                        (key, result)
+                    }
                 })
                 .buffer_unordered(8);
-            while let Some(result) = results.next().await {
+            while let Some((key, result)) = results.next().await {
                 if let Err(error) = result {
                     tracing::warn!(request = %id, %error, "checkpoint cleanup failed");
+                } else {
+                    record_spot(app.store.cost_checkpoint(
+                        Uuid::new_v4(),
+                        id,
+                        &key,
+                        "delete",
+                        0,
+                        false,
+                    ));
                 }
             }
         }
@@ -584,6 +596,38 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                         }
                         Report::InputSaved { id, object } => {
                             deliver(&worker, id, WorkerEvent::InputSaved(object)).await
+                        }
+                        Report::CheckpointUsage {
+                            event,
+                            id: turn,
+                            key,
+                            write,
+                            bytes,
+                            stored,
+                        } => {
+                            let allowed = {
+                                let registry = app.checkpoint_keys.lock().unwrap();
+                                registry.get(&turn).is_some_and(|request| {
+                                    request.worker == Some(id)
+                                        && (request.keys.contains(&key)
+                                            || (!write
+                                                && request.snapshots.iter().any(|snapshot| {
+                                                    registry.get(snapshot).is_some_and(|cache| {
+                                                        cache.keys.contains(&key)
+                                                    })
+                                                })))
+                                })
+                            };
+                            if allowed && bytes <= WORKER_MESSAGE_LIMIT + 256 * 1024 {
+                                record_spot(app.store.cost_checkpoint(
+                                    event,
+                                    turn,
+                                    &key,
+                                    if write { "put" } else { "get" },
+                                    bytes,
+                                    write && stored,
+                                ));
+                            }
                         }
                         Report::BatchSaved { id, batch } => {
                             deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await

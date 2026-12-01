@@ -1851,3 +1851,101 @@ async fn ranking_round_trips_from_the_gzip_evidence_export() {
     let csv = to_bytes(csv.into_body(), 128 * 1024).await.unwrap();
     assert!(String::from_utf8_lossy(&csv).contains("1.200000"));
 }
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect() {
+    use protocol::benchmark::{Evidence, Status, Terminal};
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = public_router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut worker = LoopbackWorker::attach(&app, address).await;
+    worker.send(Report::BenchmarkAvailable).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !app
+            .ready
+            .borrow()
+            .as_ref()
+            .is_some_and(|w| w.benchmark_eligible())
+        {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        admin_router(app.clone())
+            .oneshot(benchmark_start("simple"))
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::ACCEPTED
+    );
+    let Command::BenchmarkStart { id, .. } = worker.receive().await else {
+        panic!()
+    };
+    worker.send(Report::Preempting).await;
+    assert!(matches!(
+        worker.events.recv().await,
+        Some(SlotEvent::Preempting)
+    ));
+    assert!(app.benchmark.lock().unwrap().current.is_some());
+    worker
+        .send(Report::Benchmark {
+            id,
+            event: benchmark_event(
+                1,
+                "screen",
+                Some("baseline"),
+                Evidence::Request(
+                    json!({"fixture":"completed_before_notice","sample":{"correct":true}}),
+                ),
+            ),
+        })
+        .await;
+    assert!(matches!(
+        worker.receive().await,
+        Command::BenchmarkAck { sequence: 1, .. }
+    ));
+    worker
+        .send(Report::Benchmark {
+            id,
+            event: benchmark_event(
+                2,
+                "preempting",
+                None,
+                Evidence::Terminal(Terminal {
+                    status: Status::Interrupted,
+                    restored: false,
+                    reason: Some("Provider preemption".into()),
+                }),
+            ),
+        })
+        .await;
+    assert!(matches!(
+        worker.receive().await,
+        Command::BenchmarkAck { sequence: 2, .. }
+    ));
+    worker.send(Report::Handoff { gpu: None }).await;
+    assert!(matches!(
+        worker.events.recv().await,
+        Some(SlotEvent::Handoff(false))
+    ));
+    let row = serde_json::to_value(app.store.benchmark_run(id).unwrap().unwrap()).unwrap();
+    assert_eq!(row["status"], "interrupted");
+    assert_eq!(row["last_ack"], 2);
+    assert_eq!(row["reason"], "Provider preemption");
+    assert!(app.benchmark.lock().unwrap().current.is_none());
+    assert_eq!(
+        app.store
+            .benchmark_records(id, 0, 20, Some("request"))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(app.store.timings(1, None).unwrap().total, 0);
+    server.abort();
+}

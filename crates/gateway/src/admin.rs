@@ -92,6 +92,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/keys/{id}", post(edit_api_key))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
         .route("/api/requests", get(request_history))
+        .route("/api/requests/{id}/timeline", get(request_timeline))
         .route("/api/metrics", get(metrics::history))
         .route("/api/install", post(install))
         .route("/api/install/projects", post(discover_projects))
@@ -409,6 +410,7 @@ async fn revoke_api_key(
 
 #[derive(Deserialize)]
 struct RequestQuery {
+    response_id: Option<String>,
     page: Option<u32>,
     snapshot: Option<i64>,
 }
@@ -418,13 +420,42 @@ async fn request_history(
     Extension(principal): Extension<Principal>,
     Query(query): Query<RequestQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    let id = query
+        .response_id
+        .as_deref()
+        .map(|id| {
+            store::timelines::parse_response_id(id)
+                .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid response ID."))
+        })
+        .transpose()?;
     let page = app
         .store
-        .timings(query.page.unwrap_or(1), query.snapshot, principal.owner())
+        .find_timings(
+            query.page.unwrap_or(1),
+            query.snapshot,
+            principal.owner(),
+            id,
+        )
         .map_err(internal)?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(page),
+    ))
+}
+
+async fn request_timeline(
+    State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
+    Path(id): Path<Uuid>,
+) -> Result<impl IntoResponse, ApiError> {
+    let timeline = app
+        .store
+        .request_timeline(id, principal.owner())
+        .map_err(internal)?
+        .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "Request not found."))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(timeline),
     ))
 }
 
@@ -608,10 +639,14 @@ async fn save_capacity(
     State(app): State<Shared>,
     Json(settings): Json<CapacitySettings>,
 ) -> Result<StatusCode, ApiError> {
-    settings.validate().map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    settings
+        .validate()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     let _admission = app.benchmark.lock().unwrap();
     let mut capacity = app.capacity.lock().unwrap();
-    app.store.put(capacity::SETTING, &settings).map_err(internal)?;
+    app.store
+        .put(capacity::SETTING, &settings)
+        .map_err(internal)?;
     app.active.resize(settings.active_requests);
     app.admission.resize(settings.total_requests);
     *capacity = settings;

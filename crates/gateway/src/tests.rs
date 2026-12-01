@@ -32,7 +32,7 @@ use uuid::Uuid;
 
 const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
-pub(super) struct TestDir(std::path::PathBuf);
+pub(super) struct TestDir(pub(super) std::path::PathBuf);
 
 impl TestDir {
     pub(super) fn new() -> Self {
@@ -443,6 +443,17 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         assert_eq!(page["requests"][0]["api_key_name"], key_name);
         assert_eq!(page["requests"].as_array().unwrap().len(), 1);
     }
+    let timeline_path = format!("/api/requests/{alice_request}/timeline");
+    let (status, timeline, _) = call(&router, origin, &timeline_path, Some(&users[0]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(timeline["entries"][0]["kind"], "admitted");
+    assert_eq!(
+        call(&router, origin, &timeline_path, Some(&users[1]), None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    let lookup = format!("/api/requests?response_id={}", store::timelines::response_id(alice_request));
+    assert_eq!(call(&router, origin, &lookup, Some(&users[0]), None).await.1["total"], 1);
+    assert_eq!(call(&router, origin, &lookup, Some(&users[1]), None).await.1["total"], 0);
     let (_, page, _) = call(&router, origin, "/api/requests", Some(&admin), None).await;
     assert_eq!(page["total"], 3);
     assert_eq!(call(&router, origin, "/api/requests", None, None).await.0, StatusCode::UNAUTHORIZED);
@@ -990,6 +1001,7 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     let (first, mut first_commands) = worker(&app);
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    let response_id = response.headers()["inferic-response-id"].to_str().unwrap().to_owned();
     let mut body = response.into_body().into_data_stream();
     let Command::Infer { id, tail, .. } = receive(&mut first_commands).await else {
         panic!("expected inference");
@@ -1045,7 +1057,19 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
         visible[5]["response"]["output"][0]["call_id"]
     );
     assert_eq!(visible[0]["response"]["id"], visible[5]["response"]["id"]);
+    assert_eq!(visible[5]["response"]["id"], response_id);
     assert_eq!(visible[5]["response"]["created_at"], 42);
+    let timeline = serde_json::to_value(app.store.request_timeline(id, None).unwrap().unwrap()).unwrap();
+    let entries = timeline["entries"].as_array().unwrap();
+    let attempts = entries.iter().filter(|e| e["kind"] == "dispatched" || e["kind"] == "replaced").collect::<Vec<_>>();
+    assert_eq!(attempts.len(), 2);
+    assert_eq!(attempts[0]["worker"], first.id.to_string());
+    assert_eq!(attempts[0]["attempt"], 1);
+    assert_eq!(attempts[1]["worker"], second.id.to_string());
+    assert_eq!(attempts[1]["attempt"], 2);
+    assert_eq!(entries.first().unwrap()["kind"], "admitted");
+    assert_eq!(entries.last().unwrap()["code"], "completed");
+    assert!(!timeline.to_string().contains("first-upstream-response"));
     assert_eq!(visible[5]["sequence_number"], 5);
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
     let rows = serde_json::to_value(app.store.timings(1, None, None).unwrap()).unwrap();

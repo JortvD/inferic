@@ -4,12 +4,13 @@ use crate::{
     http::{ApiError, api_error, internal},
     journal::Journal,
     request_timing::{RequestTiming, ms, useful},
+    store::timelines::{TimelineEvent, TimelineKind, response_id},
     worker::{Worker, WorkerEvent},
 };
 use axum::{
     Json,
     extract::{FromRequest, Request, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
     response::{
         IntoResponse, Response,
         sse::{Event, KeepAlive, Sse},
@@ -103,11 +104,16 @@ fn admit(
             .interval(Duration::from_secs(10))
             .text("inferic"),
     );
-    Ok((
+    let mut response = (
         [(axum::http::header::CACHE_CONTROL, "no-cache, no-transform")],
         stream,
     )
-        .into_response())
+        .into_response();
+    response.headers_mut().insert(
+        "inferic-response-id",
+        HeaderValue::from_str(&response_id(id)).expect("response IDs are HTTP header values"),
+    );
+    Ok(response)
 }
 
 fn authorize(headers: &HeaderMap, app: &Shared) -> Result<String, ApiError> {
@@ -370,18 +376,38 @@ async fn stream(
     timing.gateway_queue_ms = Some(ms(worker_wait_started - admitted));
     let mut ready = app.ready.subscribe();
     let mut previous_worker = None;
+    let mut last_attempt_worker = None;
+    let mut attempt_number = 0;
     let mut journal = Journal::new(id, &app.metrics);
     let mut request = Some(Arc::new(request));
     loop {
+        app.store
+            .record_timeline(id, TimelineEvent::new(TimelineKind::WaitingForWorker));
         let worker = tokio::select! {
             worker = wait_worker(&mut ready, previous_worker) => worker?,
             _ = output.closed() => return Ok("Cancelled"),
             _ = sleep_until(deadline) => return Err(timeout()),
         };
         previous_worker = Some(worker.id);
+        attempt_number += 1;
+        let worker_id = worker.id;
         let Some(mut attempt) = Attempt::open(app, worker, id, request.clone(), &journal) else {
+            app.store.record_timeline(
+                id,
+                TimelineEvent::new(TimelineKind::DispatchUnavailable)
+                    .attempt(worker_id, attempt_number)
+                    .code("worker_unavailable"),
+            );
             continue;
         };
+        let dispatch = match last_attempt_worker.replace(worker_id) {
+            None => TimelineKind::Dispatched,
+            Some(previous) if previous == worker_id => TimelineKind::Retried,
+            Some(_) => TimelineKind::Replaced,
+        };
+        let record = |kind| TimelineEvent::new(kind).attempt(worker_id, attempt_number);
+        app.store.record_timeline(id, record(dispatch));
+        let mut checkpoint_saved = false;
         timing
             .worker_wait_ms
             .get_or_insert_with(|| ms(worker_wait_started.elapsed()));
@@ -392,6 +418,10 @@ async fn stream(
                 _ = sleep_until(deadline) => return Err(timeout()),
             };
             let Some(event) = event else {
+                app.store.record_timeline(
+                    id,
+                    record(TimelineKind::Recovering).code("worker_disconnected"),
+                );
                 recovery_started.get_or_insert_with(Instant::now);
                 break;
             };
@@ -420,6 +450,10 @@ async fn stream(
                         pending.frame.events.clone()
                     };
                     if !journal.received(ordinal, pending) {
+                        app.store.record_timeline(
+                            id,
+                            record(TimelineKind::AttemptFailed).code("frame_out_of_order"),
+                        );
                         return Err("worker checkpoint frame is out of order".into());
                     }
                     events.retain(|event| {
@@ -437,10 +471,14 @@ async fn stream(
                     (events, tokens, received)
                 }
                 WorkerEvent::CacheSaved(gpu) => {
+                    app.store
+                        .record_timeline(id, record(TimelineKind::GpuCheckpointSaved));
                     journal.gpu = Some(gpu);
                     continue;
                 }
                 WorkerEvent::InputSaved(object) => {
+                    app.store
+                        .record_timeline(id, record(TimelineKind::InputSaved));
                     journal.input = Some(object);
                     request = None;
                     continue;
@@ -448,15 +486,34 @@ async fn stream(
                 WorkerEvent::BatchSaved(batch) => {
                     if !journal.saved(batch) {
                         app.metrics.checkpoint_failed();
+                        app.store.record_timeline(
+                            id,
+                            record(TimelineKind::AttemptFailed).code("checkpoint_ack_out_of_order"),
+                        );
                         return Err("worker checkpoint acknowledgement is out of order".into());
+                    }
+                    if !checkpoint_saved {
+                        app.store
+                            .record_timeline(id, record(TimelineKind::CheckpointSaved));
+                        checkpoint_saved = true;
                     }
                     continue;
                 }
                 WorkerEvent::Failed {
                     message,
                     retryable: false,
-                } => return Err(message),
+                } => {
+                    app.store.record_timeline(
+                        id,
+                        record(TimelineKind::AttemptFailed).code("request_failed"),
+                    );
+                    return Err(message);
+                }
                 WorkerEvent::Draining => {
+                    app.store.record_timeline(
+                        id,
+                        record(TimelineKind::Recovering).code("worker_draining"),
+                    );
                     recovery_started.get_or_insert_with(Instant::now);
                     break;
                 }
@@ -464,6 +521,10 @@ async fn stream(
                     retryable: true,
                     message,
                 } => {
+                    app.store.record_timeline(
+                        id,
+                        record(TimelineKind::Recovering).code("worker_retryable_failure"),
+                    );
                     app.ready.send_if_modified(|ready| {
                         if ready
                             .as_ref()
@@ -502,10 +563,16 @@ async fn stream(
                     return Ok("Cancelled");
                 };
                 if useful(event) {
+                    if timing.first_useful_output_ms.is_none() {
+                        app.store
+                            .record_timeline(id, record(TimelineKind::FirstUsefulOutput));
+                    }
                     timing
                         .first_useful_output_ms
                         .get_or_insert_with(|| ms(queued - ingress));
                     if let Some(begin) = recovery_started.take() {
+                        app.store
+                            .record_timeline(id, record(TimelineKind::Recovered));
                         timing.recovery_ms = Some(ms(queued - begin));
                         timing.recoveries += 1;
                     }
@@ -516,6 +583,8 @@ async fn stream(
                     let _ = attempt.worker.send.send(Command::Completed { id });
                     timing.complete(ingress, queued, event);
                     if let Some(begin) = recovery_started.take() {
+                        app.store
+                            .record_timeline(id, record(TimelineKind::Recovered));
                         timing.recovery_ms = Some(ms(queued - begin));
                         timing.recoveries += 1;
                     }

@@ -198,7 +198,7 @@ function AdminDashboard({ gateway }: { gateway: string }) {
         {draining ? "Draining requests" : current?.state === "draining" ? "Worker draining" : labels[worker.state] ?? "Connecting"}
       </Badge>} />
     </Suspense>
-    <RecentRequests />
+    <RecentRequests workerLinks />
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
       {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :

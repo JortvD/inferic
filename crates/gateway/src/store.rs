@@ -1,6 +1,7 @@
 pub(crate) mod accounts;
 pub(crate) mod benchmarks;
 mod keys;
+pub(crate) mod timelines;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
 
@@ -105,6 +106,7 @@ impl Store {
                 id TEXT PRIMARY KEY REFERENCES request_timings(id), numeric_json TEXT NOT NULL
             );",
         )?;
+        upgrade.execute_batch(timelines::SCHEMA)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",
@@ -124,6 +126,7 @@ impl Store {
              WHERE api_keys.id=pending.api_key_id",
             [],
         )?;
+        timelines::close_interrupted(&tx)?;
         tx.execute(
             "UPDATE request_timings SET outcome='Gateway restarted' WHERE outcome IS NULL",
             [],
@@ -191,11 +194,33 @@ impl Store {
             "INSERT INTO request_timings(id,started,api_key_id) VALUES (?,?,?)",
             params![id.to_string(), now, key_id],
         )?;
+        timelines::insert(
+            &tx,
+            &id.to_string(),
+            timelines::utc_ms(),
+            timelines::TimelineEvent::new(timelines::TimelineKind::Admitted),
+        )?;
         tx.commit()?;
         Ok(true)
     }
 
-    pub fn timings(&self, page: u32, snapshot: Option<i64>, owner: Option<&str>) -> Result<RequestPage> {
+    #[cfg(test)]
+    pub fn timings(
+        &self,
+        page: u32,
+        snapshot: Option<i64>,
+        owner: Option<&str>,
+    ) -> Result<RequestPage> {
+        self.find_timings(page, snapshot, owner, None)
+    }
+
+    pub fn find_timings(
+        &self,
+        page: u32,
+        snapshot: Option<i64>,
+        owner: Option<&str>,
+        id: Option<Uuid>,
+    ) -> Result<RequestPage> {
         const PAGE_SIZE: u32 = 10;
         let db = self.0.lock().unwrap();
         let scope = if owner.is_some() {
@@ -210,8 +235,8 @@ impl Store {
         )?;
         let snapshot = snapshot.unwrap_or(newest).clamp(0, newest);
         let total: u32 = db.query_row(
-            &format!("SELECT count(*) FROM request_timings r WHERE ({scope}) AND r.rowid<=?2"),
-            params![owner, snapshot],
+            &format!("SELECT count(*) FROM request_timings r WHERE ({scope}) AND r.rowid<=?2 AND (?3 IS NULL OR r.id=?3)"),
+            params![owner, snapshot, id.map(|id| id.to_string())],
             |row| row.get(0),
         )?;
         let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
@@ -219,12 +244,18 @@ impl Store {
             &format!("SELECT r.id, r.started, first_output_ms, recovery_ms, recoveries, outcome, numeric_json, k.name
              FROM request_timings r LEFT JOIN request_telemetry t ON t.id=r.id
              LEFT JOIN api_keys k ON k.id=r.api_key_id
-             WHERE ({scope}) AND r.rowid<=?2
+             WHERE ({scope}) AND r.rowid<=?2 AND (?5 IS NULL OR r.id=?5)
              ORDER BY r.started DESC, r.rowid DESC LIMIT ?3 OFFSET ?4"),
         )?;
         let requests = query
             .query_map(
-                params![owner, snapshot, PAGE_SIZE, (page - 1) * PAGE_SIZE],
+                params![
+                    owner,
+                    snapshot,
+                    PAGE_SIZE,
+                    (page - 1) * PAGE_SIZE,
+                    id.map(|id| id.to_string())
+                ],
                 |row| {
                     Ok(RequestTiming {
                         id: row.get(0)?,
@@ -277,6 +308,20 @@ impl Store {
             params![outcome, id.to_string()],
             |row| row.get(0),
         ).optional()?;
+        if key_id.is_some() {
+            let code = match outcome {
+                "Completed" => "completed",
+                "Incomplete" => "incomplete",
+                "Cancelled" => "client_cancelled",
+                _ => "inference_failed",
+            };
+            timelines::insert(
+                &tx,
+                &id.to_string(),
+                timelines::utc_ms(),
+                timelines::TimelineEvent::new(timelines::TimelineKind::Terminal).code(code),
+            )?;
+        }
         if key_id.is_some()
             && let Some(timing) = timing
         {

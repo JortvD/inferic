@@ -1,6 +1,8 @@
 import { Fragment, useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
-import { Badge, Button, Card, DataTable, muted, Notice } from "./ui";
+import { Badge, Button, Card, DataTable, Input, muted, Notice } from "./ui";
+
+import { RequestTimeline } from "./request-timeline";
 
 interface RequestTiming {
   id: string;
@@ -54,9 +56,12 @@ interface RequestPage { requests: RequestTiming[]; page: number; total: number; 
 const pageSize = 10;
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 
-export function RecentRequests() {
+export function RecentRequests({ workerLinks = false }: { workerLinks?: boolean }) {
   const [query, setQuery] = useState<{ page: number; snapshot?: number }>({ page: 1 });
   const { page, snapshot } = query;
+  const [searchText, setSearchText] = useState("");
+  const [responseId, setResponseId] = useState("");
+  const [searchError, setSearchError] = useState("");
   const [data, setData] = useState<RequestPage | null>(null);
   const [error, setError] = useState("");
   const [expanded, setExpanded] = useState<string | null>(null);
@@ -64,17 +69,20 @@ export function RecentRequests() {
   useEffect(() => {
     const controller = new AbortController();
     let loading = false;
+    let opening = true;
     async function refresh() {
       if (loading) return;
       loading = true;
       try {
         const params = new URLSearchParams({ page: String(page) });
+        if (responseId) params.set("response_id", responseId);
         if (snapshot !== undefined) params.set("snapshot", String(snapshot));
         const response = await apiFetch("/api/requests?" + params, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error(`Could not load recent requests (HTTP ${response.status}).`);
         const next: RequestPage = await response.json();
         if (controller.signal.aborted) return;
         setData(next);
+        if (responseId && opening) { setExpanded(next.requests[0]?.id ?? null); opening = false; }
         setError("");
         if (next.page !== page) setQuery({ page: next.page, snapshot: next.page > 1 ? snapshot : undefined });
       } catch (error) {
@@ -86,27 +94,51 @@ export function RecentRequests() {
     void refresh();
     const interval = window.setInterval(refresh, 3_000);
     return () => { controller.abort(); window.clearInterval(interval); };
-  }, [page, snapshot]);
+  }, [page, snapshot, responseId]);
 
   const first = data?.total ? (data.page - 1) * pageSize + 1 : 0;
   const last = first && data ? first - 1 + data.requests.length : 0;
   const changing = data?.page !== page && !error;
+  function search(id: string) {
+    setSearchError("");
+    if (id && !/^resp_[0-9a-f]{32}$/.test(id)) {
+      setSearchError("Enter the full response ID beginning with resp_.");
+      return;
+    }
+    if (id === responseId && page === 1) return;
+    setData(null);
+    setExpanded(null);
+    setQuery({ page: 1 });
+    setResponseId(id);
+  }
+
   return <Card title="Recent requests" titleId="recent-requests-title">
+    <form className="mb-4 flex flex-wrap items-end gap-2" onSubmit={event => {
+      event.preventDefault();
+      search(searchText.trim());
+    }}>
+      <label className="grid gap-1 text-sm font-medium">
+        Response ID
+        <Input value={searchText} onChange={event => setSearchText(event.target.value)} />
+      </label>
+      <Button type="submit">Search</Button>
+      {!!responseId && <Button onClick={() => { setSearchText(""); search(""); }}>Clear</Button>}
+    </form>
+    {searchError && <Notice tone="error">{searchError}</Notice>}
     {error && <Notice tone="error">{error}</Notice>}
     {!data && !error && <p className={muted}>Loading requests…</p>}
-    {data?.total === 0 && <p className={muted}>Request timings will appear after the first response.</p>}
+    {data?.total === 0 && <p className={muted}>{responseId ? "No request matches this response ID." : "Request timings will appear after the first response."}</p>}
     {!!data?.requests.length && <>
       <div aria-busy={changing} className={changing ? "opacity-60" : undefined}>
         <DataTable label="Recent requests" columns={["Started", "API key", "First model token", "First useful output", "End of turn", "Last recovery", "Status"]}>
           {data.requests.map(request => <Fragment key={request.id}>
             <tr>
-              <td className="whitespace-nowrap">{request.timing ?
-                <button type="button" className="underline decoration-slate-300 underline-offset-4"
+              <td className="whitespace-nowrap"><button type="button" className="underline decoration-slate-300 underline-offset-4"
                   aria-expanded={expanded === request.id}
                   aria-controls={expanded === request.id ? `timing-${request.id}` : undefined}
                   onClick={() => setExpanded(expanded === request.id ? null : request.id)}>
                   {date.format(request.started * 1000)}
-                </button> : date.format(request.started * 1000)}</td>
+                </button></td>
               <td>{request.api_key_name ?? "—"}</td>
               <td>{duration(request.timing?.first_model_token_ms)}</td>
               <td>{duration(request.timing?.first_useful_output_ms ?? request.first_output_ms)}</td>
@@ -116,8 +148,9 @@ export function RecentRequests() {
               <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
                 request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
             </tr>
-            {expanded === request.id && request.timing && <tr id={`timing-${request.id}`}><td colSpan={7} className="bg-slate-50/70">
-              <dl className="grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-4">
+            {expanded === request.id && <tr id={`timing-${request.id}`}><td colSpan={7} className="bg-slate-50/70">
+              <RequestTimeline key={request.id} id={request.id} running={!request.outcome} workerLinks={workerLinks} />
+              {request.timing && <dl className="mt-4 grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-4">
                 {timingFields.map(([label, field]) => <div key={field}>
                   <dt className="text-xs text-slate-600">{label}</dt><dd>{duration(request.timing?.[field])}</dd>
                 </div>)}
@@ -132,7 +165,7 @@ export function RecentRequests() {
                   <dt className="text-xs text-slate-600">{label}</dt>
                   <dd>{label === "Delivery tokens/s" && value != null ? value.toFixed(1) : count(value)}</dd>
                 </div>)}
-              </dl>
+              </dl>}
             </td></tr>}
           </Fragment>)}
         </DataTable>

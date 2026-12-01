@@ -30,7 +30,7 @@ impl<'a> Journal<'a> {
             next: 0,
             metrics,
             id,
-            response_id: format!("resp_{}", id.simple()),
+            response_id: crate::store::timelines::response_id(id),
             sequence: 0,
             created: None,
             items: HashMap::new(),

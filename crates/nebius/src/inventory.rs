@@ -190,8 +190,10 @@ impl Nebius {
     }
 }
 
-/// Platforms whose stock CUDA images support this worker.
+/// Platforms eligible for worker launch when a compatible CUDA image is available.
 pub const WORKER_PLATFORMS: &[&str] = &[
+    "gpu-b300-sxm",
+    "gpu-b200-sxm",
     "gpu-h200-sxm",
     "gpu-h100-sxm",
     "gpu-rtx6000",
@@ -252,7 +254,18 @@ mod tests {
             ("project-small", "eu-north1", "gpu-h100-sxm", 40_000, 64, 1),
             ("project-unpriced", "eu-north1", "gpu-h100-sxm", 0, 80, 1),
             ("project-multi", "eu-north1", "gpu-h100-sxm", 40_000, 80, 8),
-            ("project-other", "eu-north1", "gpu-b200-sxm", 40_000, 180, 1),
+            ("project-b200", "us-central1", "gpu-b200-sxm", 75_000, 180, 1),
+            ("project-b300", "uk-south1", "gpu-b300-sxm", 90_000, 288, 1),
+            ("project-multi", "us-central1", "gpu-b200-sxm", 50_000, 180, 8),
+            (
+                "project-over-cap",
+                "uk-south1",
+                "gpu-b300-sxm",
+                250_001,
+                288,
+                1,
+            ),
+            ("project-other", "eu-north1", "gpu-unlisted", 40_000, 96, 1),
         ]
         .into_iter()
         .map(
@@ -282,6 +295,8 @@ mod tests {
                 ))
                 .collect::<Vec<_>>(),
             [
+                ("project-b200", "gpu-b200-sxm"),
+                ("project-b300", "gpu-b300-sxm"),
                 ("project-uk", "gpu-rtx6000-a"),
                 ("project-america", "gpu-rtx6000"),
                 ("project-america", "gpu-h200-sxm"),

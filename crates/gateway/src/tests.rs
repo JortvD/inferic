@@ -2486,6 +2486,10 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
         .rank(&mut placements);
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
 
+    let defaults = crate::gpu_scores::Scores::load(&app.store).unwrap().values();
+    assert_eq!(defaults["gpu-b200-sxm"], 1.0);
+    assert_eq!(defaults["gpu-b300-sxm"], 1.0);
+
     let router = admin_router(app.clone());
     let configure = |score: f64, origin: &str| {
         Request::post("/api/worker/gpu-scores")
@@ -2493,7 +2497,12 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
             .header("origin", origin)
             .header("content-type", "application/json")
             .body(Body::from(
-                json!({"scores":{"gpu-h100-sxm":1,"gpu-h200-sxm":score}}).to_string(),
+                json!({"scores": {
+                    "gpu-h100-sxm": 1,
+                    "gpu-h200-sxm": score,
+                    "gpu-b200-sxm": 1.75,
+                    "gpu-b300-sxm": 2.25
+                }}).to_string(),
             ))
             .unwrap()
     };
@@ -2525,6 +2534,8 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
         .unwrap();
     let dashboard: Value =
         serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(dashboard["gpu_scores"]["gpu-b200-sxm"], 1.75);
+    assert_eq!(dashboard["gpu_scores"]["gpu-b300-sxm"], 2.25);
     assert_eq!(dashboard["gpu_scores"]["gpu-h200-sxm"], 1.5);
     assert_eq!(dashboard["gpu_scores"]["gpu-rtx6000"], 1.0);
     assert_eq!(dashboard["worker"]["offers"][0]["platform"], "gpu-h200-sxm");

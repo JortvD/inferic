@@ -14,7 +14,7 @@ pub enum Graphs {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub enum Attention {
+pub enum AttentionBackend {
     Auto,
     FlashAttention,
     FlashInfer,
@@ -56,7 +56,7 @@ pub struct EngineProfile {
     pub speculation: Speculation,
     pub max_num_seqs: u32,
     pub prefill_budget: u32,
-    pub attention: Attention,
+    pub attention: AttentionBackend,
     pub gdn_prefill: GdnPrefill,
     pub linear: Linear,
     pub fp8_kv: bool,
@@ -87,7 +87,7 @@ impl EngineProfile {
             speculation: Speculation::Off,
             max_num_seqs: capacity.max_num_seqs,
             prefill_budget: capacity.max_num_batched_tokens,
-            attention: Attention::Auto,
+            attention: AttentionBackend::Auto,
             gdn_prefill: GdnPrefill::Triton,
             linear: Linear::Auto,
             fp8_kv: false,
@@ -163,7 +163,7 @@ impl EngineProfile {
             kernel["linear_backend"] = json!(self.linear);
         }
         add("--kernel-config", kernel.to_string());
-        if self.attention != Attention::Auto {
+        if self.attention != AttentionBackend::Auto {
             add("--attention-backend", self.attention.flag().into());
         }
         if self.fp8_kv {
@@ -181,7 +181,7 @@ impl EngineProfile {
     }
 }
 
-impl Attention {
+impl AttentionBackend {
     pub fn flag(self) -> &'static str {
         match self {
             Self::Auto => "auto",
@@ -264,9 +264,9 @@ pub fn resolve(
         "prefill_2048" => baseline.prefill_budget = 2048,
         "prefill_4096" => baseline.prefill_budget = 4096,
         "prefill_8192" => baseline.prefill_budget = 8192,
-        "attention_flash" => baseline.attention = Attention::FlashAttention,
-        "attention_flashinfer" => baseline.attention = Attention::FlashInfer,
-        "attention_triton" => baseline.attention = Attention::Triton,
+        "attention_flash" => baseline.attention = AttentionBackend::FlashAttention,
+        "attention_flashinfer" => baseline.attention = AttentionBackend::FlashInfer,
+        "attention_triton" => baseline.attention = AttentionBackend::Triton,
         "gdn_flashinfer" => baseline.gdn_prefill = GdnPrefill::FlashInfer,
         "gdn_cutedsl" => baseline.gdn_prefill = GdnPrefill::CuteDsl,
         "linear_cutlass" => baseline.linear = Linear::Cutlass,

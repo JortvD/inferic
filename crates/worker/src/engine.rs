@@ -294,7 +294,7 @@ impl Engine {
     ) -> Result<()> {
         self.restart_with_phase(
             config,
-            self.baseline.clone(),
+            self.baseline,
             reports,
             client,
             ("recovery_engine", "Restart inference engine"),
@@ -761,6 +761,10 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The engine launch uses explicit runtime, model, and readiness inputs."
+)]
 async fn start_engine(
     docker: &EngineDocker,
     context: u32,

@@ -65,7 +65,7 @@ pub fn median(mut values: Vec<f64>) -> Option<f64> {
     }
     values.sort_by(f64::total_cmp);
     let half = values.len() / 2;
-    Some(if values.len() % 2 == 0 {
+    Some(if values.len().is_multiple_of(2) {
         (values[half - 1] + values[half]) / 2.0
     } else {
         values[half]
@@ -212,6 +212,10 @@ impl Drop for Flight<'_> {
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Each benchmark sample records the fixture, run identity, and warmup coordination."
+)]
 async fn request(
     client: &Client,
     journal: &Journal,

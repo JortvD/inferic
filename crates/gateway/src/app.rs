@@ -270,6 +270,12 @@ impl Dashboard {
     }
 }
 
+pub(crate) fn record_spot(result: anyhow::Result<()>) {
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not record spot worker history");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -341,11 +347,5 @@ mod tests {
                 .iter()
                 .all(|phase| phase.finished_at.is_some())
         );
-    }
-}
-
-pub(crate) fn record_spot(result: anyhow::Result<()>) {
-    if let Err(error) = result {
-        tracing::warn!(%error, "could not record spot worker history");
     }
 }

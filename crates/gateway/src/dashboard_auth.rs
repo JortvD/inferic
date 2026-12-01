@@ -304,7 +304,7 @@ fn start_session(
     browser: &Browser,
     headers: &HeaderMap,
     principal: Principal,
-) -> Result<([(axum::http::HeaderName, String); 1], Json<Value>), ApiError> {
+) -> Result<Response, ApiError> {
     let token = secret()?;
     let view = session_view(app, &principal);
     let mut sessions = browser.auth.sessions.lock().unwrap();
@@ -327,7 +327,8 @@ fn start_session(
             cookie(&token, SESSION_SECONDS, browser.secure),
         )],
         Json(view),
-    ))
+    )
+        .into_response())
 }
 
 pub(crate) async fn current(

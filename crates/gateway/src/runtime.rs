@@ -423,10 +423,9 @@ fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, failed: bool
     if slot
         .as_ref()
         .is_some_and(|slot| slot.record.id == record.id)
+        && let Some(control) = slot.take().and_then(|slot| slot.control)
     {
-        if let Some(control) = slot.take().and_then(|slot| slot.control) {
-            control.disconnect();
-        }
+        control.disconnect();
     }
     Ok(())
 }

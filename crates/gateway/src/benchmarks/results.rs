@@ -89,8 +89,8 @@ pub fn summarize(records: &[Record], filter: &Filter, completed: bool) -> Result
                     trial.scenarios.push(row);
                 }
             }
-            Some("transition") => match data["state"].as_str() {
-                Some(
+            Some("transition") => {
+                if let Some(
                     state @ ("active_baseline"
                     | "intentional_restart"
                     | "engine_ready"
@@ -98,7 +98,8 @@ pub fn summarize(records: &[Record], filter: &Filter, completed: bool) -> Result
                     | "unsupported"
                     | "skipped"
                     | "trial_complete"),
-                ) => {
+                ) = data["state"].as_str()
+                {
                     trial.outcome = Some(state.into());
                     if let Some(reason) = data["reason"].as_str() {
                         trial.reason = Some(reason.into());
@@ -117,8 +118,7 @@ pub fn summarize(records: &[Record], filter: &Filter, completed: bool) -> Result
                         trial.accepted_draft_tokens = data["accepted_draft_tokens"].as_f64();
                     }
                 }
-                _ => {}
-            },
+            }
             _ => {}
         }
     }
@@ -252,7 +252,7 @@ fn median(mut values: Vec<f64>) -> Option<f64> {
     values.sort_by(f64::total_cmp);
     let middle = values.len() / 2;
     values.get(middle).map(|n| {
-        if values.len() % 2 == 0 {
+        if values.len().is_multiple_of(2) {
             (values[middle - 1] + *n) / 2.0
         } else {
             *n

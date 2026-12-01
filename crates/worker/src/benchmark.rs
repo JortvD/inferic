@@ -7,7 +7,7 @@ use crate::{
     Config,
     engine::{
         ENGINE_NAME, Engine, fastokens,
-        profile::{self, Attention, EngineProfile, GdnPrefill, Graphs, Linear, Speculation},
+        profile::{self, AttentionBackend, EngineProfile, GdnPrefill, Graphs, Linear, Speculation},
     },
 };
 use anyhow::{Context, Result, ensure};
@@ -838,12 +838,12 @@ fn resolved(
     if profile.speculation == Speculation::Off && observed["mtp_depth"] != 0 {
         return Some("Runtime did not confirm speculation was disabled");
     }
-    if profile.attention != Attention::Auto {
+    if profile.attention != AttentionBackend::Auto {
         let matcher = match profile.attention {
-            Attention::FlashAttention => "flashattention",
-            Attention::FlashInfer => "flashinfer",
-            Attention::Triton => "tritonattention",
-            Attention::Auto => unreachable!(),
+            AttentionBackend::FlashAttention => "flashattention",
+            AttentionBackend::FlashInfer => "flashinfer",
+            AttentionBackend::Triton => "tritonattention",
+            AttentionBackend::Auto => unreachable!(),
         };
         if !observed["attention_backends"]
             .as_array()

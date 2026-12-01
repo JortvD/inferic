@@ -169,7 +169,7 @@ async fn service(
         })
         .await?;
     let inference = Inference {
-        storage: checkpoint::Storage::new(&config, owner, reports.clone())?,
+        storage: checkpoint::Storage::new(config, owner, reports.clone())?,
         reports: reports.clone(),
         client,
         cache: engine.baseline.gpu_checkpoint.then_some(cache),

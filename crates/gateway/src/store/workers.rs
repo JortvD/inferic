@@ -7,6 +7,8 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+type CleanupEntry = (SlotRecord, bool, Option<String>, u64);
+
 const PAGE_SIZE: usize = 20;
 const FIELDS: &str =
     "id, offer, model, revision, state, started_at, ready_ms, ended_at, instance_id, outcome";
@@ -375,7 +377,7 @@ impl Store {
             .flatten())
     }
 
-    pub fn worker_cleanup(&self) -> Result<Vec<(SlotRecord, bool, Option<String>, u64)>> {
+    pub fn worker_cleanup(&self) -> Result<Vec<CleanupEntry>> {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
             "SELECT lease, vm_gone, instance_id, queued_at

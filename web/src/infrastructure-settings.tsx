@@ -70,7 +70,7 @@ export function WorkerSettings() {
           void act("/api/worker/gpu-scores", { scores });
         }}>
         <h3 className="text-sm font-semibold text-slate-900">GPU performance scores</h3>
-        <p className={muted}>New workers favor the highest score per dollar among eligible offers. Equal value favors the higher score. Every GPU starts at 1.</p>
+        <p className={muted}>When readiness estimates are tied, new workers favor higher scores per dollar. Equal value favors the higher score. Every GPU starts at 1.</p>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           {Object.entries(status.gpu_scores).map(([platform, score]) =>
             <label className="grid gap-1 text-sm text-slate-700" key={platform}>

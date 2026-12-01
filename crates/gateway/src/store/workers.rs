@@ -95,9 +95,16 @@ CREATE TABLE IF NOT EXISTS worker_cleanup (
 ";
 
 impl Store {
-    pub fn start_spot_worker(&self, id: Uuid, slot: &impl Serialize, offer: &Offer) -> Result<()> {
+    pub fn start_spot_worker(
+        &self,
+        id: Uuid,
+        slot: &impl Serialize,
+        provider: &str,
+        offer: &Offer,
+    ) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
+        let worker_id = id;
         let id = id.to_string();
         tx.execute(
             "INSERT INTO settings VALUES ('slot', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
@@ -114,6 +121,7 @@ impl Store {
                 now() as i64
             ],
         )?;
+        super::readiness::start(&tx, worker_id, provider, offer)?;
         entry(
             &tx,
             &id,
@@ -258,6 +266,7 @@ impl Store {
             "UPDATE spot_workers SET state='ready', ready_ms=? WHERE id=? AND state IN ('allocating', 'booting')",
             params![elapsed_ms as i64, id],
         )? > 0 {
+            super::readiness::finish(&tx, &id, true)?;
             entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
         }
         lifecycle(

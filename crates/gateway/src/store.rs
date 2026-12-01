@@ -1,6 +1,7 @@
 pub(crate) mod accounts;
 pub(crate) mod benchmarks;
 mod keys;
+pub(crate) mod readiness;
 pub(crate) mod timelines;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
@@ -107,6 +108,7 @@ impl Store {
             );",
         )?;
         upgrade.execute_batch(timelines::SCHEMA)?;
+        upgrade.execute_batch(readiness::SCHEMA)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",

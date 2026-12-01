@@ -1,7 +1,10 @@
 use crate::{
     capacity::{CapacitySettings, Limit},
     metrics::LiveMetrics,
-    store::Store,
+    store::{
+        Store,
+        readiness::{Readiness, ReadinessEstimate},
+    },
     worker::{Slot, Worker},
 };
 use inferic_artifacts::Manifest;
@@ -62,6 +65,7 @@ impl App {
 pub(crate) struct Dashboard {
     pub(crate) state: String,
     pub(crate) detail: Option<String>,
+    pub(crate) retry_at_ms: Option<i64>,
     pub(crate) offers: Vec<DashboardOffer>,
     pub(crate) offers_updated_at: Option<u64>,
     pub(crate) placement: Option<Value>,
@@ -74,6 +78,8 @@ pub(crate) struct Dashboard {
 pub(crate) struct DashboardOffer {
     gpu_hour_microusd: u64,
     provider: &'static str,
+    project: Option<String>,
+    readiness: Option<ReadinessEstimate>,
     region: String,
     gpu: String,
     platform: String,
@@ -114,6 +120,8 @@ impl Dashboard {
                 DashboardOffer {
                     gpu_hour_microusd: offer.gpu_hour_microusd,
                     provider,
+                    project: Some(offer.project_id.clone()),
+                    readiness: None,
                     region: offer.region.clone(),
                     gpu: offer.gpu.clone(),
                     platform: offer.platform.clone(),
@@ -129,6 +137,8 @@ impl Dashboard {
                     .map(|offer| DashboardOffer {
                         gpu_hour_microusd: offer.gpu_hour_microusd,
                         provider,
+                        project: None,
+                        readiness: None,
                         region: offer.region.clone(),
                         gpu: offer.gpu.clone(),
                         platform: offer.platform.clone(),
@@ -142,7 +152,21 @@ impl Dashboard {
         self.offers.dedup();
     }
 
-    pub(crate) fn sort_offers(&mut self, scores: &crate::gpu_scores::Scores) {
+    pub(crate) fn sort_offers(
+        &mut self,
+        scores: &crate::gpu_scores::Scores,
+        readiness: &Readiness,
+    ) {
+        for offer in &mut self.offers {
+            offer.readiness =
+                offer
+                    .project
+                    .as_deref()
+                    .zip(offer.preset.as_deref())
+                    .map(|(project, preset)| {
+                        readiness.get(project, &offer.region, &offer.platform, preset)
+                    });
+        }
         self.offers.sort_by(|a, b| {
             a.exclusion
                 .is_some()
@@ -151,10 +175,23 @@ impl Dashboard {
                     if a.exclusion.is_some() {
                         a.cmp(b)
                     } else {
-                        scores.compare(
-                            (&a.platform, a.gpu_hour_microusd),
-                            (&b.platform, b.gpu_hour_microusd),
-                        )
+                        b.readiness
+                            .map(|estimate| estimate.basis_points)
+                            .cmp(&a.readiness.map(|estimate| estimate.basis_points))
+                            .then_with(|| {
+                                scores.compare(
+                                    (&a.platform, a.gpu_hour_microusd),
+                                    (&b.platform, b.gpu_hour_microusd),
+                                )
+                            })
+                            .then_with(|| {
+                                (&a.gpu_hour_microusd, &a.project, &a.platform, &a.preset).cmp(&(
+                                    &b.gpu_hour_microusd,
+                                    &b.project,
+                                    &b.platform,
+                                    &b.preset,
+                                ))
+                            })
                     }
                 })
         });

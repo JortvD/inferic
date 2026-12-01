@@ -257,15 +257,17 @@ async fn worker_history(
 }
 
 async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
-    let bucket_project = app
+    let (bucket_project, provider) = app
         .installed
         .lock()
         .await
         .as_ref()
-        .map(|cloud| cloud.bucket_project.clone());
+        .map_or((None, "Nebius"), |cloud| {
+            (Some(cloud.bucket_project.clone()), cloud.provider.name())
+        });
     let scores = crate::gpu_scores::Scores::load(&app.store).map_err(internal)?;
     let mut worker = app.status.lock().unwrap().clone();
-    worker.sort_offers(&scores);
+    worker.sort_offers(&scores, &app.store.readiness(provider).map_err(internal)?);
     let (paused, requests) = {
         let _admission = app.benchmark.lock().unwrap();
         (

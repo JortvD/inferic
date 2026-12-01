@@ -112,9 +112,16 @@ pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
             state(&app, "error", Some(format!("{error:#}")));
             sleep(Duration::from_secs(5)).await;
         }
+        let next = app.status.lock().unwrap().retry_at_ms;
+        let delay = next.map_or(Duration::from_secs(2), |when| {
+            Duration::from_millis(
+                when.saturating_sub(crate::store::benchmarks::utc_ms())
+                    .max(0) as u64,
+            )
+        });
         tokio::select! {
             _ = app.wake.notified() => {}
-            _ = sleep(Duration::from_secs(2)) => {}
+            _ = sleep(delay) => {}
         }
     }
 }
@@ -236,16 +243,17 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     state(app, "looking_for_spot", None);
     let mut inventory = cloud.inventory().await?;
     crate::gpu_scores::Scores::load(&app.store)?.rank(&mut inventory.placements);
+    app.store
+        .readiness(cloud.provider.name())?
+        .rank(&mut inventory.placements);
     if !publish_current_offers(app, &cloud, &inventory).await {
         return Ok(());
     }
     if inventory.placements.is_empty() {
-        state(
-            app,
-            "waiting_for_capacity",
-            Some("No eligible spot GPU offer under the hourly cap".into()),
-        );
+        capacity_wait(app, "No eligible spot offers match the worker settings");
+        return Ok(());
     }
+    let mut launch_failed = false;
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
         while app.store.cleanup_blocks_launch()? {
@@ -271,6 +279,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         let launch = match project.plan_worker(&candidate).await {
             Ok(Some(launch)) => launch,
             result => {
+                launch_failed = true;
                 record_attempt(
                     app,
                     &placement,
@@ -306,10 +315,14 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         crate::benchmarks::worker_lost(app, record.id, &outcome);
         enqueue_cleanup(app, &record, &outcome, result.is_err())?;
         if let Err(error) = result {
+            launch_failed = true;
             record_attempt(app, &placement, error.to_string());
         } else {
-            break;
+            return Ok(());
         }
+    }
+    if launch_failed && app.demand.load(Ordering::Acquire) > 0 {
+        capacity_wait(app, "Eligible offers did not produce a ready worker");
     }
     Ok(())
 }
@@ -360,9 +373,15 @@ async fn open_slot(
     }
     let capacity = app.capacity.lock().unwrap().worker;
     let cloud_init = installer::bootstrap::user_data(
-        &app.origin, id, &token, WorkerMode::Infer, capacity, bootstrap,
+        &app.origin,
+        id,
+        &token,
+        WorkerMode::Infer,
+        capacity,
+        bootstrap,
     )?;
-    app.store.start_spot_worker(id, &record, offer)?;
+    app.store
+        .start_spot_worker(id, &record, cloud.provider.name(), offer)?;
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
         token,
@@ -642,10 +661,20 @@ async fn run_gpu(
     let began = Instant::now();
     let allocation_deadline = began + Duration::from_secs(60);
     let boot_deadline = began + Duration::from_secs(540);
-    let instance = tokio::time::timeout_at(allocation_deadline, project.start_worker(&request))
-        .await
-        .with_context(|| format!("{provider_name} did not allocate within 60 seconds"))??;
+    let instance =
+        match tokio::time::timeout_at(allocation_deadline, project.start_worker(&request)).await {
+            Ok(result) => result?,
+            Err(error) => {
+                record_spot(app.store.record_unready(request.id));
+                return Err(error).with_context(|| {
+                    format!("{provider_name} did not allocate within 60 seconds")
+                });
+            }
+        };
     record_spot(app.store.worker_allocated_id(request.id, &instance.id));
+    if matches!(instance.status, Status::ProvisioningFailed) {
+        record_spot(app.store.record_unready(request.id));
+    }
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
@@ -673,16 +702,23 @@ async fn run_gpu(
         tokio::select! {
             event = events.recv() => match event {
                 Some(SlotEvent::Connected(worker)) => {
+                    if !boot_completed && Instant::now() >= boot_deadline {
+                        record_spot(app.store.record_unready(request.id));
+                        return Err(anyhow!("worker did not become ready"));
+                    }
                     allocated = true;
                     ready = true;
                     boot_completed = true;
                     reconnect_deadline = None;
                     idle_since = Instant::now();
-                    app.ready.send_replace(Some(worker));
                     record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
+                    app.ready.send_replace(Some(worker));
                     state(app, "ready", None);
                 }
-                Some(SlotEvent::Preempting) => return Ok("preempting"),
+                Some(SlotEvent::Preempting) => {
+                    record_spot(app.store.record_unready(id));
+                    return Ok("preempting");
+                }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::StartupDetached(reason)) => {
                     ready = false;
@@ -734,6 +770,7 @@ async fn run_gpu(
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
                             let reason = instance.diagnostic.unwrap_or_else(|| format!("{provider_name} reported VM status {:?}", instance.status));
                             record_spot(app.store.worker_log(request.id, "provider", &reason, None, None));
+                            record_spot(app.store.record_unready(id));
                             return Err(anyhow!(reason));
                         }
                         _ => {}
@@ -742,6 +779,11 @@ async fn run_gpu(
             }
             _ = sleep(Duration::from_secs(1)) => {}
             _ = app.wake.notified() => {}
+        }
+        if (!allocated && Instant::now() >= allocation_deadline)
+            || (!boot_completed && Instant::now() >= boot_deadline)
+        {
+            record_spot(app.store.record_unready(id));
         }
         ensure!(
             allocated || Instant::now() < allocation_deadline,
@@ -839,10 +881,18 @@ async fn observe_disconnected_vm(
     terminal.then_some(evidence)
 }
 
+fn capacity_wait(app: &Shared, detail: &str) {
+    let mut status = app.status.lock().unwrap();
+    status.state = "waiting_for_capacity".into();
+    status.detail = Some(detail.into());
+    status.retry_at_ms = Some(crate::store::benchmarks::utc_ms() + 5_000);
+}
+
 fn state(app: &Shared, name: &str, detail: Option<String>) {
     let mut status = app.status.lock().unwrap();
     status.state = name.into();
     status.detail = detail;
+    status.retry_at_ms = None;
 }
 
 fn record_attempt(app: &Shared, project: &str, reason: String) {

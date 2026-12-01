@@ -1698,7 +1698,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         vram_gb_per_gpu: 80,
         gpu_hour_microusd: 562_000,
     };
-    app.store.start_spot_worker(id, &record, &offer).unwrap();
+    app.store.start_spot_worker(id, &record, "Nebius", &offer).unwrap();
     let stored_slot: SlotRecord = app.store.get("slot").unwrap().unwrap();
     assert_eq!(stored_slot.id, id);
     app.store
@@ -1887,7 +1887,7 @@ fn spot_worker_history_paginates_without_repeating_rows() {
                 project: offer.project_id.clone(),
                 staging: false,
             };
-            app.store.start_spot_worker(id, &slot, &offer).unwrap();
+            app.store.start_spot_worker(id, &slot, "Nebius", &offer).unwrap();
             app.store
                 .worker_releasing(id, "Idle timeout", false)
                 .unwrap();

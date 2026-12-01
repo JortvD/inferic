@@ -16,6 +16,8 @@ interface Offer extends Placement {
   provider: string;
   platform: string;
   preset: string | null;
+  project?: string | null;
+  readiness?: { basis_points: number; samples: number } | null;
   vram_gb_per_gpu: number | null;
   exclusion?: keyof typeof exclusionLabels | null;
 }
@@ -44,6 +46,7 @@ export interface Status {
   worker: {
     state: string;
     detail: string | null;
+    retry_at_ms?: number | null;
     placement: Placement | null;
     offers: Offer[];
     offers_updated_at?: number | null;
@@ -123,6 +126,20 @@ export function useStatus() {
   return { status, loadError, refresh };
 }
 
+function SpotRetry({ at }: { at: number }) {
+  const [now, setNow] = useState(Date.now);
+  useEffect(() => {
+    const tick = () => setNow(Date.now());
+    tick();
+    const interval = window.setInterval(tick, 250);
+    return () => window.clearInterval(interval);
+  }, [at]);
+  const seconds = Math.ceil((at - now) / 1000);
+  return <p className={"mt-1 tabular-nums " + muted}>
+    {seconds > 0 ? `Next spot retry in ${seconds}s` : "Retrying spot placement…"}
+  </p>;
+}
+
 const formatScore = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format;
 
 export function InferenceUrl({ gateway }: { gateway: string }) {
@@ -188,6 +205,7 @@ function AdminDashboard({ gateway }: { gateway: string }) {
       <a className={link} href="/settings?tab=nebius">Open Nebius setup</a>
     </p>}
     {worker.detail && <p className={"mt-3 " + muted}>{worker.detail}</p>}
+    {worker.retry_at_ms != null && <SpotRetry at={worker.retry_at_ms} />}
   </>;
 
   return <Page>
@@ -202,7 +220,7 @@ function AdminDashboard({ gateway }: { gateway: string }) {
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
       {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
-        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar", "Eligibility"]}>
+        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar", "Readiness", "Eligibility"]}>
           {offers.map(offer => <tr key={JSON.stringify(offer)}>
             <td>{offer.provider}</td>
             <td><span className="font-medium">{offer.gpu || offer.platform}</span>
@@ -210,10 +228,12 @@ function AdminDashboard({ gateway }: { gateway: string }) {
                 {offer.vram_gb_per_gpu} GB VRAM
               </span>}</td>
             <td className="whitespace-nowrap">{offer.region}</td>
-            <td>{offer.preset ? <code>{offer.preset}</code> : "—"}</td>
+            <td>{offer.preset ? <code title={offer.project ?? undefined}>{offer.preset}</code> : "—"}</td>
             <td className="whitespace-nowrap font-medium tabular-nums">{formatPrice(offer.gpu_hour_microusd)}</td>
             <td>{offer.exclusion ? "—" : formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
             <td>{offer.exclusion ? "—" : formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
+            <td className="whitespace-nowrap">{offer.readiness ?
+              `${formatScore(offer.readiness.basis_points / 100)}% · ${offer.readiness.samples} launches` : "—"}</td>
             <td>{offer.exclusion ? <Badge tone="neutral">{exclusionLabels[offer.exclusion]}</Badge> : <Badge tone="success">Eligible</Badge>}</td>
           </tr>)}
         </DataTable>}

@@ -3,6 +3,7 @@ mod app;
 mod http;
 mod journal;
 mod metrics;
+mod request_timing;
 mod responses;
 mod runtime;
 mod store;

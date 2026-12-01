@@ -2,11 +2,12 @@ use crate::{
     app::Shared,
     http::{ApiError, api_error, internal},
     journal::Journal,
+    request_timing::{RequestTiming, ms, useful},
     worker::{Worker, WorkerEvent},
 };
 use axum::{
     Json,
-    extract::State,
+    extract::{FromRequest, Request, State},
     http::{HeaderMap, StatusCode},
     response::{
         IntoResponse, Response,
@@ -42,10 +43,22 @@ pub async fn models(
     ))
 }
 
-pub async fn responses(
-    State(app): State<Shared>,
+pub async fn responses(State(app): State<Shared>, body: Request) -> Response {
+    let ingress = Instant::now();
+    let headers = body.headers().clone();
+    let Json(request) = match Json::<Value>::from_request(body, &app).await {
+        Ok(request) => request,
+        Err(error) => return error.into_response(),
+    };
+    admit(app, headers, request, ingress, Instant::now()).into_response()
+}
+
+fn admit(
+    app: Shared,
     headers: HeaderMap,
-    Json(mut request): Json<Value>,
+    mut request: Value,
+    ingress: Instant,
+    body_read: Instant,
 ) -> Result<Response, ApiError> {
     let key_id = authorize(&headers, &app)?;
     validate(&request)?;
@@ -68,7 +81,11 @@ pub async fn responses(
     request["store"] = json!(false);
     let (sender, receiver) = mpsc::channel(64);
     let demand = Demand::new(app, id, permit);
-    tokio::spawn(run(demand, id, request, sender));
+    let admitted = Instant::now();
+    let mut timing = RequestTiming::default();
+    timing.body_read_ms = ms(body_read - ingress);
+    timing.admission_ms = ms(admitted - body_read);
+    tokio::spawn(run(demand, id, request, sender, ingress, admitted, timing));
     let stream = Sse::new(ReceiverStream::new(receiver)).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(10))
@@ -194,19 +211,13 @@ impl Demand {
 
 impl Drop for Demand {
     fn drop(&mut self) {
+        let output_tokens = self.output_tokens;
         if self.outcome == "Cancelled" {
-            tracing::info!(request = %self.id, output_tokens = self.output_tokens, "client response stream closed before completion");
+            tracing::info!(request = %self.id, output_tokens, "client response stream closed before completion");
         }
         crate::worker::purge_checkpoints(&self.app, self.id);
         self.app.demand.fetch_sub(1, Ordering::AcqRel);
         self.app.wake.notify_one();
-        if let Err(error) = self
-            .app
-            .store
-            .end(self.id, self.outcome, self.output_tokens)
-        {
-            tracing::error!(%error, "could not record request outcome");
-        }
     }
 }
 
@@ -274,16 +285,51 @@ impl Drop for Attempt {
     }
 }
 
-async fn run(mut demand: Demand, id: Uuid, request: Value, output: Events) {
-    let result = stream(&demand.app, id, request, &output, &mut demand.output_tokens).await;
+async fn run(
+    mut demand: Demand,
+    id: Uuid,
+    request: Value,
+    output: Events,
+    ingress: Instant,
+    admitted: Instant,
+    mut timing: RequestTiming,
+) {
+    let result = stream(
+        &demand.app,
+        id,
+        request,
+        &output,
+        ingress,
+        admitted,
+        &mut timing,
+    )
+    .await;
     demand.outcome = match &result {
         Ok(outcome) => outcome,
         Err(_) => "Failed",
     };
     if let Err(message) = result {
         let error = json!({"type":"error","code":"inferic_inference_failed","message":message});
-        let _ = tokio::time::timeout(Duration::from_secs(2), send(&output, &error)).await;
+        if let Ok(Some(queued)) =
+            tokio::time::timeout(Duration::from_secs(2), send(&output, &error)).await
+        {
+            timing.complete(ingress, queued, &error);
+        }
     }
+    timing.summarize();
+    demand.output_tokens = timing.output_tokens;
+    let (app, outcome) = (demand.app.clone(), demand.outcome);
+    drop(demand);
+    let persistence = tokio::task::spawn_blocking(move || {
+        app.store
+            .end_with_timing(id, outcome, timing.output_tokens, Some(&timing))
+    });
+    match persistence.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => tracing::error!(%error, "could not record request outcome"),
+        Err(error) => tracing::error!(%error, "request outcome persistence task stopped"),
+    }
+    drop(output);
 }
 
 async fn stream(
@@ -291,17 +337,20 @@ async fn stream(
     id: Uuid,
     request: Value,
     output: &Events,
-    output_tokens: &mut u64,
+    ingress: Instant,
+    admitted: Instant,
+    timing: &mut RequestTiming,
 ) -> Result<&'static str, String> {
     let started = Instant::now();
     let mut deadline = started + DEADLINE;
-    let mut first_output = false;
     let mut recovery_started = None;
     let _permit = tokio::select! {
         permit = app.active.acquire() => permit.map_err(|_| "server shutting down".to_owned())?,
         _ = output.closed() => return Ok("Cancelled"),
         _ = sleep_until(deadline) => return Err(timeout()),
     };
+    let worker_wait_started = Instant::now();
+    timing.gateway_queue_ms = Some(ms(worker_wait_started - admitted));
     let mut ready = app.ready.subscribe();
     let mut previous_worker = None;
     let mut journal = Journal::new(id, &app.metrics);
@@ -316,6 +365,9 @@ async fn stream(
         let Some(mut attempt) = Attempt::open(app, worker, id, request.clone(), &journal) else {
             continue;
         };
+        timing
+            .worker_wait_ms
+            .get_or_insert_with(|| ms(worker_wait_started.elapsed()));
         loop {
             let event = tokio::select! {
                 event = attempt.frames.recv() => event,
@@ -326,14 +378,29 @@ async fn stream(
                 recovery_started.get_or_insert_with(Instant::now);
                 break;
             };
-            let frame = match event {
-                WorkerEvent::Frame { ordinal, pending } => {
+            let (frame, received) = match event {
+                WorkerEvent::Frame {
+                    ordinal,
+                    pending,
+                    received,
+                } => {
                     let mut frame = pending.frame.clone();
                     if !journal.received(ordinal, pending) {
                         return Err("worker checkpoint frame is out of order".into());
                     }
+                    frame.events.retain(|event| {
+                        if event["type"] != "inferic.timing" {
+                            return true;
+                        }
+                        if recovery_started.is_none() && timing.first_model_token_ms.is_none() {
+                            timing.vllm_queue_ms = event["queue_ms"].as_f64().filter(|n| *n >= 0.0);
+                            timing.vllm_prefill_ms =
+                                event["prefill_ms"].as_f64().filter(|n| *n >= 0.0);
+                        }
+                        false
+                    });
                     journal.normalize(&mut frame);
-                    frame
+                    (frame, received)
                 }
                 WorkerEvent::CacheSaved(gpu) => {
                     journal.gpu = Some(gpu);
@@ -390,37 +457,24 @@ async fn stream(
             let tokens = frame.chunk.as_ref().map_or(0, |chunk| chunk.tokens.len());
             if tokens > 0 {
                 app.metrics.record_tokens(tokens);
-                *output_tokens += tokens as u64;
+                timing.tokens(ingress, received, tokens as u64);
                 deadline = Instant::now() + DEADLINE;
             }
-            let has_output = frame.events.iter().any(|event| {
-                event["type"].as_str().is_some_and(|kind| {
-                    kind.ends_with(".delta") || kind == "response.output_item.done"
-                })
-            });
-            if has_output {
-                if !first_output {
-                    app.store
-                        .first_output(id, started.elapsed())
-                        .map_err(|error| {
-                            let _ = internal(error);
-                            "could not record first output".to_owned()
-                        })?;
-                    first_output = true;
-                }
-                if let Some(begin) = recovery_started.take() {
-                    app.store.recovered(id, begin.elapsed()).map_err(|error| {
-                        let _ = internal(error);
-                        "could not record recovery".to_owned()
-                    })?;
-                }
-            }
             for event in &frame.events {
-                if !tokio::time::timeout_at(deadline, send(output, event))
+                let Some(queued) = tokio::time::timeout_at(deadline, send(output, event))
                     .await
                     .map_err(|_| timeout())?
-                {
+                else {
                     return Ok("Cancelled");
+                };
+                if useful(event) {
+                    timing
+                        .first_useful_output_ms
+                        .get_or_insert_with(|| ms(queued - ingress));
+                    if let Some(begin) = recovery_started.take() {
+                        timing.recovery_ms = Some(ms(queued - begin));
+                        timing.recoveries += 1;
+                    }
                 }
                 if matches!(
                     event["type"].as_str(),
@@ -428,6 +482,7 @@ async fn stream(
                         "response.completed" | "response.incomplete" | "response.failed" | "error"
                     )
                 ) {
+                    timing.complete(ingress, queued, event);
                     attempt.finished = true;
                     return Ok(match event["type"].as_str() {
                         Some("response.completed") => "Completed",
@@ -460,12 +515,13 @@ async fn wait_worker(
     }
 }
 
-async fn send(output: &Events, event: &Value) -> bool {
+async fn send(output: &Events, event: &Value) -> Option<Instant> {
     let kind = event["type"].as_str().unwrap_or("error");
-    output
-        .send(Ok(Event::default().event(kind).data(event.to_string())))
-        .await
-        .is_ok()
+    let event = Event::default().event(kind).data(event.to_string());
+    let permit = output.reserve().await.ok()?;
+    let queued = Instant::now();
+    permit.send(Ok(event));
+    Some(queued)
 }
 
 fn timeout() -> String {

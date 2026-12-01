@@ -127,6 +127,7 @@ async fn frame(worker: &Worker, id: Uuid, ordinal: u64, chunk: Option<Chunk>, ev
         WorkerEvent::Frame {
             ordinal,
             pending: pending(chunk, events),
+            received: tokio::time::Instant::now(),
         },
     )
     .await;
@@ -418,6 +419,34 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
     assert!(row["last_used_at"].as_i64().is_some());
 }
 
+#[test]
+fn idle_timeout_migrates_legacy_default_only_once() {
+    for (saved, migrated) in [(300_u64, 900_u64), (420, 420)] {
+        let dir = TestDir::new();
+        let path = dir.0.join("legacy.sqlite");
+        let db = rusqlite::Connection::open(&path).unwrap();
+        db.execute_batch("CREATE TABLE settings(key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO settings VALUES ('idle_secs',?)",
+            [saved.to_string()],
+        )
+        .unwrap();
+        drop(db);
+        let store = store::Store::open(&path).unwrap();
+        assert_eq!(store.get::<u64>("idle_secs").unwrap(), Some(migrated));
+        store.put("idle_secs", &300).unwrap();
+        drop(store);
+        assert_eq!(
+            store::Store::open(&path)
+                .unwrap()
+                .get::<u64>("idle_secs")
+                .unwrap(),
+            Some(300)
+        );
+    }
+}
+
 #[tokio::test]
 async fn request_pages_hold_twenty_and_exclude_arrivals_after_the_snapshot() {
     let dir = TestDir::new();
@@ -578,6 +607,7 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     while visible.len() < 3 {
         visible.extend(sse_data(&body.next().await.unwrap().unwrap()));
     }
+    tokio::time::sleep(Duration::from_millis(5)).await;
     first.disconnect();
     let (second, mut second_commands) = worker(&app);
     let Command::Infer {
@@ -613,6 +643,20 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
     assert_eq!(visible[5]["response"]["created_at"], 42);
     assert_eq!(visible[5]["sequence_number"], 5);
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    let rows = serde_json::to_value(app.store.timings(1, None).unwrap()).unwrap();
+    let row = &rows["requests"][0];
+    let timing = &row["timing"];
+    assert!(
+        timing["first_model_token_ms"].as_u64().unwrap()
+            < timing["first_useful_output_ms"].as_u64().unwrap()
+    );
+    assert_eq!(row["first_output_ms"], timing["first_useful_output_ms"]);
+    assert_eq!(row["recoveries"], 1);
+    assert_eq!(timing["output_tokens"], 3);
+    assert!(
+        timing["terminal_ms"].as_u64().unwrap()
+            >= timing["first_useful_output_ms"].as_u64().unwrap()
+    );
 }
 
 #[tokio::test]

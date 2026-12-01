@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { Fragment, useEffect, useState } from "react";
 import { errorMessage } from "./api";
 import { elapsed } from "./format";
 import { Badge, Button, Card, DataTable, muted, Notice } from "./ui";
@@ -10,7 +10,40 @@ interface RequestTiming {
   recovery_ms: number | null;
   recoveries: number;
   outcome: string | null;
+  timing: NumericTiming | null;
 }
+
+interface NumericTiming {
+  body_read_ms: number;
+  admission_ms: number;
+  gateway_queue_ms: number | null;
+  worker_wait_ms: number | null;
+  vllm_queue_ms: number | null;
+  vllm_prefill_ms: number | null;
+  first_model_token_ms: number | null;
+  first_useful_output_ms: number | null;
+  terminal_ms: number | null;
+  prompt_tokens: number | null;
+  cached_tokens: number | null;
+  output_tokens: number;
+  reasoning_tokens: number | null;
+  decode_tokens_per_second: number | null;
+  p95_stream_gap_ms: number | null;
+  last_token_to_completion_ms: number | null;
+}
+
+const duration = (value?: number | null) => value == null ? "—" : elapsed(value);
+const count = (value?: number | null) => value == null ? "—" : value.toLocaleString();
+const timingFields = [
+  ["Body read", "body_read_ms"],
+  ["Admission", "admission_ms"],
+  ["Gateway queue", "gateway_queue_ms"],
+  ["Worker wait", "worker_wait_ms"],
+  ["vLLM queue", "vllm_queue_ms"],
+  ["vLLM prefill", "vllm_prefill_ms"],
+  ["p95 token delivery gap", "p95_stream_gap_ms"],
+  ["Last token to completion", "last_token_to_completion_ms"],
+] as const;
 
 interface RequestPage { requests: RequestTiming[]; page: number; total: number; snapshot: number }
 
@@ -22,6 +55,7 @@ export function RecentRequests() {
   const { page, snapshot } = query;
   const [data, setData] = useState<RequestPage | null>(null);
   const [error, setError] = useState("");
+  const [expanded, setExpanded] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -59,15 +93,42 @@ export function RecentRequests() {
     {data?.total === 0 && <p className={muted}>Request timings will appear after the first response.</p>}
     {!!data?.requests.length && <>
       <div aria-busy={changing} className={changing ? "opacity-60" : undefined}>
-        <DataTable label="Recent requests" columns={["Started", "First output", "Last recovery", "Status"]}>
-          {data.requests.map(request => <tr key={request.id}>
-            <td className="whitespace-nowrap">{date.format(request.started * 1000)}</td>
-            <td className="tabular-nums">{request.first_output_ms === null ? "—" : elapsed(request.first_output_ms)}</td>
-            <td className="whitespace-nowrap tabular-nums">{request.recovery_ms === null ? "—" :
-              `${elapsed(request.recovery_ms)} · ${request.recoveries} ${request.recoveries === 1 ? "recovery" : "recoveries"}`}</td>
-            <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
-              request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
-          </tr>)}
+        <DataTable label="Recent requests" columns={["Started", "First model token", "First useful output", "End of turn", "Last recovery", "Status"]}>
+          {data.requests.map(request => <Fragment key={request.id}>
+            <tr>
+              <td className="whitespace-nowrap">{request.timing ?
+                <button type="button" className="underline decoration-slate-300 underline-offset-4"
+                  aria-expanded={expanded === request.id}
+                  aria-controls={expanded === request.id ? `timing-${request.id}` : undefined}
+                  onClick={() => setExpanded(expanded === request.id ? null : request.id)}>
+                  {date.format(request.started * 1000)}
+                </button> : date.format(request.started * 1000)}</td>
+              <td>{duration(request.timing?.first_model_token_ms)}</td>
+              <td>{duration(request.timing?.first_useful_output_ms ?? request.first_output_ms)}</td>
+              <td>{duration(request.timing?.terminal_ms)}</td>
+              <td className="whitespace-nowrap">{request.recovery_ms === null ? "—" :
+                `${elapsed(request.recovery_ms)} · ${request.recoveries} ${request.recoveries === 1 ? "recovery" : "recoveries"}`}</td>
+              <td><Badge tone={!request.outcome ? "active" : request.outcome === "Completed" ? "success" :
+                request.outcome === "Failed" ? "error" : "neutral"}>{request.outcome ?? "Running"}</Badge></td>
+            </tr>
+            {expanded === request.id && request.timing && <tr id={`timing-${request.id}`}><td colSpan={6} className="bg-slate-50/70">
+              <dl className="grid grid-cols-2 gap-x-5 gap-y-2 sm:grid-cols-4">
+                {timingFields.map(([label, field]) => <div key={field}>
+                  <dt className="text-xs text-slate-600">{label}</dt><dd>{duration(request.timing?.[field])}</dd>
+                </div>)}
+                {([
+                  ["Prompt tokens", request.timing.prompt_tokens],
+                  ["Cached tokens", request.timing.cached_tokens],
+                  ["Output tokens", request.timing.output_tokens],
+                  ["Reasoning tokens", request.timing.reasoning_tokens],
+                  ["Delivery tokens/s", request.timing.decode_tokens_per_second],
+                ] as const).map(([label, value]) => <div key={label}>
+                  <dt className="text-xs text-slate-600">{label}</dt>
+                  <dd>{label === "Delivery tokens/s" && value != null ? value.toFixed(1) : count(value)}</dd>
+                </div>)}
+              </dl>
+            </td></tr>}
+          </Fragment>)}
         </DataTable>
       </div>
       <nav aria-label="Recent request pages" className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-slate-100 pt-4">

@@ -27,6 +27,7 @@ pub struct RequestTiming {
     recovery_ms: Option<i64>,
     recoveries: u32,
     outcome: Option<String>,
+    timing: Option<crate::request_timing::RequestTiming>,
 }
 
 #[derive(Serialize)]
@@ -78,6 +79,11 @@ impl Store {
         upgrade.execute(
             "CREATE INDEX IF NOT EXISTS request_timings_key ON request_timings(api_key_id)",
             [],
+        )?;
+        upgrade.execute_batch(
+            "CREATE TABLE IF NOT EXISTS request_telemetry(
+                id TEXT PRIMARY KEY REFERENCES request_timings(id), numeric_json TEXT NOT NULL
+            );",
         )?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
@@ -180,8 +186,9 @@ impl Store {
         )?;
         let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
         let mut query = db.prepare(
-            "SELECT id, started, first_output_ms, recovery_ms, recoveries, outcome
-             FROM request_timings WHERE rowid<=? ORDER BY started DESC, rowid DESC LIMIT ? OFFSET ?",
+            "SELECT r.id, started, first_output_ms, recovery_ms, recoveries, outcome, numeric_json
+             FROM request_timings r LEFT JOIN request_telemetry t ON t.id=r.id
+             WHERE r.rowid<=? ORDER BY started DESC, r.rowid DESC LIMIT ? OFFSET ?",
         )?;
         let requests = query
             .query_map(
@@ -194,6 +201,18 @@ impl Store {
                         recovery_ms: row.get(3)?,
                         recoveries: row.get(4)?,
                         outcome: row.get(5)?,
+                        timing: row
+                            .get::<_, Option<String>>(6)?
+                            .map(|encoded| {
+                                serde_json::from_str(&encoded).map_err(|error| {
+                                    rusqlite::Error::FromSqlConversionFailure(
+                                        6,
+                                        rusqlite::types::Type::Text,
+                                        Box::new(error),
+                                    )
+                                })
+                            })
+                            .transpose()?,
                     })
                 },
             )?
@@ -206,23 +225,18 @@ impl Store {
         })
     }
 
-    pub fn first_output(&self, id: Uuid, elapsed: std::time::Duration) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "UPDATE request_timings SET first_output_ms=? WHERE id=? AND first_output_ms IS NULL",
-            params![elapsed.as_millis() as i64, id.to_string()],
-        )?;
-        Ok(())
-    }
-
-    pub fn recovered(&self, id: Uuid, elapsed: std::time::Duration) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "UPDATE request_timings SET recovery_ms=?, recoveries=recoveries+1 WHERE id=?",
-            params![elapsed.as_millis() as i64, id.to_string()],
-        )?;
-        Ok(())
-    }
-
+    #[cfg(test)]
     pub fn end(&self, id: Uuid, outcome: &str, output_tokens: u64) -> Result<()> {
+        self.end_with_timing(id, outcome, output_tokens, None)
+    }
+
+    pub fn end_with_timing(
+        &self,
+        id: Uuid,
+        outcome: &str,
+        output_tokens: u64,
+        timing: Option<&crate::request_timing::RequestTiming>,
+    ) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let key_id: Option<Option<String>> = tx.query_row(
@@ -230,6 +244,27 @@ impl Store {
             params![outcome, id.to_string()],
             |row| row.get(0),
         ).optional()?;
+        if key_id.is_some()
+            && let Some(timing) = timing
+        {
+            tx.execute(
+                "INSERT INTO request_telemetry VALUES (?,?)",
+                params![id.to_string(), serde_json::to_string(timing)?],
+            )?;
+            tx.execute(
+                "UPDATE request_timings SET first_output_ms=coalesce(first_output_ms,?),
+                  recovery_ms=?, recoveries=? WHERE id=?",
+                params![
+                    timing
+                        .first_useful_output_ms
+                        .map(i64::try_from)
+                        .transpose()?,
+                    timing.recovery_ms.map(i64::try_from).transpose()?,
+                    timing.recoveries,
+                    id.to_string()
+                ],
+            )?;
+        }
         if let Some(Some(key_id)) = key_id {
             tx.execute(
                 "UPDATE api_keys SET completed=completed+?, failed=failed+?, output_tokens=output_tokens+? WHERE id=?",
@@ -241,10 +276,20 @@ impl Store {
     }
 
     pub fn expire(&self) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "DELETE FROM request_timings WHERE started<=? AND outcome IS NOT NULL",
-            [now().saturating_sub(86_400) as i64],
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let cutoff = now().saturating_sub(86_400) as i64;
+        tx.execute(
+            "DELETE FROM request_telemetry WHERE id IN (
+                SELECT id FROM request_timings WHERE started<=? AND outcome IS NOT NULL
+            )",
+            [cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM request_timings WHERE started<=? AND outcome IS NOT NULL",
+            [cutoff],
+        )?;
+        tx.commit()?;
         Ok(())
     }
 

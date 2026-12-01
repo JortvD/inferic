@@ -16,7 +16,7 @@
  from vllm.lora.request import LoRARequest
 -from vllm.outputs import CompletionOutput
 +from vllm.outputs import CompletionOutput, RequestOutput
-+from .inferic_checkpoint import InfericCheckpoint
++from .inferic_checkpoint import InfericCheckpoint, inferic_timing
  from vllm.parser import Parser, ParserManager
  from vllm.renderers import TokenizeParams
  from vllm.renderers.chat_utils import (
@@ -77,19 +77,24 @@
                  context.request_metrics = res.metrics
                  context.append_output(res)
                  # NOTE(woosuk): The stop condition is handled by the engine.
-@@ -1254,6 +1290,11 @@
+@@ -1254,6 +1290,16 @@
              finish_reason = output.finish_reason
              delta_text = output.text
              delta_token_ids = as_list(output.token_ids)
++            metrics = ctx.request_metrics
++            queued = getattr(metrics, "queued_ts", 0)
++            scheduled = getattr(metrics, "scheduled_ts", 0)
++            first_token = getattr(metrics, "first_token_ts", 0)
++            timing = inferic_timing(queued, scheduled, first_token)
 +            checkpoint = InfericCheckpoint(
 +                tokens=delta_token_ids, text=delta_text,
-+                finish_reason=output.finish_reason, stop_reason=output.stop_reason,
++                finish_reason=output.finish_reason, stop_reason=output.stop_reason, **timing,
 +            )
 +            replaying = getattr(ctx, "_inferic_replaying", False)
  
              if ctx.response_parser:
                  delta_message = ctx.response_parser.parse_delta(
-@@ -1267,6 +1308,8 @@
+@@ -1267,6 +1313,8 @@
                  delta_message = DeltaMessage(content=output.text)
  
              if not delta_message:
@@ -98,7 +103,7 @@
                  continue
              delta_message = maybe_filter_parallel_tool_calls(delta_message, request)
  
-@@ -1277,13 +1320,19 @@
+@@ -1277,13 +1325,19 @@
  
                  if processor.needs_transition(target_state, tool_call):
                      for event in processor.close_current():
@@ -123,7 +128,7 @@
  
 --- /dev/null
 +++ b/entrypoints/openai/responses/inferic_checkpoint.py
-@@ -0,0 +1,8 @@
+@@ -0,0 +1,21 @@
 +from pydantic import BaseModel
 +
 +class InfericCheckpoint(BaseModel):
@@ -132,3 +137,16 @@
 +    text: str
 +    finish_reason: str | None
 +    stop_reason: int | str | None
++    queue_ms: float | None = None
++    prefill_ms: float | None = None
++
++
++def inferic_timing(queued, scheduled, first_token):
++    return {
++        "queue_ms": (scheduled - queued) * 1000
++        if 0 < queued <= scheduled
++        else None,
++        "prefill_ms": (first_token - scheduled) * 1000
++        if 0 < scheduled <= first_token
++        else None,
++    }

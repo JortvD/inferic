@@ -141,12 +141,19 @@ impl Worker {
 }
 
 pub(crate) enum WorkerEvent {
-    Frame { ordinal: u64, pending: PendingFrame },
+    Frame {
+        ordinal: u64,
+        pending: PendingFrame,
+        received: tokio::time::Instant,
+    },
     InputSaved(CheckpointObject),
     BatchSaved(CheckpointBatch),
     CacheSaved(Arc<GpuCheckpoint>),
     Draining,
-    Failed { message: String, retryable: bool },
+    Failed {
+        message: String,
+        retryable: bool,
+    },
 }
 
 fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
@@ -631,7 +638,16 @@ async fn worker_socket(app: Shared, id: Uuid, socket: WebSocket) {
                             ordinal,
                             pending,
                         } if !staging => {
-                            deliver(&worker, id, WorkerEvent::Frame { ordinal, pending }).await
+                            deliver(
+                                &worker,
+                                id,
+                                WorkerEvent::Frame {
+                                    ordinal,
+                                    pending,
+                                    received: tokio::time::Instant::now(),
+                                },
+                            )
+                            .await
                         }
                         Report::InputSaved { id, object } if !staging => {
                             deliver(&worker, id, WorkerEvent::InputSaved(object)).await

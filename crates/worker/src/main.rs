@@ -620,11 +620,20 @@ async fn generate(
     let mut decoder = SseDecoder::default();
     let mut events = Vec::new();
     let mut saw_checkpoint = finished_prefix;
+    let mut timing_sent = false;
     while let Some(bytes) = response.chunk().await? {
         for event in decoder.push(&bytes)? {
             match event["type"].as_str() {
                 Some("inferic.checkpoint") => {
                     saw_checkpoint = true;
+                    if !timing_sent && event["prefill_ms"].is_number() {
+                        events.push(serde_json::json!({
+                            "type": "inferic.timing",
+                            "queue_ms": event["queue_ms"],
+                            "prefill_ms": event["prefill_ms"],
+                        }));
+                        timing_sent = true;
+                    }
                     let chunk = serde_json::from_value::<Chunk>(event)?;
                     writer
                         .frame(

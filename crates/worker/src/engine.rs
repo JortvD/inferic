@@ -1,4 +1,5 @@
 mod startup;
+mod weights;
 
 use crate::{
     Config,
@@ -21,7 +22,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 const PORT: u16 = 18765;
 const KV_CACHE_BYTES: u64 = 34 * 1024 * 1024 * 1024;
@@ -111,14 +112,19 @@ async fn restore_model(
     root: &Path,
     urls: &BTreeMap<String, String>,
     in_ram: bool,
+    metadata: bool,
 ) -> Result<()> {
     let total = files.iter().map(|file| file.bytes).sum();
     let target = if in_ram { "RAM" } else { "the boot disk" };
     let detail = format!("Download and verify model shards in parallel. Destination is {target}.");
     let phase = Phase::start(
         reports,
-        "model",
-        "Download and verify model weights",
+        if metadata { "model_metadata" } else { "model" },
+        if metadata {
+            "Download and verify model configuration and tokenizer"
+        } else {
+            "Download and verify model weights"
+        },
         Some(detail.clone()),
         transfer(0, total, 0, files.len()),
     )
@@ -211,11 +217,57 @@ pub async fn start(
             None,
         )
         .await;
-    let ((), (docker, patch_mounts)) = tokio::try_join!(
-        restore_model(&files, storage, reports, root, urls, plan.model_in_ram),
-        restore_runtime(reports, &config.image, root, plan.layer_budget)
-    )
-    .context("restore worker startup artifacts")?;
+    let (metadata, shards): (Vec<_>, Vec<_>) = files
+        .iter()
+        .copied()
+        .partition(|file| !file.path.ends_with(".safetensors"));
+    let gate = weights::WeightGate::reset(root).await?;
+    let (metadata_ready, metadata_received) = oneshot::channel();
+    let model = async {
+        restore_model(
+            &metadata,
+            storage,
+            reports,
+            root,
+            urls,
+            plan.model_in_ram,
+            true,
+        )
+        .await?;
+        weights::check_index(root, &metadata, &shards).await?;
+        let _ = metadata_ready.send(());
+        restore_model(
+            &shards,
+            storage,
+            reports,
+            root,
+            urls,
+            plan.model_in_ram,
+            false,
+        )
+        .await?;
+        gate.publish()
+            .await
+            .context("publish verified weight barrier")
+    };
+    let runtime = async {
+        let runtime = restore_runtime(reports, &config.image, root, plan.layer_budget).await?;
+        metadata_received
+            .await
+            .context("verified model metadata was not available")?;
+        Ok::<_, anyhow::Error>(runtime)
+    };
+    tokio::pin!(model, runtime);
+    let mut model_complete = false;
+    let (docker, patch_mounts) = tokio::select! {
+        biased;
+        result = &mut model => {
+            result?;
+            model_complete = true;
+            runtime.await?
+        }
+        result = &mut runtime => result?,
+    };
     let model_storage = if plan.model_in_ram {
         "RAM · eager safetensors loading"
     } else {
@@ -247,6 +299,49 @@ pub async fn start(
         None,
     )
     .await;
+    let inference = start_profiles(
+        &docker,
+        config,
+        reports,
+        root,
+        &patch_mounts,
+        plan.model_in_ram,
+    );
+    let started = if model_complete {
+        inference.await
+    } else {
+        tokio::try_join!(&mut model, inference).map(|((), checkpoint)| checkpoint)
+    };
+    let gpu_checkpoint = match started {
+        Ok(checkpoint) => checkpoint,
+        Err(error) => {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(8),
+                docker.output(["rm", "-f", ENGINE_NAME]),
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    if docker.in_ram() {
+        tracing::info!("keeping vLLM image layers in tmpfs while its container is running");
+    }
+    let reclaim = if plan.model_in_ram {
+        files.into_iter().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    Ok((docker, gpu_checkpoint, reclaim))
+}
+
+async fn start_profiles(
+    docker: &EngineDocker,
+    config: &Config,
+    reports: &mpsc::Sender<Report>,
+    root: &Path,
+    patch_mounts: &[String],
+    eager_weights: bool,
+) -> Result<bool> {
     let client = super::client(false)?;
     let started = Instant::now();
     let deadline = started + Duration::from_secs(300);
@@ -290,15 +385,15 @@ pub async fn start(
         .await;
             let profile = EngineProfile {
                 fast,
-                eager_weights: plan.model_in_ram,
+                eager_weights,
                 gpu_checkpoint,
             };
             let mut milestones = startup::Startup::new(reports, key, &phase);
             let result = start_engine(
-                &docker,
+                docker,
                 config.context,
                 root,
-                &patch_mounts,
+                patch_mounts,
                 &config.image,
                 &client,
                 deadline,
@@ -330,7 +425,7 @@ pub async fn start(
                     break gpu_checkpoint;
                 }
                 Err(error) => {
-                    let error = engine_error(&docker, error).await;
+                    let error = engine_error(docker, error).await;
                     let retry = profiles.peek().is_some() && Instant::now() < deadline;
                     if retry {
                         phase
@@ -347,15 +442,7 @@ Trying the next startup profile."
                 }
             }
         };
-    if docker.in_ram() {
-        tracing::info!("keeping vLLM image layers in tmpfs while its container is running");
-    }
-    let reclaim = if plan.model_in_ram {
-        files.into_iter().cloned().collect()
-    } else {
-        Vec::new()
-    };
-    Ok((docker, gpu_checkpoint, reclaim))
+    Ok(gpu_checkpoint)
 }
 
 pub async fn reclaim(
@@ -481,6 +568,11 @@ async fn start_engine(
         path(&root.join("handoff-kv"))?,
         crate::gpu_checkpoint::MOUNT
     );
+    let weight_barrier = format!(
+        "{}:{}:ro",
+        path(&root.join(weights::DIRECTORY))?,
+        weights::MOUNT
+    );
     let context_limit = context.to_string();
     let cache_bytes = KV_CACHE_BYTES.to_string();
     let port = PORT.to_string();
@@ -506,6 +598,8 @@ async fn start_engine(
         &volume,
         "-v",
         &cache,
+        "-v",
+        &weight_barrier,
         "-e",
         "PYTHONPATH=/inferic-startup:/inferic-kv",
     ];

@@ -190,6 +190,7 @@ impl<'a> ExactTiming<'a> {
             "cuda_init" => Some("Initialize CUDA and GPU worker"),
             "model_construct" => Some("Construct model"),
             "load_weights" => Some("Load model weights"),
+            "wait_weights" => Some("Wait for verified model weights"),
             "vision_profile" => Some("Profile multimodal memory"),
             "text_profile" => Some("Profile text generation"),
             "kv_allocate" => Some("Allocate KV cache"),

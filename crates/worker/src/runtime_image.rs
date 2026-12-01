@@ -25,6 +25,7 @@ const ORIGINALS: &[&str] = &[
     "v1/worker/gpu_worker.py",
     "v1/worker/gpu/model_runner.py",
     "model_executor/model_loader/base_loader.py",
+    "model_executor/model_loader/default_loader.py",
 ];
 const CHECKPOINT_HELPER: &str = "entrypoints/openai/responses/inferic_checkpoint.py";
 

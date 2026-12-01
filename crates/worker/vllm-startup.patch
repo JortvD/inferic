@@ -2,7 +2,7 @@
 +++ b/v1/worker/gpu_worker.py
 @@ -18,6 +18,7 @@
  from torch.distributed import ReduceOp
- 
+
  import vllm.envs as envs
 +from inferic_startup import phase, timed
  from vllm.config import (
@@ -10,7 +10,7 @@
      VllmConfig,
 @@ -448,6 +449,7 @@
              torch._C._accelerator_setAllocatorSettings(original_settings)
- 
+
      @instrument(span_name="Init device")
 +    @timed("cuda_init")
      def init_device(self):
@@ -18,7 +18,7 @@
              # This env var set by Ray causes exceptions with graph building.
 @@ -884,6 +886,7 @@
          logger.debug("Updated max_model_len to %d", max_model_len)
- 
+
      @instrument(span_name="Allocate KV cache")
 +    @timed("kv_initialize")
      def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
@@ -36,26 +36,26 @@
              # back to the standard CuMem pool.
 @@ -1014,6 +1018,7 @@
              self.model_runner.profile_adaptive_verification()
- 
+
      @instrument(span_name="Warmup (GPU)")
 +    @timed("warmup")
      def compile_or_warm_up_model(self) -> CompilationTimes:
          # Warmup forwards record expert load like real ones.
          with self.model_runner.eplb.suppress():
 @@ -1099,7 +1104,7 @@
- 
+
          cuda_graph_memory_bytes = 0
          if not self.model_config.enforce_eager:
 -            with self._get_cudagraph_capture_context():
 +            with phase("graph_capture"), self._get_cudagraph_capture_context():
                  cuda_graph_memory_bytes = self.model_runner.capture_model()
- 
+
          # Compare actual vs estimated CUDA graph memory (if we did profiling)
 --- a/v1/worker/gpu/model_runner.py
 +++ b/v1/worker/gpu/model_runner.py
 @@ -30,6 +30,7 @@
  import torch.nn as nn
- 
+
  import vllm.envs as envs
 +from inferic_startup import phase, skipped, timed
  from vllm.compilation.breakable_cudagraph import (
@@ -64,7 +64,7 @@
 @@ -641,6 +642,7 @@
                  kv_cache_spec[name] = replace(kv_cache_spec[name], dcp_sharded=False)
          return kv_cache_spec
- 
+
 +    @timed("kv_allocate")
      def initialize_kv_cache(
          self,
@@ -133,7 +133,7 @@
 +++ b/model_executor/model_loader/base_loader.py
 @@ -9,6 +9,7 @@
  import torch.nn as nn
- 
+
  import vllm.envs as envs
 +from inferic_startup import phase
  from vllm.config import ModelConfig, VllmConfig
@@ -159,11 +159,30 @@
                      "Initializing model took %.6f seconds",
 @@ -98,7 +100,8 @@
                  )
- 
+
              logger.debug("Loading weights on %s ...", load_device)
 -            self.load_weights(model, model_config)
 +            with phase("load_weights"):
 +                self.load_weights(model, model_config)
- 
+
              # Release transient tensors held by PyTorch's caching allocator
              # before weight post-processing and raw CUDA driver allocations.
+--- a/model_executor/model_loader/default_loader.py
++++ b/model_executor/model_loader/default_loader.py
+@@ -10,6 +10,7 @@
+ from typing import TYPE_CHECKING, cast
+
+ import torch
++from inferic_startup import wait_for_weights
+ from torch import nn
+ from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
+
+@@ -227,6 +228,8 @@
+         if subfolder is not None:
+             hf_folder = os.path.join(hf_folder, subfolder)
+
++        if hf_folder == "/model":
++            wait_for_weights()
+         hf_weights_files: list[str] = []
+         for pattern in allow_patterns:
+             hf_weights_files += glob.glob(os.path.join(hf_folder, pattern))

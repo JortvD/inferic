@@ -4,6 +4,7 @@ import json
 import time
 from contextlib import contextmanager
 from functools import wraps
+from pathlib import Path
 
 
 def emit(stage, start_ms, elapsed_ms, status):
@@ -43,3 +44,15 @@ def timed(stage):
 
 def skipped(stage):
     emit(stage, time.time_ns() // 1_000_000, 0, "skipped")
+
+
+def wait_for_weights():
+    marker = Path("/inferic-weights/ready")
+    if marker.is_file():
+        return
+    with phase("wait_weights"):
+        deadline = time.monotonic() + 300
+        while not marker.is_file():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Inferic timed out waiting for verified model weights")
+            time.sleep(0.1)

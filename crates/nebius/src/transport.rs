@@ -48,6 +48,8 @@ impl Nebius {
             "/nebius.storage.v1.BucketService/Create" => CREATE_BUCKET,
             "/nebius.storage.v1.BucketService/GetByName" => "Object Storage bucket lookup",
             "/nebius.common.v1.OperationService/Get" => "operation lookup",
+            "/nebius.compute.v1.InstanceService/Get" => "VM lookup by ID",
+            "/nebius.compute.v1.InstanceService/GetByName" => "VM lookup by name",
             "/nebius.compute.v1.InstanceService/Delete" => "VM deletion",
             "/nebius.compute.v1.DiskService/Delete" => "boot disk deletion",
             "/nebius.billing.v1.PricingPolicyService/Delete" => "spot pricing policy deletion",
@@ -74,7 +76,9 @@ impl Nebius {
             .map(tonic::Response::into_inner)
             .map_err(|status| {
                 if status.code() == Code::NotFound
-                    && (path.ends_with("/GetByName") || path.ends_with("/Delete"))
+                    && (path.ends_with("/GetByName")
+                        || path.ends_with("/Delete")
+                        || path == "/nebius.compute.v1.InstanceService/Get")
                 {
                     return Error::Missing;
                 }

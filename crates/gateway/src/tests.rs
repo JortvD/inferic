@@ -1184,6 +1184,9 @@ fn cleanup_lease_survives_reopen_and_unblocks_before_final_release() {
     store.cleanup_vm_gone(record.id).unwrap();
     assert!(!store.cleanup_blocks_launch().unwrap());
     assert_eq!(store.worker_cleanup().unwrap().len(), 1);
+    // Older persisted slots can predate worker history.
+    store.finish_spot_worker(record.id).unwrap();
+    assert!(store.worker_cleanup().unwrap().is_empty());
 }
 
 #[tokio::test]

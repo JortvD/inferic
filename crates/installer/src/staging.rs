@@ -148,7 +148,7 @@ impl Staging<'_> {
                         _ => return Err(anyhow!("staging worker connection closed before bootstrap finished")),
                     },
                     _ = poll.tick() => {
-                        if let Ok(Some(instance)) = self.project.get_instance(id).await
+                        if let Ok(Some(instance)) = self.project.get_instance(id, None).await
                             && matches!(instance.status, Status::ProvisioningFailed | Status::RuntimeError | Status::Stopped)
                         {
                             return Err(anyhow!(
@@ -165,7 +165,7 @@ impl Staging<'_> {
         match time::timeout(Duration::from_secs(240), wait).await {
             Ok(result) => result,
             Err(_) => {
-                let instance = self.project.get_instance(id).await.ok().flatten();
+                let instance = self.project.get_instance(id, None).await.ok().flatten();
                 let label = instance
                     .as_ref()
                     .map_or("".into(), |vm| format!(" {}", vm.id));
@@ -216,7 +216,11 @@ mod tests {
             Box::pin(async { anyhow::bail!("the installer must use a CPU VM") })
         }
 
-        fn get_instance(&self, _: Uuid) -> Request<'_, Option<Instance>> {
+        fn get_instance<'a>(
+            &'a self,
+            _: Uuid,
+            _: Option<&'a str>,
+        ) -> Request<'a, Option<Instance>> {
             Box::pin(async {
                 Ok(Some(Instance {
                     id: "fixture-vm".into(),
@@ -226,7 +230,11 @@ mod tests {
             })
         }
 
-        fn terminate_instance(&self, _: Uuid) -> Request<'_, bool> {
+        fn vm_inactive<'a>(&'a self, _: Uuid, _: &'a str) -> Request<'a, bool> {
+            unreachable!()
+        }
+
+        fn terminate_instance<'a>(&'a self, _: Uuid, _: Option<&'a str>) -> Request<'a, bool> {
             Box::pin(async { anyhow::bail!("cleanup belongs to the lease owner") })
         }
     }

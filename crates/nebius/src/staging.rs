@@ -132,7 +132,7 @@ impl Nebius {
 
     pub(crate) async fn create_cpu(&self, request: &InstanceRequest) -> Result<(), Error> {
         let id = request.id;
-        if self.owned_vm(id).await?.is_some() {
+        if self.owned_vm(id, None).await?.is_some() {
             return Ok(());
         }
         let operation = self.submit_vm(request, None).await?;

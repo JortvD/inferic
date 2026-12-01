@@ -43,26 +43,115 @@ impl Nebius {
         Uuid::parse_str(metadata.labels.get(TAG)?).ok()
     }
 
-    pub(crate) async fn owned_vm(&self, id: Uuid) -> Result<Option<Vm>, Error> {
-        let Some(vm) = self
-            .by_name::<Vm>(
-                &self.compute,
-                "/nebius.compute.v1.InstanceService/GetByName",
-                name(id),
-            )
-            .await?
-        else {
-            return Ok(None);
+    pub(crate) async fn owned_vm(
+        &self,
+        id: Uuid,
+        provider_id: Option<&str>,
+    ) -> Result<Option<Vm>, Error> {
+        let vm = match provider_id {
+            Some(provider_id) => match self.get_known_vm(id, provider_id).await {
+                Err(Error::Nebius(error)) if error.lookup_can_fallback() => {
+                    match self.vm_by_name(id).await? {
+                        Some(vm) => Some(vm),
+                        None => return Err(Error::Nebius(error)),
+                    }
+                }
+                result => return result,
+            },
+            None => self.vm_by_name(id).await?,
         };
+        let Some(vm) = vm else { return Ok(None) };
         let metadata = vm.metadata.as_ref().ok_or(Error::Unavailable)?;
-        if self.own_id(metadata) != Some(id) {
+        if self.own_id(metadata) != Some(id)
+            || provider_id.is_some_and(|expected| metadata.id != expected)
+        {
             return Err(Error::Rejected);
         }
         Ok(Some(vm))
     }
 
-    pub(crate) async fn vm(&self, id: Uuid) -> Result<Option<Instance>, Error> {
-        let Some(vm) = self.owned_vm(id).await? else {
+    async fn vm_by_name(&self, id: Uuid) -> Result<Option<Vm>, Error> {
+        self.lookup_cleanup_resource(
+            &self.compute,
+            "/nebius.compute.v1.InstanceService/GetByName",
+            "/nebius.compute.v1.InstanceService/List",
+            &name(id),
+            |vm: &Vm| vm.metadata.as_ref(),
+        )
+        .await
+    }
+
+    async fn lookup_cleanup_resource<T>(
+        &self,
+        channel: &Channel,
+        get: &'static str,
+        list: &'static str,
+        target: &str,
+        metadata: impl Fn(&T) -> Option<&Metadata> + Send,
+    ) -> Result<Option<T>, Error>
+    where
+        T: Message + Default + std::fmt::Debug + Send + Sync + 'static,
+    {
+        match self.by_name(channel, get, target.to_owned()).await {
+            Err(Error::Nebius(error)) if error.lookup_can_fallback() => {
+                let resources = self.list(channel, list, self.project_id()).await?;
+                Ok(resources.into_iter().find(|resource| {
+                    metadata(resource).is_some_and(|entry| {
+                        entry.name == target && entry.parent_id == self.project_id()
+                    })
+                }))
+            }
+            result => result,
+        }
+    }
+
+    pub(crate) async fn confirm_vm_inactive(
+        &self,
+        id: Uuid,
+        provider_id: &str,
+    ) -> Result<bool, Error> {
+        // With a saved ID, owned_vm only returns absence from a direct lookup.
+        Ok(match self.owned_vm(id, Some(provider_id)).await? {
+            None => true,
+            Some(vm) => vm
+                .status
+                .is_some_and(|status| status.state() == VmState::Stopped && !status.reconciling),
+        })
+    }
+
+    async fn get_known_vm(&self, id: Uuid, provider_id: &str) -> Result<Option<Vm>, Error> {
+        if !id_has_prefix(provider_id, "computeinstance-") {
+            return Err(Error::Invalid);
+        }
+        match self
+            .rpc::<_, Vm>(
+                &self.compute,
+                "/nebius.compute.v1.InstanceService/Get",
+                Id {
+                    id: provider_id.to_owned(),
+                },
+                None,
+            )
+            .await
+        {
+            Ok(vm) => {
+                let metadata = vm.metadata.as_ref().ok_or(Error::Unavailable)?;
+                if metadata.id != provider_id || self.own_id(metadata) != Some(id) {
+                    return Err(Error::Rejected);
+                }
+                Ok(Some(vm))
+            }
+            Err(Error::Missing) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub(crate) async fn vm(
+        &self,
+        id: Uuid,
+        provider_id: Option<&str>,
+    ) -> Result<Option<Instance>, Error> {
+        let Some(vm) = self.owned_vm(id, provider_id).await? else {
             return Ok(None);
         };
         let metadata = vm.metadata.ok_or(Error::Unavailable)?;
@@ -179,10 +268,12 @@ impl Nebius {
 
     async fn policy(&self, id: Uuid) -> Result<Option<String>, Error> {
         let entry = self
-            .by_name::<Resource<PricingSpec>>(
+            .lookup_cleanup_resource(
                 &self.pricing,
                 "/nebius.billing.v1.PricingPolicyService/GetByName",
-                name(id),
+                "/nebius.billing.v1.PricingPolicyService/List",
+                &name(id),
+                |policy: &Resource<PricingSpec>| policy.metadata.as_ref(),
             )
             .await?;
         let Some(entry) = entry else {
@@ -221,7 +312,7 @@ impl Nebius {
             return Err(Error::Invalid);
         }
         let id = request.id;
-        if let Some(instance) = self.vm(id).await? {
+        if let Some(instance) = self.vm(id, None).await? {
             return Ok(instance);
         }
         let offer = self
@@ -367,8 +458,12 @@ impl Nebius {
         }
     }
 
-    pub(crate) async fn terminate(&self, id: Uuid) -> Result<bool, Error> {
-        if let Some(vm) = self.owned_vm(id).await? {
+    pub(crate) async fn terminate(
+        &self,
+        id: Uuid,
+        provider_id: Option<&str>,
+    ) -> Result<bool, Error> {
+        if let Some(vm) = self.owned_vm(id, provider_id).await? {
             let metadata = vm.metadata.ok_or(Error::Unavailable)?;
             return self
                 .delete(
@@ -378,35 +473,45 @@ impl Nebius {
                 )
                 .await;
         }
+        let (disk, policy) = tokio::join!(self.release_disk(id), self.release_policy(id));
+        Ok(disk? && policy?)
+    }
+
+    async fn release_disk(&self, id: Uuid) -> Result<bool, Error> {
         let disk = self
-            .by_name::<Resource<DiskSpec>>(
+            .lookup_cleanup_resource(
                 &self.compute,
                 "/nebius.compute.v1.DiskService/GetByName",
-                format!("{}-boot", name(id)),
+                "/nebius.compute.v1.DiskService/List",
+                &format!("{}-boot", name(id)),
+                |disk: &Resource<DiskSpec>| disk.metadata.as_ref(),
             )
             .await?;
-        if let Some(metadata) = disk.and_then(|disk| disk.metadata) {
-            if self.own_id(&metadata) != Some(id) {
-                return Err(Error::Rejected);
-            }
-            return self
-                .delete(
-                    &self.compute,
-                    "/nebius.compute.v1.DiskService/Delete",
-                    metadata.id,
-                )
-                .await;
+        let Some(disk) = disk else { return Ok(true) };
+        let metadata = disk.metadata.ok_or(Error::Unavailable)?;
+        if self.own_id(&metadata) != Some(id) {
+            return Err(Error::Rejected);
         }
-        if let Some(policy) = self.policy(id).await? {
-            return self
-                .delete(
+        self.delete(
+            &self.compute,
+            "/nebius.compute.v1.DiskService/Delete",
+            metadata.id,
+        )
+        .await
+    }
+
+    async fn release_policy(&self, id: Uuid) -> Result<bool, Error> {
+        match self.policy(id).await? {
+            Some(policy) => {
+                self.delete(
                     &self.pricing,
                     "/nebius.billing.v1.PricingPolicyService/Delete",
                     policy,
                 )
-                .await;
+                .await
+            }
+            None => Ok(true),
         }
-        Ok(true)
     }
 }
 

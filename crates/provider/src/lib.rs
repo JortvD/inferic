@@ -110,6 +110,16 @@ pub trait ComputeProject: Send + Sync {
     fn prepare_artifact_bucket<'a>(&'a self, name: &'a str) -> Request<'a, ()>;
     fn start_staging<'a>(&'a self, request: &'a InstanceRequest) -> Request<'a, ()>;
     fn start_worker<'a>(&'a self, request: &'a InstanceRequest) -> Request<'a, Instance>;
-    fn get_instance(&self, id: Uuid) -> Request<'_, Option<Instance>>;
-    fn terminate_instance(&self, id: Uuid) -> Request<'_, bool>;
+    fn get_instance<'a>(
+        &'a self,
+        id: Uuid,
+        provider_id: Option<&'a str>,
+    ) -> Request<'a, Option<Instance>>;
+    /// Reports whether a known VM has stopped or disappeared without fetching diagnostics.
+    fn vm_inactive<'a>(&'a self, id: Uuid, provider_id: &'a str) -> Request<'a, bool>;
+    fn terminate_instance<'a>(
+        &'a self,
+        id: Uuid,
+        provider_id: Option<&'a str>,
+    ) -> Request<'a, bool>;
 }

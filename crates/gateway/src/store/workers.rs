@@ -348,10 +348,24 @@ impl Store {
         Ok(())
     }
 
-    pub fn worker_cleanup(&self) -> Result<Vec<(SlotRecord, bool, bool, u64)>> {
+    pub fn worker_provider_id(&self, id: Uuid) -> Result<Option<String>> {
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT instance_id FROM spot_workers WHERE id=?",
+                [id.to_string()],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
+    pub fn worker_cleanup(&self) -> Result<Vec<(SlotRecord, bool, Option<String>, u64)>> {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
-            "SELECT lease, vm_gone, instance_id IS NOT NULL, queued_at
+            "SELECT lease, vm_gone, instance_id, queued_at
              FROM worker_cleanup LEFT JOIN spot_workers USING (id) ORDER BY vm_gone, queued_at",
         )?;
         let rows = query.query_map([], |row| {
@@ -363,11 +377,11 @@ impl Store {
             ))
         })?;
         rows.map(|row| {
-            let (lease, vm_gone, had_id, queued_at) = row?;
+            let (lease, vm_gone, provider_id, queued_at) = row?;
             Ok((
                 serde_json::from_str(&lease)?,
                 vm_gone,
-                had_id,
+                provider_id,
                 queued_at as u64,
             ))
         })
@@ -375,10 +389,31 @@ impl Store {
     }
 
     pub fn cleanup_vm_gone(&self, id: Uuid) -> Result<()> {
-        self.0.lock().unwrap().execute(
-            "UPDATE worker_cleanup SET vm_gone=1 WHERE id=?",
-            [id.to_string()],
-        )?;
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = id.to_string();
+        if tx.execute(
+            "UPDATE worker_cleanup SET vm_gone=1 WHERE id=? AND vm_gone=0",
+            [&id],
+        )? > 0
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM spot_workers WHERE id=?)",
+                [&id],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            let detail = "Nebius confirmed the VM stopped or disappeared. Boot disk and pricing policy cleanup continues.";
+            entry(&tx, &id, "info", detail, None, None)?;
+            lifecycle(
+                &tx,
+                &id,
+                "release",
+                "Release Nebius resources",
+                PhaseStatus::Running,
+                Some(detail),
+            )?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -395,7 +430,7 @@ impl Store {
         let tx = db.transaction()?;
         let id = id.to_string();
         entry(&tx, &id, "info", "Nebius resources released", None, None)?;
-        tx.execute(
+        let finished = tx.execute(
             "UPDATE spot_workers SET state=CASE WHEN failed=1 THEN 'failed' ELSE 'released' END, ended_at=?
              WHERE id=? AND ended_at IS NULL",
             params![now() as i64, id],
@@ -405,14 +440,16 @@ impl Store {
             [&id],
         )?;
         tx.execute("DELETE FROM worker_cleanup WHERE id=?", [&id])?;
-        lifecycle(
-            &tx,
-            &id,
-            "release",
-            "Release Nebius resources",
-            PhaseStatus::Done,
-            Some("The VM, boot disk, and spot pricing policy have been released."),
-        )?;
+        if finished > 0 {
+            lifecycle(
+                &tx,
+                &id,
+                "release",
+                "Release Nebius resources",
+                PhaseStatus::Done,
+                Some("The VM, boot disk, and spot pricing policy have been released."),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }

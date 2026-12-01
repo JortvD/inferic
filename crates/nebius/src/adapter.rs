@@ -65,11 +65,23 @@ impl ComputeProject for Nebius {
         Box::pin(async move { Ok(self.create(request).await?) })
     }
 
-    fn get_instance(&self, id: Uuid) -> Request<'_, Option<Instance>> {
-        Box::pin(async move { Ok(self.vm(id).await?) })
+    fn get_instance<'a>(
+        &'a self,
+        id: Uuid,
+        provider_id: Option<&'a str>,
+    ) -> Request<'a, Option<Instance>> {
+        Box::pin(async move { Ok(self.vm(id, provider_id).await?) })
     }
 
-    fn terminate_instance(&self, id: Uuid) -> Request<'_, bool> {
-        Box::pin(async move { Ok(self.terminate(id).await?) })
+    fn vm_inactive<'a>(&'a self, id: Uuid, provider_id: &'a str) -> Request<'a, bool> {
+        Box::pin(async move { Ok(self.confirm_vm_inactive(id, provider_id).await?) })
+    }
+
+    fn terminate_instance<'a>(
+        &'a self,
+        id: Uuid,
+        provider_id: Option<&'a str>,
+    ) -> Request<'a, bool> {
+        Box::pin(async move { Ok(self.terminate(id, provider_id).await?) })
     }
 }

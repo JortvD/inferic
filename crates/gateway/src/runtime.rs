@@ -277,7 +277,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         )
         .await;
         if matches!(&result, Ok("preempting")) {
-            begin_handoff(app, &cloud, record, events).await?;
+            begin_handoff(app, record, events).await?;
             app.wake.notify_one();
             return Ok(());
         }
@@ -419,41 +419,43 @@ async fn supervise_cleanup(app: Shared) {
 }
 
 async fn cleanup_pass(app: &Shared, cloud: &installer::Installation) -> Result<()> {
-    for (record, vm_gone, had_id, queued_at) in app.store.worker_cleanup()? {
-        let Ok(project) = cloud.provider.project(&record.project) else {
-            tracing::warn!(worker = %record.id, "cleanup project is unavailable");
-            continue;
-        };
-        if !vm_gone {
-            let safe_to_overlap = match project.get_instance(record.id).await {
-                Ok(Some(vm)) => vm.status == Status::Stopped,
-                Ok(None) => had_id,
-                Err(_) => false,
-            };
-            if safe_to_overlap {
-                app.store.cleanup_vm_gone(record.id)?;
-                app.store.worker_log(
-                    record.id,
-                    "info",
-                    "VM stopped or gone. Remaining cleanup continues in the background.",
-                    None,
-                    None,
-                )?;
+    let mut pending = stream::iter(app.store.worker_cleanup()?)
+        .map(|(record, vm_gone, provider_id, queued_at)| async move {
+            let result = async {
+                let project = cloud.provider.project(&record.project)?;
+                cleanup_worker(app, project.as_ref(), record.id, vm_gone, provider_id.as_deref(), queued_at).await
+            }.await;
+            if let Err(error) = result {
+                tracing::warn!(worker = %record.id, %error, "worker resources are still pending cleanup");
+            }
+        }).buffer_unordered(4);
+    while pending.next().await.is_some() {}
+    Ok(())
+}
+
+async fn cleanup_worker(
+    app: &Shared,
+    project: &dyn ComputeProject,
+    id: Uuid,
+    vm_gone: bool,
+    provider_id: Option<&str>,
+    queued_at: u64,
+) -> Result<()> {
+    if !vm_gone && let Some(provider_id) = provider_id {
+        match project.vm_inactive(id, provider_id).await {
+            Ok(true) => {
+                app.store.cleanup_vm_gone(id)?;
                 app.wake.notify_one();
             }
+            Ok(false) => {}
+            Err(error) => tracing::debug!(worker = %id, %error, "could not confirm VM shutdown"),
         }
-        match project.terminate_instance(record.id).await {
-            Ok(true)
-                if vm_gone || had_id || crate::store::now().saturating_sub(queued_at) >= 60 =>
-            {
-                app.store.finish_spot_worker(record.id)?;
-                app.wake.notify_one();
-            }
-            Ok(_) => {}
-            Err(error) => {
-                tracing::warn!(worker = %record.id, %error, "worker resources are still pending cleanup")
-            }
-        }
+    }
+    if project.terminate_instance(id, provider_id).await?
+        && (vm_gone || provider_id.is_some() || crate::store::now().saturating_sub(queued_at) >= 60)
+    {
+        app.store.finish_spot_worker(id)?;
+        app.wake.notify_one();
     }
     Ok(())
 }
@@ -467,7 +469,6 @@ async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRec
 
 async fn begin_handoff(
     app: &Shared,
-    cloud: &Arc<installer::Installation>,
     record: SlotRecord,
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<()> {
@@ -482,7 +483,6 @@ async fn begin_handoff(
         *app.draining.lock().unwrap() = slot.take();
     }
     record_spot(app.store.worker_draining(record.id));
-    let cloud = cloud.clone();
     let app = app.clone();
     tokio::spawn(async move {
         let handoff = tokio::time::timeout(Duration::from_secs(50), async {
@@ -509,7 +509,7 @@ async fn begin_handoff(
         };
         record_spot(app.store.worker_releasing(record.id, &outcome, failed));
         loop {
-            match release_resources(&app, &cloud, &record).await {
+            match app.store.enqueue_worker_cleanup(&record, "draining_slot") {
                 Ok(()) => break,
                 Err(error) => {
                     tracing::warn!(worker = %record.id, %error, "draining worker cleanup will retry");
@@ -529,9 +529,13 @@ async fn release_resources(
     record: &SlotRecord,
 ) -> Result<()> {
     let project = cloud.provider.project(&record.project)?;
+    let provider_id = app.store.worker_provider_id(record.id)?;
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
-        match project.terminate_instance(record.id).await {
+        match project
+            .terminate_instance(record.id, provider_id.as_deref())
+            .await
+        {
             Ok(true) => {
                 if record.staging {
                     app.store.clear("slot")?;
@@ -732,10 +736,11 @@ async fn run_gpu(
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let id = request.id;
+    let provider_id = instance.id.as_str();
     // Keep an in-flight provider poll across select iterations.
     let provider_status = stream::unfold(poll, |mut poll| async move {
         poll.tick().await;
-        Some((project.get_instance(id).await, poll))
+        Some((project.get_instance(id, Some(provider_id)).await, poll))
     });
     tokio::pin!(provider_status);
     loop {
@@ -783,7 +788,7 @@ async fn run_gpu(
                     state(app, "booting", Some("Worker control connection restored".into()));
                 }
                 Some(SlotEvent::Disconnected(reason)) => {
-                    let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id).await;
+                    let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id, provider_id).await;
                     return Err(anyhow!(diagnostic.unwrap_or(reason)));
                 }
                 Some(SlotEvent::Handoff(_)) => return Err(anyhow!("Worker reported a handoff without a shutdown notice")),
@@ -821,7 +826,8 @@ async fn run_gpu(
             "worker did not become ready"
         );
         if reconnect_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
-            let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id).await;
+            let diagnostic =
+                observe_disconnected_vm(app, project, provider_name, request.id, provider_id).await;
             return Err(anyhow!(diagnostic.unwrap_or_else(|| {
                 "Worker startup reconnect window expired".into()
             })));
@@ -872,11 +878,12 @@ async fn observe_disconnected_vm(
     project: &dyn ComputeProject,
     provider: &str,
     id: Uuid,
+    provider_id: &str,
 ) -> Option<String> {
     // Give the guest exit report and provider state transition time to arrive before deletion.
     let observation = tokio::time::timeout(Duration::from_secs(5), async {
         sleep(Duration::from_secs(2)).await;
-        project.get_instance(id).await
+        project.get_instance(id, Some(provider_id)).await
     })
     .await;
     let (evidence, terminal) = match observation {
@@ -1009,19 +1016,66 @@ mod tests {
             })
         }
 
-        fn get_instance(
-            &self,
+        fn get_instance<'a>(
+            &'a self,
             _: Uuid,
-        ) -> inferic_provider::Request<'_, Option<inferic_provider::Instance>> {
-            Box::pin(async {
+            provider_id: Option<&'a str>,
+        ) -> inferic_provider::Request<'a, Option<inferic_provider::Instance>> {
+            Box::pin(async move {
+                assert_eq!(provider_id, Some("fixture"));
                 self.0.notify_one();
                 std::future::pending().await
             })
         }
 
-        fn terminate_instance(&self, _: Uuid) -> inferic_provider::Request<'_, bool> {
-            unreachable!()
+        fn vm_inactive<'a>(
+            &'a self,
+            _: Uuid,
+            provider_id: &'a str,
+        ) -> inferic_provider::Request<'a, bool> {
+            Box::pin(async move {
+                assert_eq!(provider_id, "fixture");
+                Ok(true)
+            })
         }
+
+        fn terminate_instance<'a>(
+            &'a self,
+            _: Uuid,
+            provider_id: Option<&'a str>,
+        ) -> inferic_provider::Request<'a, bool> {
+            Box::pin(async move {
+                assert_eq!(provider_id, Some("fixture"));
+                anyhow::bail!("disk cleanup timed out")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn confirmed_inactive_vm_allows_launch_while_disk_cleanup_retries() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let record = SlotRecord {
+            id: Uuid::new_v4(),
+            project: "fixture".into(),
+            staging: false,
+        };
+        app.store.enqueue_worker_cleanup(&record, "slot").unwrap();
+        assert!(app.store.cleanup_blocks_launch().unwrap());
+        let error = cleanup_worker(
+            &app,
+            &project,
+            record.id,
+            false,
+            Some("fixture"),
+            crate::store::now(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "disk cleanup timed out");
+        assert!(!app.store.cleanup_blocks_launch().unwrap());
+        assert_eq!(app.store.worker_cleanup().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

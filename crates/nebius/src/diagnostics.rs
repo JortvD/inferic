@@ -26,6 +26,17 @@ pub(super) const CREATE_POLICY: &str = "spot pricing policy creation";
 pub(super) const CREATE_BUCKET: &str = "Object Storage bucket creation";
 
 impl Diagnostic {
+    pub(super) fn lookup_can_fallback(&self) -> bool {
+        matches!(
+            self.code,
+            Code::Cancelled
+                | Code::DeadlineExceeded
+                | Code::Unknown
+                | Code::Unavailable
+                | Code::Internal
+        )
+    }
+
     pub(super) fn rpc(stage: &'static str, status: tonic::Status) -> Self {
         let details = RpcStatus::decode(status.details()).ok();
         let mut diagnostic = Self::from_status(

@@ -104,14 +104,48 @@ async fn service(
         while commands.recv().await.is_some() {}
         return Ok(());
     }
-    tracing::info!("waiting for artifact manifest");
-    let Some(Command::Artifacts {
-        manifest,
-        urls,
-        owner,
-    }) = commands.recv().await
-    else {
-        anyhow::bail!("gateway did not send the artifact manifest");
+    let bootstrap = Phase::start(
+        reports,
+        "artifact_bootstrap",
+        "Get worker artifact descriptor",
+        None,
+        None,
+    )
+    .await;
+    let early = match storage::bootstrap(config).await {
+        Ok(descriptor) => descriptor,
+        Err(error) => {
+            tracing::warn!(%error, "using gateway artifact descriptor");
+            bootstrap.progress(
+                Some("Object Storage bootstrap unavailable. Waiting for the gateway.".into()),
+                None,
+            );
+            None
+        }
+    };
+    let mut used_early_descriptor = early.is_some();
+    let (manifest, urls, owner) = match early {
+        Some(early) => {
+            bootstrap.done(Some("Verified Object Storage descriptor. Starting artifacts independently of the gateway.".into()), None).await;
+            (early.manifest, early.urls, early.owner)
+        }
+        None => {
+            let Some(Command::Artifacts {
+                manifest,
+                urls,
+                owner,
+            }) = commands.recv().await
+            else {
+                anyhow::bail!("gateway did not send the artifact manifest")
+            };
+            bootstrap
+                .done(
+                    Some("Received artifact descriptor from the gateway.".into()),
+                    None,
+                )
+                .await;
+            (manifest, urls, owner)
+        }
     };
     let cache = gpu_checkpoint::prepare(root).await?;
     let (docker, gpu_checkpoint, weights_to_reclaim) =
@@ -231,6 +265,9 @@ async fn service(
                 if let Some((_, flow)) = tasks.0.get(&id) {
                     flow.consumed(end);
                 }
+            }
+            Command::Artifacts { .. } if used_early_descriptor => {
+                used_early_descriptor = false;
             }
             Command::Artifacts { .. } => {
                 anyhow::bail!("worker already received an artifact manifest")

@@ -17,6 +17,75 @@ use tokio::{
 
 const RANGES_PER_ARTIFACT: usize = 8;
 
+pub async fn bootstrap(
+    config: &super::Config,
+) -> Result<Option<inferic_protocol::BootstrapArtifacts>> {
+    let Some(object) = &config.bootstrap else {
+        return Ok(None);
+    };
+    let url = reqwest::Url::parse(&object.url).context("invalid bootstrap descriptor URL")?;
+    ensure!(
+        url.scheme() == "https",
+        "bootstrap descriptor requires HTTPS"
+    );
+    const MAX_DESCRIPTOR_BYTES: usize = 2 * 1024 * 1024;
+    let bytes = tokio::time::timeout(Duration::from_secs(12), async {
+        let response = super::client(false)?
+            .get(url)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let mut response = storage_checked(response).await?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(reqwest::Error::without_url)?
+        {
+            ensure!(
+                chunk.len() <= MAX_DESCRIPTOR_BYTES - bytes.len(),
+                "worker bootstrap descriptor is too large"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<_, anyhow::Error>(bytes)
+    })
+    .await
+    .context("worker bootstrap descriptor timed out")??;
+    decode_bootstrap(config.id, &object.sha256, &bytes).map(Some)
+}
+
+fn decode_bootstrap(
+    worker: uuid::Uuid,
+    digest: &str,
+    bytes: &[u8],
+) -> Result<inferic_protocol::BootstrapArtifacts> {
+    verify_bytes(bytes, digest).context("bootstrap descriptor digest verification failed")?;
+    let descriptor: inferic_protocol::BootstrapArtifacts =
+        serde_json::from_slice(bytes).context("invalid bootstrap descriptor")?;
+    ensure!(
+        descriptor.worker == worker,
+        "bootstrap descriptor belongs to another worker"
+    );
+    descriptor.manifest.validate()?;
+    for artifact in descriptor
+        .manifest
+        .files
+        .iter()
+        .filter(|file| file.path.starts_with("model/"))
+    {
+        let url = descriptor
+            .urls
+            .get(&artifact.path)
+            .context("bootstrap descriptor is missing a model URL")?;
+        ensure!(
+            url.starts_with("https://"),
+            "bootstrap model URL requires HTTPS"
+        );
+    }
+    Ok(descriptor)
+}
+
 #[derive(Clone)]
 pub struct Storage {
     client: Client,
@@ -433,6 +502,39 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
+
+    #[test]
+    fn bootstrap_descriptor_rejects_wrong_worker_or_digest() {
+        let worker = uuid::Uuid::new_v4();
+        let paths = ["model/config.json", "model/model.safetensors"];
+        let descriptor = inferic_protocol::BootstrapArtifacts {
+            worker,
+            owner: uuid::Uuid::new_v4(),
+            manifest: Manifest {
+                release: inferic_artifacts::RELEASE.into(),
+                revision: inferic_artifacts::REVISION.into(),
+                image: inferic_artifacts::IMAGE.into(),
+                files: paths
+                    .iter()
+                    .map(|path| Artifact {
+                        path: (*path).into(),
+                        sha256: "a".repeat(64),
+                        bytes: 1,
+                        range_sha256: vec![],
+                    })
+                    .collect(),
+            },
+            urls: paths
+                .into_iter()
+                .map(|path| (path.into(), "https://storage.example/model".into()))
+                .collect(),
+        };
+        let bytes = serde_json::to_vec(&descriptor).unwrap();
+        let digest = hex::encode(Sha256::digest(&bytes));
+        assert!(decode_bootstrap(worker, &digest, &bytes).is_ok());
+        assert!(decode_bootstrap(uuid::Uuid::new_v4(), &digest, &bytes).is_err());
+        assert!(decode_bootstrap(worker, &"0".repeat(64), &bytes).is_err());
+    }
 
     #[tokio::test]
     #[ignore = "requires loopback networking"]

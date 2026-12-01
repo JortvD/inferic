@@ -261,7 +261,13 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         app.status.lock().unwrap().placement = Some(json!(offer));
         state(app, "allocating", None);
         let (reports, mut events) = mpsc::unbounded_channel();
-        let (record, request) = open_slot(app, launch, Allocation::Inference { offer, reports })?;
+        let (record, request) = open_slot(
+            app,
+            launch,
+            Allocation::Inference { offer, reports },
+            Some(&cloud.artifacts),
+        )
+        .await?;
         let result = run_gpu(
             app,
             project.as_ref(),
@@ -297,10 +303,11 @@ enum Allocation<'a> {
     },
 }
 
-fn open_slot(
+async fn open_slot(
     app: &Shared,
     launch: Launch,
     allocation: Allocation<'_>,
+    artifacts: Option<&installer::ArtifactStore>,
 ) -> Result<(SlotRecord, InstanceRequest)> {
     let staging = matches!(allocation, Allocation::Staging(_));
     let id = Uuid::new_v4();
@@ -309,6 +316,29 @@ fn open_slot(
         id,
         project: launch.project_id.clone(),
         staging,
+    };
+    let manifest = app.manifest.lock().unwrap().clone();
+    let bootstrap = if let (false, Some(artifacts), Some(manifest)) = (staging, artifacts, manifest)
+    {
+        let path = worker::worker_binary_path();
+        match tokio::time::timeout(
+            Duration::from_secs(8),
+            artifacts.prepare_bootstrap(app.owner, id, manifest, std::path::Path::new(&path)),
+        )
+        .await
+        {
+            Ok(Ok(bootstrap)) => Some(bootstrap),
+            Ok(Err(error)) => {
+                tracing::warn!(worker = %id, %error, "using gateway bootstrap after Object Storage publication failed");
+                None
+            }
+            Err(_) => {
+                tracing::warn!(worker = %id, "using gateway bootstrap after Object Storage publication timed out");
+                None
+            }
+        }
+    } else {
+        None
     };
     let cloud_init = installer::bootstrap::user_data(
         &app.origin,
@@ -319,6 +349,7 @@ fn open_slot(
         } else {
             WorkerMode::Infer
         },
+        bootstrap,
     )?;
     let reports = match allocation {
         Allocation::Staging(reports) => {
@@ -566,7 +597,7 @@ async fn stage(app: &Shared, cloud: &installer::Installation) -> Result<()> {
         .staging_step(StageStep::StartVm, None);
     let launch = staging.plan_worker().await?;
     let (reports, events) = installer::staging_channel();
-    let (record, request) = open_slot(app, launch, Allocation::Staging(reports))?;
+    let (record, request) = open_slot(app, launch, Allocation::Staging(reports), None).await?;
     let result = async {
         staging.run_worker(&app.origin, &request, events).await?;
         app.status

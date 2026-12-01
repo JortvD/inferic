@@ -16,6 +16,20 @@ pub enum WorkerMode {
 }
 
 #[derive(Serialize, Deserialize)]
+pub struct BootstrapObject {
+    pub url: String,
+    pub sha256: String,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct BootstrapArtifacts {
+    pub worker: Uuid,
+    pub owner: Uuid,
+    pub manifest: Manifest,
+    pub urls: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub origin: String,
     pub id: Uuid,
@@ -26,6 +40,8 @@ pub struct WorkerConfig {
     pub model: String,
     pub revision: String,
     pub context: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap: Option<BootstrapObject>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

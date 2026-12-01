@@ -2,8 +2,9 @@ use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
 use inferic_artifacts::{Manifest, RELEASE, SignRequest, valid_digest, valid_path};
+use inferic_protocol::{BootstrapArtifacts, BootstrapObject};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, path::Path};
 use time::OffsetDateTime;
 
 /// A private S3-compatible bucket and the gateway's credentials for it.
@@ -14,6 +15,7 @@ pub struct ArtifactStore {
     access_key: String,
     secret_key: zeroize::Zeroizing<String>,
     http: reqwest::Client,
+    worker_binary: tokio::sync::OnceCell<(String, String)>,
 }
 
 impl ArtifactStore {
@@ -35,6 +37,7 @@ impl ArtifactStore {
             access_key,
             secret_key: zeroize::Zeroizing::new(secret_key),
             http,
+            worker_binary: tokio::sync::OnceCell::new(),
         })
     }
 
@@ -44,6 +47,87 @@ impl ArtifactStore {
 
     pub fn region(&self) -> &str {
         &self.region
+    }
+
+    pub async fn prepare_bootstrap(
+        &self,
+        owner: uuid::Uuid,
+        worker: uuid::Uuid,
+        manifest: Manifest,
+        binary_path: &Path,
+    ) -> Result<crate::bootstrap::Bootstrap> {
+        let (key, digest) = self
+            .worker_binary
+            .get_or_try_init(|| async {
+                let bytes = tokio::fs::read(binary_path)
+                    .await
+                    .context("read the worker executable")?;
+                let digest = hex::encode(Sha256::digest(&bytes));
+                let key = format!("bootstrap/{owner}/binary/{digest}");
+                let response = self
+                    .http
+                    .head(self.bootstrap_url("HEAD", &key, 60)?)
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?;
+                if response.status() == reqwest::StatusCode::NOT_FOUND {
+                    self.write_bootstrap(&key, bytes).await?;
+                } else {
+                    response
+                        .error_for_status()
+                        .map_err(reqwest::Error::without_url)?;
+                }
+                Ok::<_, anyhow::Error>((key, digest))
+            })
+            .await?;
+        let binary = BootstrapObject {
+            url: self.bootstrap_url("GET", key, 900)?,
+            sha256: digest.clone(),
+        };
+        let urls = self.download_urls(&manifest)?;
+        let descriptor = serde_json::to_vec(&BootstrapArtifacts {
+            worker,
+            owner,
+            manifest,
+            urls,
+        })?;
+        let sha256 = hex::encode(Sha256::digest(&descriptor));
+        let key = format!("bootstrap/{owner}/runs/{worker}");
+        self.write_bootstrap(&key, descriptor).await?;
+        Ok(crate::bootstrap::Bootstrap {
+            binary,
+            artifacts: BootstrapObject {
+                url: self.bootstrap_url("GET", &key, 900)?,
+                sha256,
+            },
+        })
+    }
+
+    fn bootstrap_url(&self, method: &str, key: &str, seconds: u32) -> Result<String> {
+        self.presign(
+            &SignRequest {
+                method: method.into(),
+                key: key.into(),
+                query: BTreeMap::new(),
+            },
+            seconds,
+        )
+    }
+
+    async fn write_bootstrap(&self, key: &str, bytes: Vec<u8>) -> Result<()> {
+        let response = self
+            .http
+            .put(self.bootstrap_url("PUT", key, 60)?)
+            .body(bytes)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        if !response.status().is_success() {
+            return Err(inferic_artifacts::StorageError::from_response(response)
+                .await
+                .into());
+        }
+        Ok(())
     }
 
     pub fn download_urls(&self, manifest: &Manifest) -> Result<BTreeMap<String, String>> {
@@ -280,17 +364,24 @@ fn add_checkpoint_expiry(
     mut configuration: String,
     installation: uuid::Uuid,
 ) -> Result<Option<String>> {
-    let id = format!("<ID>inferic-checkpoints-{installation}</ID>");
-    if configuration.contains(&id) {
-        return Ok(None);
+    let mut changed = false;
+    for (name, prefix) in [
+        ("checkpoints", format!("checkpoints/{installation}/")),
+        ("bootstrap", format!("bootstrap/{installation}/runs/")),
+    ] {
+        let id = format!("<ID>inferic-{name}-{installation}</ID>");
+        if configuration.contains(&id) {
+            continue;
+        }
+        let index = configuration
+            .rfind("</LifecycleConfiguration>")
+            .context("unexpected lifecycle configuration response")?;
+        configuration.insert_str(index, &format!(
+            "<Rule>{id}<Filter><Prefix>{prefix}</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule>"
+        ));
+        changed = true;
     }
-    let index = configuration
-        .rfind("</LifecycleConfiguration>")
-        .context("unexpected lifecycle configuration response")?;
-    configuration.insert_str(index, &format!(
-        "<Rule>{id}<Filter><Prefix>checkpoints/{installation}/</Prefix></Filter><Status>Enabled</Status><Expiration><Days>1</Days></Expiration><NoncurrentVersionExpiration><NoncurrentDays>1</NoncurrentDays></NoncurrentVersionExpiration></Rule>"
-    ));
-    Ok(Some(configuration))
+    Ok(changed.then_some(configuration))
 }
 
 fn mac(key: &[u8], text: &str) -> Vec<u8> {

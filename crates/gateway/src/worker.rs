@@ -166,7 +166,7 @@ fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, Ap
     ))
 }
 
-fn worker_binary_path() -> String {
+pub(crate) fn worker_binary_path() -> String {
     env("INFERIC_WORKER_BINARY", "/opt/inferic/inferic-linux-amd64")
 }
 

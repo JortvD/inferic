@@ -1,9 +1,24 @@
 use anyhow::Result;
 use inferic_artifacts::{CONTEXT_LIMIT, IMAGE, MODEL, RELEASE, REVISION};
-use inferic_protocol::{WORKER_CONFIG_PATH, WorkerConfig, WorkerMode};
+use inferic_protocol::{BootstrapObject, WORKER_CONFIG_PATH, WorkerConfig, WorkerMode};
 use uuid::Uuid;
 
-pub fn user_data(origin: &str, id: Uuid, token: &str, mode: WorkerMode) -> Result<String> {
+pub struct Bootstrap {
+    pub(crate) binary: BootstrapObject,
+    pub(crate) artifacts: BootstrapObject,
+}
+
+pub fn user_data(
+    origin: &str,
+    id: Uuid,
+    token: &str,
+    mode: WorkerMode,
+    early: Option<Bootstrap>,
+) -> Result<String> {
+    let (binary, artifacts) = match early {
+        Some(early) => (Some(early.binary), Some(early.artifacts)),
+        None => (None, None),
+    };
     let config = WorkerConfig {
         origin: origin.into(),
         id,
@@ -14,16 +29,29 @@ pub fn user_data(origin: &str, id: Uuid, token: &str, mode: WorkerMode) -> Resul
         model: MODEL.into(),
         revision: REVISION.into(),
         context: CONTEXT_LIMIT,
+        bootstrap: artifacts,
     };
     let header = shell_quote(&format!("Authorization: Bearer {token}"));
     let binary_url = shell_quote(&format!("{origin}/worker/{id}/files/inferic"));
+    let fallback = format!(
+        "curl -fsS --compressed --retry 5 --retry-all-errors -H {header} {binary_url} -o /opt/inferic/inferic.partial"
+    );
+    let fetch_binary = if let Some(binary) = binary {
+        let url = shell_quote(&binary.url);
+        let checksum = shell_quote(&format!("{}  /opt/inferic/inferic.partial", binary.sha256));
+        format!(
+            "if ! (curl -fs --max-time 20 {url} -o /opt/inferic/inferic.partial && printf '%s\\n' {checksum} | sha256sum --check --status); then\n  printf '%s\\n' 'Object Storage worker bootstrap unavailable, using the gateway'\n  {fallback}\n  printf '%s\\n' {checksum} | sha256sum --check --status\nfi",
+        )
+    } else {
+        fallback
+    };
     let bootstrap = format!(
         r#"#!/bin/bash
 set -eu
 umask 077
 install -d /opt/inferic
-curl -fsS --compressed --retry 5 --retry-all-errors -H {header} \
-  {binary_url} -o /opt/inferic/inferic
+{fetch_binary}
+mv /opt/inferic/inferic.partial /opt/inferic/inferic
 chmod 700 /opt/inferic/inferic
 cat > {WORKER_CONFIG_PATH} <<'INFERIC_CONFIG'
 {}
@@ -42,7 +70,7 @@ chmod 700 /opt/inferic/worker-stopped
 cat > /etc/systemd/system/inferic-worker.service <<'INFERIC_SERVICE'
 [Unit]
 Description=Inferic inference or staging worker
-After=network.target network-online.target docker.service
+After=network.target network-online.target
 Wants=network-online.target
 
 [Service]
@@ -78,6 +106,7 @@ mod tests {
             Uuid::nil(),
             "test-token",
             WorkerMode::Stage,
+            None,
         )
         .unwrap();
         assert!(user_data.starts_with("#cloud-config\n"));

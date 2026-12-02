@@ -124,7 +124,7 @@ impl Store {
         )?;
         upgrade.execute_batch(worker_resources::SCHEMA)?;
         upgrade.execute_batch(timelines::SCHEMA)?;
-        upgrade.execute_batch(readiness::SCHEMA)?;
+        readiness::upgrade(&upgrade)?;
         readiness::record_failed_probes(&upgrade, None)?;
         upgrade.execute_batch(costs::SCHEMA)?;
         upgrade.execute_batch(checkpoints::SCHEMA)?;

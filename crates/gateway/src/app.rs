@@ -197,9 +197,9 @@ impl Dashboard {
                                 project: offer.project.as_deref().unwrap_or_default(),
                                 region: &offer.region,
                                 preset: offer.preset.as_deref().unwrap_or_default(),
-                                readiness: offer
+                                cooling: offer
                                     .readiness
-                                    .map_or(0, |estimate| estimate.basis_points),
+                                    .is_some_and(|estimate| estimate.cooldown_until.is_some()),
                             }
                         }
                         scores.compare_offers(&order(a), &order(b))

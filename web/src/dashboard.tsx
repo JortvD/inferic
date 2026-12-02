@@ -19,7 +19,7 @@ interface Offer extends Placement {
   platform: string;
   preset: string | null;
   project?: string | null;
-  readiness?: { basis_points: number; samples: number } | null;
+  readiness?: { basis_points: number; samples: number; cooldown_until?: number | null } | null;
   vram_gb_per_gpu: number | null;
   exclusion?: keyof typeof exclusionLabels | null;
 }
@@ -298,10 +298,13 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
       </div>
       {visibleOffers.length === 0 ? <p className={muted}>{offers.length ? "No eligible offers." :
         worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
-        <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / $", "Ready", "Eligibility"]} compact>
+        <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / $", "Startup", "Eligibility"]} compact>
           {visibleOffers.map((offer, index) => {
             const name = offerNames[offer.platform] ?? (offer.gpu || offer.platform).replace(/^Preemptible\s+/i, "").replace(/^NVIDIA®?\s+/i, "");
             const eligibility = offer.exclusion && exclusionLabels[offer.exclusion];
+            const readiness = offer.readiness;
+            const cooldown = readiness?.cooldown_until;
+            const history = readiness ? `${formatScore(readiness.basis_points / 100)}% historical estimate · ${readiness.samples} ${readiness.samples === 1 ? "launch" : "launches"}` : "";
             return <tr key={[offer.provider, offer.region, offer.project, offer.platform, offer.preset].join("/")}>
               <td className="text-slate-600">{offer.exclusion ? "—" : index + 1}</td>
               <td>{offer.provider}</td>
@@ -313,9 +316,12 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
               <td className="whitespace-nowrap font-medium">{formatPrice(offer.gpu_hour_microusd)}</td>
               <td>{offer.exclusion ? "—" : formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
               <td>{offer.exclusion ? "—" : formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
-              <td>{offer.readiness ? <OfferNote label={offer.readiness.samples + (offer.readiness.samples === 1 ? " launch" : " launches")}>
-                {formatScore(offer.readiness.basis_points / 100)}%
-              </OfferNote> : "—"}</td>
+              <td>{cooldown && <OfferNote label={`Temporarily lower priority after repeated startup failures. Cooldown ends at ${new Date(cooldown * 1000).toLocaleTimeString()}.`}>
+                <Badge tone="warning">Cooldown</Badge>
+              </OfferNote>}
+              {!cooldown && (readiness?.samples ? <OfferNote label={history}>
+                {formatScore(readiness.basis_points / 100)}%
+              </OfferNote> : "—")}</td>
               <td className="whitespace-nowrap">{eligibility ? <OfferNote label={eligibility[1]}><Badge tone="neutral">{eligibility[0]}</Badge></OfferNote> :
                 <Badge tone="success">Eligible</Badge>}</td>
             </tr>;

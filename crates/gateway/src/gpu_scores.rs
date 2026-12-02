@@ -17,7 +17,7 @@ pub(crate) struct OfferOrder<'a> {
     pub project: &'a str,
     pub region: &'a str,
     pub preset: &'a str,
-    pub readiness: u32,
+    pub cooling: bool,
 }
 
 impl Scores {
@@ -66,8 +66,8 @@ impl Scores {
     }
 
     pub(crate) fn compare_offers(&self, a: &OfferOrder<'_>, b: &OfferOrder<'_>) -> Ordering {
-        b.readiness
-            .cmp(&a.readiness)
+        a.cooling
+            .cmp(&b.cooling)
             .then_with(|| self.compare((a.platform, a.price), (b.platform, b.price)))
             .then_with(|| {
                 (a.price, a.project, a.platform, a.preset, a.region)
@@ -85,7 +85,7 @@ impl Scores {
                     project: &offer.project_id,
                     region: &offer.region,
                     preset: &offer.preset,
-                    readiness: readiness.for_offer(offer).basis_points,
+                    cooling: readiness.for_offer(offer).cooldown_until.is_some(),
                 }
             }
             self.compare_offers(&order(a, readiness), &order(b, readiness))

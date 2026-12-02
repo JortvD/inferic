@@ -5,7 +5,10 @@ import type { InferenceLimits } from "@/features/gateway/types";
 import { errorMessage, postJson } from "@/lib/api";
 
 import type { clientCommands } from "./clientCommands";
-import { CopyBox, copyTextStyle } from "./CopyBox";
+import { CopyBox } from "./CopyBox";
+
+const commandTextStyle =
+  "block h-[4.75rem] w-full min-w-0 py-1.5 font-mono text-[11px] leading-4 text-slate-900";
 
 export function ClientQuickStart({
   gateway,
@@ -73,8 +76,8 @@ export function ClientQuickStart({
 
   return (
     <div className="space-y-1">
-      <h3 className="text-xs font-medium text-slate-600">{client.name}</h3>
       <CopyBox
+        heading={client.name}
         label={`Copy ${client.name} command`}
         copied={!!message}
         busy={working}
@@ -86,17 +89,17 @@ export function ClientQuickStart({
             aria-label={`${client.name} command`}
             readOnly
             value={manual}
-            rows={manual.split("\n").length}
             wrap="off"
             onFocus={(event) => event.currentTarget.select()}
             spellCheck={false}
             autoComplete="off"
-            className={copyTextStyle + " w-full resize-none overflow-x-auto rounded-sm bg-transparent"}
+            className={commandTextStyle + " resize-none overflow-auto rounded-sm bg-transparent"}
           />
         ) : (
           <pre
             aria-label={`${client.name} command preview`}
-            className={copyTextStyle + " whitespace-pre-wrap py-1.5 [overflow-wrap:anywhere]"}
+            className={commandTextStyle + " overflow-x-auto overflow-y-hidden whitespace-pre"}
+            tabIndex={0}
           >
             {client.preview(gateway)}
           </pre>

@@ -12,7 +12,7 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
   return (
     <>
       <Card id="response-gateway" title="API endpoints" titleId="inference-endpoints-title" compact>
-        <div className="grid items-start gap-3 lg:grid-cols-3">
+        <div className="grid gap-3 lg:grid-cols-3">
           <CopyUrl label="Inference base URL" url={base} />
           <CopyUrl label="Chat Completions URL" url={`${base}/chat/completions`} />
           <CopyUrl label="Claude Messages URL" url={`${base}/messages`} />
@@ -55,11 +55,13 @@ function CopyUrl({ label, url }: { label: string; url: string }) {
   }
 
   return (
-    <div className="space-y-1">
+    <div className="flex flex-col gap-1">
       <p className="text-xs font-medium text-slate-600">{label}</p>
-      <CopyBox label={`Copy ${label}`} copied={copyState === "copied"} onCopy={() => void copy()}>
-        <code className={copyTextStyle + " select-all py-1.5 [overflow-wrap:anywhere]"}>{url}</code>
-      </CopyBox>
+      <div className="grid grow">
+        <CopyBox label={`Copy ${label}`} copied={copyState === "copied"} onCopy={() => void copy()}>
+          <code className={copyTextStyle + " select-all py-1.5 [overflow-wrap:anywhere]"}>{url}</code>
+        </CopyBox>
+      </div>
       <p role="status" className={copyState === "error" ? "text-sm text-rose-700" : "sr-only"}>
         {copyState === "error"
           ? "Could not copy the URL. Select it to copy manually."

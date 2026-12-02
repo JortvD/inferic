@@ -230,7 +230,8 @@ impl RuntimeCache {
 
     async fn upload(&self, archive: &Path) -> Result<bool> {
         let mut tar = Command::new("tar");
-        tar.arg("-czf")
+        tar.env("COPYFILE_DISABLE", "1")
+            .arg("-czf")
             .arg(archive)
             .arg("-C")
             .arg(&self.directory)
@@ -320,6 +321,7 @@ mod tests {
         let create = |entry| {
             let mut command = Command::new("tar");
             command
+                .env("COPYFILE_DISABLE", "1")
                 .arg("-czf")
                 .arg(&archive)
                 .arg("-C")

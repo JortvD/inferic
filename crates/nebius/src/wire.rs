@@ -42,6 +42,8 @@ pub struct Operation {
     pub id: String,
     #[prost(string, tag = "2")]
     pub description: String,
+    #[prost(message, optional, tag = "3")]
+    pub created_at: Option<Timestamp>,
     #[prost(string, tag = "4")]
     pub created_by: String,
     #[prost(message, optional, tag = "5")]

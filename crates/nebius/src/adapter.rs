@@ -1,6 +1,7 @@
 use crate::{Error, Nebius};
 use inferic_provider::{
     ComputeProject, Instance, InstanceRequest, Inventory, Launch, Placement, Provider, Request,
+    ShutdownEvidence,
 };
 use uuid::Uuid;
 
@@ -77,6 +78,19 @@ impl ComputeProject for Nebius {
         Box::pin(async move { Ok(self.confirm_vm_inactive(id, provider_id).await?) })
     }
 
+    fn shutdown_evidence<'a>(
+        &'a self,
+        provider_id: &'a str,
+        notice_at: i64,
+    ) -> Request<'a, Option<ShutdownEvidence>> {
+        Box::pin(async move {
+            let operations = self.resource_operations(provider_id).await?;
+            Ok(crate::lifecycle::lifecycle_evidence(
+                &operations,
+                Some(notice_at),
+            ))
+        })
+    }
     fn terminate_instance<'a>(
         &'a self,
         id: Uuid,

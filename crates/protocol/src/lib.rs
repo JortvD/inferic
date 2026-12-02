@@ -454,6 +454,7 @@ pub enum Report {
     Draining {
         id: Uuid,
     },
+    /// The worker received a shutdown signal. The wire name predates provider attribution.
     Preempting,
     Handoff {
         gpu: Option<GpuCheckpoint>,

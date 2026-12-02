@@ -2,7 +2,7 @@ use crate::{
     diagnostics::safe_reference,
     wire::{Operation, PricingPolicyStatus, VmState, VmStatus},
 };
-use inferic_provider::Status;
+use inferic_provider::{ShutdownEvidence, Status};
 
 pub(crate) fn completed_operation_code(operation: &Operation) -> Option<i32> {
     operation.status.as_ref().map(|status| status.code)
@@ -52,37 +52,59 @@ pub(crate) fn known_maintenance_reason(reason: &str) -> Option<&'static str> {
     })
 }
 
-fn lifecycle_evidence(operations: &[Operation]) -> Option<(i64, String)> {
+pub(crate) fn lifecycle_evidence(
+    operations: &[Operation],
+    notice_at: Option<i64>,
+) -> Option<ShutdownEvidence> {
     let lifecycle = operations
         .iter()
         .filter_map(|operation| {
             let finished = operation.finished_at.as_ref()?.seconds;
-            if completed_operation_code(operation) != Some(0) {
+            if completed_operation_code(operation) != Some(0)
+                || notice_at.is_some_and(|notice| finished < notice.saturating_sub(5))
+            {
                 return None;
             }
-            let description = operation.description.as_str();
-            let reason = if matches!(description, "Preempt Instance" | "Instance preempted") {
-                Some("Nebius recorded spot preemption")
+            let preempted = if is_operation(operation, "Preempt", "Preempt Instance")
+                || matches!(
+                    operation.description.as_str(),
+                    "Instance preempted" | "Instance was preempted"
+                ) {
+                Some(true)
             } else if is_operation(operation, "Stop", "Stop Instance") {
-                Some("Nebius recorded a Stop Instance operation")
+                // A manual stop issued after the notice cannot explain the signal.
+                if notice_at.is_some_and(|notice| {
+                    operation
+                        .created_at
+                        .as_ref()
+                        .is_none_or(|created| created.seconds > notice.saturating_add(5))
+                }) {
+                    return None;
+                }
+                Some(false)
             } else if is_operation(operation, "Start", "Start Instance") {
                 None
             } else {
                 return None;
             };
-            Some((finished, reason, operation))
+            Some((finished, preempted, operation))
         })
         .max_by_key(|(finished, _, _)| *finished);
-    match lifecycle {
-        Some((_, Some(reason), operation)) => {
-            let mut line = reason.to_owned();
-            if let Some(id) = safe_reference(&operation.id) {
-                line.push_str(&format!(" · operation {id}"));
-            }
-            Some((operation.finished_at.as_ref()?.seconds, line))
-        }
-        _ => None,
+    let (_, preempted, operation) = lifecycle?;
+    let preempted = preempted?;
+    let mut diagnostic = if preempted {
+        "Nebius recorded spot preemption"
+    } else {
+        "Nebius recorded a Stop Instance operation"
     }
+    .to_owned();
+    if let Some(id) = safe_reference(&operation.id) {
+        diagnostic.push_str(&format!(" · operation {id}"));
+    }
+    Some(ShutdownEvidence {
+        preempted,
+        diagnostic,
+    })
 }
 
 pub(crate) fn stop_diagnostic(
@@ -91,8 +113,8 @@ pub(crate) fn stop_diagnostic(
     operations_observed: bool,
     pricing: Option<&str>,
 ) -> String {
-    let mut line = match lifecycle_evidence(operations) {
-        Some((_, line)) => line,
+    let mut line = match lifecycle_evidence(operations, None) {
+        Some(evidence) => evidence.diagnostic,
         _ if status.state() == VmState::Error => {
             "Nebius reported VM state ERROR without a confirmed cause".into()
         }
@@ -176,19 +198,48 @@ mod tests {
         };
         let stopped = operation("Stop Instance", 1);
         assert!(
-            lifecycle_evidence(std::slice::from_ref(&stopped))
+            lifecycle_evidence(std::slice::from_ref(&stopped), None)
                 .unwrap()
-                .1
+                .diagnostic
                 .contains("Stop Instance")
         );
         let preempted = operation("Preempt Instance", 2);
         assert!(
-            lifecycle_evidence(&[preempted.clone(), stopped])
+            lifecycle_evidence(&[preempted.clone(), stopped], None)
                 .unwrap()
-                .1
+                .diagnostic
                 .contains("recorded spot preemption")
         );
         let restarted = operation("Start Instance", 3);
-        assert!(lifecycle_evidence(&[preempted, restarted]).is_none());
+        assert!(lifecycle_evidence(&[preempted, restarted], None).is_none());
+    }
+
+    #[test]
+    fn shutdown_notice_ignores_stale_preemptions_and_subsequent_stop_requests() {
+        let operation = |description: &str, created, finished, code| Operation {
+            id: "operation-fixture".into(),
+            description: description.into(),
+            created_at: Some(Timestamp { seconds: created }),
+            finished_at: Some(Timestamp { seconds: finished }),
+            status: Some(RpcStatus {
+                code,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let stale = operation("Instance preempted", 30, 60, 0);
+        let failed = operation("Preempt Instance", 100, 104, 13);
+        let late_stop = operation("Stop Instance", 130, 170, 0);
+        assert!(lifecycle_evidence(&[stale, failed, late_stop.clone()], Some(100)).is_none());
+
+        let stop = operation("Stop Instance", 99, 150, 0);
+        let observed = lifecycle_evidence(&[stop, late_stop.clone()], Some(100)).unwrap();
+        assert!(!observed.preempted);
+        assert!(observed.diagnostic.contains("Stop Instance"));
+
+        let preemption = operation("Instance was preempted", 99, 160, 0);
+        let observed = lifecycle_evidence(&[preemption, late_stop], Some(100)).unwrap();
+        assert!(observed.preempted);
+        assert!(observed.diagnostic.contains("operation-fixture"));
     }
 }

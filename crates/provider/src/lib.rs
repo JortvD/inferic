@@ -53,6 +53,12 @@ pub struct Instance {
     pub diagnostic: Option<String>,
 }
 
+#[derive(Debug)]
+pub struct ShutdownEvidence {
+    pub preempted: bool,
+    pub diagnostic: String,
+}
+
 #[derive(Clone, Debug)]
 pub struct Placement {
     pub offer: Offer,
@@ -138,6 +144,14 @@ pub trait ComputeProject: Send + Sync {
     ) -> Request<'a, Option<Instance>>;
     /// Reports whether a known VM has stopped or disappeared without fetching diagnostics.
     fn vm_inactive<'a>(&'a self, id: Uuid, provider_id: &'a str) -> Request<'a, bool>;
+    /// Looks for provider evidence associated with a guest shutdown notice for a known VM.
+    fn shutdown_evidence<'a>(
+        &'a self,
+        _provider_id: &'a str,
+        _notice_at: i64,
+    ) -> Request<'a, Option<ShutdownEvidence>> {
+        Box::pin(async { Ok(None) })
+    }
     fn terminate_instance<'a>(
         &'a self,
         id: Uuid,

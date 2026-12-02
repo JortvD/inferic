@@ -511,6 +511,12 @@ async fn cleanup_worker(
             Err(error) => tracing::debug!(worker = %id, %error, "could not confirm VM shutdown"),
         }
     }
+    if let Some(provider_id) = provider_id
+        && let Some(notice_at) = app.store.worker_unattributed_shutdown(id)?
+        && !attribute_shutdown(app, project, id, provider_id, notice_at, queued_at).await?
+    {
+        return Ok(());
+    }
     if project.terminate_instance(id, provider_id).await?
         && (vm_gone || provider_id.is_some() || crate::store::now().saturating_sub(queued_at) >= 60)
     {
@@ -518,6 +524,45 @@ async fn cleanup_worker(
         app.wake.notify_one();
     }
     Ok(())
+}
+
+async fn attribute_shutdown(
+    app: &Shared,
+    project: &dyn ComputeProject,
+    id: Uuid,
+    provider_id: &str,
+    notice_at: i64,
+    queued_at: u64,
+) -> Result<bool> {
+    let evidence = tokio::time::timeout(
+        Duration::from_secs(3),
+        project.shutdown_evidence(provider_id, notice_at),
+    )
+    .await;
+    let (level, diagnostic) = match evidence {
+        Ok(Ok(Some(evidence))) => (
+            if evidence.preempted {
+                "preemption"
+            } else {
+                "provider_shutdown"
+            },
+            evidence.diagnostic,
+        ),
+        // A provider operation may only appear as the VM finishes stopping.
+        // Revisit it on the next cleanup pass before deleting the instance.
+        _ if crate::store::now().saturating_sub(queued_at) < 9 => return Ok(false),
+        Ok(Ok(None)) => (
+            "provider_shutdown",
+            "Spot preemption remains unconfirmed. Nebius has no matching shutdown operation."
+                .into(),
+        ),
+        _ => (
+            "provider_shutdown",
+            "Spot preemption remains unconfirmed. Nebius operation history was unavailable.".into(),
+        ),
+    };
+    app.store.worker_log(id, level, &diagnostic, None, None)?;
+    Ok(true)
 }
 
 async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRecord) -> Result<()> {
@@ -1108,7 +1153,8 @@ pub(crate) mod tests {
         assert!(app.slot.lock().unwrap().is_none());
     }
 
-    struct SlowProvider(tokio::sync::Notify);
+    #[derive(Default)]
+    struct SlowProvider(tokio::sync::Notify, bool);
 
     impl ComputeProject for SlowProvider {
         fn plan_worker<'a>(
@@ -1169,6 +1215,20 @@ pub(crate) mod tests {
             })
         }
 
+        fn shutdown_evidence<'a>(
+            &'a self,
+            provider_id: &'a str,
+            _: i64,
+        ) -> inferic_provider::Request<'a, Option<inferic_provider::ShutdownEvidence>> {
+            Box::pin(async move {
+                assert_eq!(provider_id, "fixture");
+                Ok(self.1.then(|| inferic_provider::ShutdownEvidence {
+                    preempted: true,
+                    diagnostic: "Nebius recorded spot preemption · operation fixture".into(),
+                }))
+            })
+        }
+
         fn terminate_instance<'a>(
             &'a self,
             _: Uuid,
@@ -1185,7 +1245,7 @@ pub(crate) mod tests {
     async fn confirmed_inactive_vm_allows_launch_while_disk_cleanup_retries() {
         let dir = TestDir::new();
         let app = app(&dir);
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let record = SlotRecord {
             id: Uuid::new_v4(),
             project: "fixture".into(),
@@ -1206,6 +1266,74 @@ pub(crate) mod tests {
         assert_eq!(error.to_string(), "disk cleanup timed out");
         assert!(!app.store.cleanup_blocks_launch().unwrap());
         assert_eq!(app.store.worker_cleanup().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn cleanup_checks_shutdown_evidence_before_deleting_the_vm() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let offer = Offer {
+            project_id: "fixture".into(),
+            region: "fixture".into(),
+            platform: "fixture".into(),
+            preset: "fixture".into(),
+            gpu: "fixture".into(),
+            count: 1,
+            vram_gb_per_gpu: 80,
+            gpu_hour_microusd: 1,
+        };
+        let now = crate::store::now();
+        for confirmed in [false, true] {
+            let record = SlotRecord {
+                id: Uuid::new_v4(),
+                project: "fixture".into(),
+                staging: false,
+            };
+            app.store
+                .start_spot_worker(record.id, &record, "Nebius", &offer, None)
+                .unwrap();
+            app.store.worker_allocated_id(record.id, "fixture").unwrap();
+            app.store.worker_draining(record.id).unwrap();
+            app.store
+                .worker_releasing(record.id, "Handoff complete", WorkerEnd::Released)
+                .unwrap();
+            app.store.enqueue_worker_cleanup(&record, "slot").unwrap();
+
+            let project = SlowProvider(Default::default(), confirmed);
+            if !confirmed {
+                // No provider evidence yet. A retry should run before deletion.
+                cleanup_worker(&app, &project, record.id, false, Some("fixture"), now)
+                    .await
+                    .unwrap();
+                assert!(
+                    app.store
+                        .worker_unattributed_shutdown(record.id)
+                        .unwrap()
+                        .is_some()
+                );
+            }
+            let error = cleanup_worker(&app, &project, record.id, false, Some("fixture"), now - 10)
+                .await
+                .unwrap_err();
+            assert_eq!(error.to_string(), "disk cleanup timed out");
+            assert!(
+                app.store
+                    .worker_unattributed_shutdown(record.id)
+                    .unwrap()
+                    .is_none()
+            );
+            let detail =
+                serde_json::to_value(app.store.worker(record.id).unwrap().unwrap()).unwrap();
+            assert_eq!(detail["worker"]["spot_preempted"], confirmed);
+            assert_eq!(detail["worker"]["outcome"], "Handoff complete");
+            let entries = detail["entries"].as_array().unwrap();
+            let level = if confirmed {
+                "preemption"
+            } else {
+                "provider_shutdown"
+            };
+            assert!(entries.iter().any(|entry| entry["level"] == level));
+        }
     }
 
     fn instance_request() -> InstanceRequest {
@@ -1268,7 +1396,7 @@ pub(crate) mod tests {
     ) -> Result<&'static str> {
         let mut request = instance_request();
         request.id = id;
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         run_gpu(&app, &project, "loopback", request, &mut events).await
     }
 
@@ -1277,7 +1405,7 @@ pub(crate) mod tests {
         let dir = TestDir::new();
         let app = app(&dir);
         app.demand.store(1, Ordering::Release);
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let (_send, mut events) = mpsc::unbounded_channel();
         let run = run_gpu(&app, &project, "fixture", instance_request(), &mut events);
         tokio::pin!(run);
@@ -1315,7 +1443,7 @@ pub(crate) mod tests {
     async fn slow_provider_poll_does_not_block_worker_shutdown_notice() {
         let dir = TestDir::new();
         let app = app(&dir);
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let (send, mut events) = mpsc::unbounded_channel();
         let report = async {
             project.0.notified().await;
@@ -1334,7 +1462,7 @@ pub(crate) mod tests {
     async fn pause_releases_the_worker_only_after_admitted_requests_drain() {
         let dir = TestDir::new();
         let app = app(&dir);
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let request = instance_request();
         let (send, mut events) = mpsc::unbounded_channel();
         let (commands, _receiver) = mpsc::unbounded_channel();
@@ -1377,7 +1505,7 @@ pub(crate) mod tests {
 
         let dir = TestDir::new();
         let app = app(&dir);
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let request = instance_request();
         let id = request.id;
         let (reports, mut events) = mpsc::unbounded_channel();
@@ -1441,7 +1569,7 @@ pub(crate) mod tests {
         *app.idle_secs.lock().unwrap() = 35;
         app.demand.store(1, Ordering::Release);
         let request = instance_request();
-        let project = SlowProvider(tokio::sync::Notify::new());
+        let project = SlowProvider::default();
         let (reports, mut events) = mpsc::unbounded_channel();
         let (commands, _receiver) = mpsc::unbounded_channel();
         let worker = Arc::new(worker::Worker::new(request.id, commands));

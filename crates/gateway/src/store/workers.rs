@@ -17,7 +17,8 @@ type CleanupEntry = (SlotRecord, bool, Option<String>, u64);
 
 const PAGE_SIZE: usize = 20;
 const FIELDS: &str =
-    "id, offer, model, revision, state, started_at, ready_ms, ended_at, instance_id, outcome";
+    "id, offer, model, revision, state, started_at, ready_ms, ended_at, instance_id, outcome,
+     EXISTS(SELECT 1 FROM spot_worker_entries WHERE worker_id=spot_workers.id AND level='preemption')";
 
 #[derive(Serialize)]
 pub struct WorkerRecord {
@@ -31,6 +32,7 @@ pub struct WorkerRecord {
     ended_at: Option<i64>,
     instance_id: Option<String>,
     outcome: Option<String>,
+    spot_preempted: bool,
 }
 
 #[derive(Serialize)]
@@ -396,6 +398,17 @@ impl Store {
             .flatten())
     }
 
+    pub fn worker_unattributed_shutdown(&self, id: Uuid) -> Result<Option<i64>> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT min(at) FROM spot_worker_entries WHERE worker_id=?1 AND level='shutdown'
+             AND NOT EXISTS (
+               SELECT 1 FROM spot_worker_entries WHERE worker_id=?1 AND level IN ('preemption', 'provider_shutdown')
+             )",
+            [id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn worker_cleanup(&self) -> Result<Vec<CleanupEntry>> {
         let db = self.0.lock().unwrap();
         let mut query = db.prepare(
@@ -506,7 +519,7 @@ impl Store {
                 });
             }
             workers.push(read_worker(row)?);
-            cursor = Some(row.get(10)?);
+            cursor = Some(row.get(11)?);
         }
         Ok(WorkerPage {
             workers,
@@ -689,6 +702,7 @@ fn read_worker(row: &Row<'_>) -> rusqlite::Result<WorkerRecord> {
         ended_at: row.get(7)?,
         instance_id: row.get(8)?,
         outcome: row.get(9)?,
+        spot_preempted: row.get(10)?,
     })
 }
 

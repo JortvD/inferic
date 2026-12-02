@@ -994,7 +994,7 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
         &app,
         id,
         if preempting {
-            "Provider preemption"
+            "Worker received SIGTERM"
         } else {
             "Worker control connection lost"
         },

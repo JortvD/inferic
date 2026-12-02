@@ -69,7 +69,7 @@ pub async fn service(
                 if update.is_ok() && notice.borrow().is_some() {
                     preempted = true;
                     break Terminal { status:Status::Interrupted, restored:false,
-                        reason:Some("Provider preemption".into()) };
+                        reason:Some("Worker received SIGTERM".into()) };
                 }
             }
             command = commands.recv() => match command {

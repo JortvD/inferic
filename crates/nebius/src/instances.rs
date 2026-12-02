@@ -206,7 +206,10 @@ impl Nebius {
         }))
     }
 
-    async fn resource_operations(&self, id: &str) -> Result<Vec<Operation>, Error> {
+    pub(crate) async fn resource_operations(&self, id: &str) -> Result<Vec<Operation>, Error> {
+        if !id_has_prefix(id, "computeinstance-") {
+            return Err(Error::Invalid);
+        }
         let page: Page<Operation> = self
             .rpc(
                 &self.compute,

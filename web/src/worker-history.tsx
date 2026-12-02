@@ -24,6 +24,7 @@ interface Worker {
   ended_at: number | null;
   instance_id: string | null;
   outcome: string | null;
+  spot_preempted: boolean;
 }
 
 interface Entry {
@@ -159,6 +160,7 @@ export function WorkerHistory() {
         <td>{worker.offer.region}</td>
         <td>
           <WorkerStatus state={worker.state} />
+          {worker.spot_preempted && <p className="mt-1 text-xs text-slate-700">Nebius spot preemption</p>}
           {worker.state === "failed" && worker.outcome && <p
             className="mt-1 max-w-xs truncate text-xs text-slate-700" title={worker.outcome}>
             {worker.outcome}
@@ -401,6 +403,7 @@ function WorkerOutcome({ data }: { data: WorkerDetail }) {
   const handoff = phases.find(phase => phase.key === "drain");
   const gpu = phases.find(phase => phase.key === "gpu_export");
   const connection = latest.find(entry => entry.level === "connection");
+  const shutdown = latest.find(entry => entry.level === "preemption" || entry.level === "provider_shutdown");
   const provider = latest.find(entry => entry.level === "provider");
   const service = latest.find(entry => entry.level === "service");
   const outcomeEntry = latest.find(entry => entry.message === worker.outcome);
@@ -416,6 +419,7 @@ function WorkerOutcome({ data }: { data: WorkerDetail }) {
       (failed ? "bg-rose-50 text-rose-950" : "bg-slate-50 text-slate-900")}>{cause}</p>
     <dl className="mt-3 grid gap-x-6 gap-y-3 sm:grid-cols-2">
       {connection && <OutcomeEvidence label="Gateway connection" message={connection.message} at={connection.at} />}
+      {shutdown && <OutcomeEvidence label="Shutdown cause" message={shutdown.message} at={shutdown.at} />}
       {provider && <OutcomeEvidence label="Provider status" message={provider.message} at={provider.at} />}
       {service && <OutcomeEvidence label="Guest service exit" message={service.message} at={service.at} />}
       {showHandoff && <>

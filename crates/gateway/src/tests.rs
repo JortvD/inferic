@@ -3069,7 +3069,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
                 Evidence::Terminal(Terminal {
                     status: Status::Interrupted,
                     restored: false,
-                    reason: Some("Provider preemption".into()),
+                    reason: Some("Worker received SIGTERM".into()),
                 }),
             ),
         })
@@ -3086,7 +3086,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     let row = serde_json::to_value(app.store.benchmark_run(id).unwrap().unwrap()).unwrap();
     assert_eq!(row["status"], "interrupted");
     assert_eq!(row["last_ack"], 2);
-    assert_eq!(row["reason"], "Provider preemption");
+    assert_eq!(row["reason"], "Worker received SIGTERM");
     assert!(app.benchmark.lock().unwrap().current.is_none());
     assert_eq!(
         app.store

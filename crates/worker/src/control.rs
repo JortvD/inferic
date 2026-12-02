@@ -28,7 +28,6 @@ pub(super) async fn run(
     let mut phases: Vec<inferic_protocol::WorkerPhase> = Vec::new();
     let mut ready = None;
     let mut benchmark_available = false;
-    let mut engine_recovering = false;
     let mut resources = None;
     let runner = inference.then(uuid::Uuid::new_v4);
     let mut assigned = false;
@@ -57,7 +56,12 @@ pub(super) async fn run(
                     if let Report::Failed { id: None, message, .. } = report {
                         anyhow::bail!("{message}");
                     }
-                    remember_startup(report, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
+                    if let Some(snapshot) = startup_snapshot(&report) {
+                        remember_startup(snapshot, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
+                    }
+                    if matches!(report, Report::EngineRecovering) {
+                        queue_report(&mut reports, report)?;
+                    }
                 }
                 _ = async {
                     #[cfg(unix)]
@@ -87,8 +91,6 @@ pub(super) async fn run(
             }
             if let Some(context) = ready {
                 send_report(&mut connected, &Report::Ready { context }).await?;
-            } else if engine_recovering {
-                send_report(&mut connected, &Report::EngineRecovering).await?;
             }
             let mut ping = tokio::time::interval(Duration::from_secs(15));
             let mut last_read = Instant::now();
@@ -155,25 +157,14 @@ pub(super) async fn run(
                     report = outgoing.recv() => {
                         let Some(report) = report else { return Ok(()) };
                         let stop = matches!(report, Report::Handoff { .. } | Report::Failed { id: None, .. });
-                        if matches!(report, Report::EngineRecovering) {
-                            engine_recovering = true;
-                            ready = None;
-                            benchmark_available = false;
-                        } else if matches!(report, Report::Ready { .. }) {
-                            engine_recovering = false;
-                        }
                         if inference
-                            && (!assigned || matches!(report, Report::Ready { .. } | Report::BenchmarkAvailable))
+                            && (!assigned || matches!(report, Report::EngineRecovering | Report::Ready { .. } | Report::BenchmarkAvailable))
                             && let Some(snapshot) = startup_snapshot(&report)
                         {
                             remember_startup(snapshot, &mut phases, &mut ready, &mut resources, &mut benchmark_available);
                         }
                         if inference && replayable(&report) {
-                            let sequence = reports.next();
-                            let message = serde_json::to_string(&Report::Reliable { sequence, message: Box::new(report) })?;
-                            if !reports.push(sequence, message.clone()) {
-                                anyhow::bail!(ReplayExhausted);
-                            }
+                            let message = queue_report(&mut reports, report)?;
                             send_control(&mut connected, Message::Text(message.into())).await?;
                         } else {
                             send_report(&mut connected, &report).await?;
@@ -210,10 +201,23 @@ impl std::fmt::Display for ReplayExhausted {
 }
 impl std::error::Error for ReplayExhausted {}
 
+fn queue_report(outbox: &mut Outbox, report: Report) -> Result<String> {
+    let sequence = outbox.next();
+    let message = serde_json::to_string(&Report::Reliable {
+        sequence,
+        message: Box::new(report),
+    })?;
+    if !outbox.push(sequence, message.clone()) {
+        anyhow::bail!(ReplayExhausted);
+    }
+    Ok(message)
+}
+
 fn replayable(report: &Report) -> bool {
     matches!(
         report,
-        Report::Attempt { .. }
+        Report::EngineRecovering
+            | Report::Attempt { .. }
             | Report::Frame { .. }
             | Report::InputSaved { .. }
             | Report::BatchSaved { .. }
@@ -289,6 +293,7 @@ fn startup_snapshot(report: &Report) -> Option<Report> {
         }),
         Report::Resources { sample } => Some(Report::Resources { sample: *sample }),
         Report::Ready { context } => Some(Report::Ready { context: *context }),
+        Report::EngineRecovering => Some(Report::EngineRecovering),
         Report::BenchmarkAvailable => Some(Report::BenchmarkAvailable),
         _ => None,
     }
@@ -303,6 +308,10 @@ fn remember_startup(
 ) {
     match report {
         Report::Ready { context } => *ready = Some(context),
+        Report::EngineRecovering => {
+            *ready = None;
+            *benchmark_available = false;
+        }
         Report::BenchmarkAvailable => *benchmark_available = true,
         Report::Resources { sample } => {
             *resources = Some(inferic_protocol::WorkerResources {
@@ -402,5 +411,86 @@ mod tests {
             drop(report);
             worker.await.unwrap().unwrap();
         }).await.unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn reconnect_replays_unacknowledged_engine_restart_before_ready() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = Config {
+                origin: format!("ws://{}", listener.local_addr().unwrap()),
+                id: uuid::Uuid::new_v4(),
+                token: "fixture".into(),
+                mode: WorkerMode::Infer,
+                release: String::new(),
+                image: String::new(),
+                model: String::new(),
+                revision: String::new(),
+                context: 65536,
+                capacity: Default::default(),
+                bootstrap: None,
+            };
+            let (reports, mut outgoing) = mpsc::channel(16);
+            let (commands, mut incoming) = mpsc::channel(16);
+            let (notice, _) = watch::channel(None);
+            let (attached, _) = watch::channel(false);
+            let transport = tokio::spawn(async move {
+                run(&config, &commands, &mut outgoing, &notice, &attached).await
+            });
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            let command = Command::Reliable {
+                sequence: 1,
+                message: Box::new(Command::BenchmarkStart {
+                    id: uuid::Uuid::new_v4(),
+                    mode: inferic_protocol::benchmark::Mode::Simple,
+                }),
+            };
+            socket
+                .send(Message::Text(serde_json::to_string(&command).unwrap().into()))
+                .await
+                .unwrap();
+            incoming.recv().await.unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::ControlAck { sequence: 1 }));
+
+            reports.send(Report::EngineRecovering).await.unwrap();
+            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            // Both writes reached the old socket, but the Gateway did not apply
+            // either report before the transport went away.
+            receive(&mut socket).await;
+            assert!(matches!(receive(&mut socket).await, Report::Ready { .. }));
+            socket.close(None).await.unwrap();
+
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::ControlAck { sequence: 1 }));
+            assert!(matches!(
+                receive(&mut socket).await,
+                Report::Reliable { sequence: 1, message } if matches!(*message, Report::EngineRecovering)
+            ));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            socket
+                .send(Message::Text(
+                    serde_json::to_string(&Command::ControlAck { sequence: 1 })
+                        .unwrap()
+                        .into(),
+                ))
+                .await
+                .unwrap();
+
+            socket.close(None).await.unwrap();
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::ControlAck { sequence: 1 }));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            drop(reports);
+            transport.await.unwrap().unwrap();
+        })
+        .await
+        .expect("worker control should finish the reconnect fixture");
     }
 }

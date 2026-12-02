@@ -10,9 +10,10 @@ const HOUR: f64 = 3_600_000.0;
 const GIB: f64 = 1_073_741_824.0;
 pub(crate) const SETTING: &str = "cost_rates";
 
-pub(super) const SCHEMA: &str = "
+const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS cost_turn (
-        id TEXT PRIMARY KEY, key_id TEXT NOT NULL, ended INTEGER, completed INTEGER
+        id TEXT PRIMARY KEY, key_id TEXT NOT NULL, ended INTEGER, completed INTEGER,
+        input_tokens INTEGER, output_tokens INTEGER
     );
     CREATE INDEX IF NOT EXISTS cost_turn_end ON cost_turn(ended);
     CREATE TABLE IF NOT EXISTS cost_worker (
@@ -76,8 +77,29 @@ impl Estimate {
 }
 
 #[derive(Default, Serialize)]
+pub(crate) struct TokenEstimate {
+    microusd: f64,
+    tokens: u64,
+    missing: BTreeSet<&'static str>,
+}
+
+impl TokenEstimate {
+    fn add(&mut self, tokens: Option<u64>, cost: &Estimate) {
+        if let Some(tokens) = tokens {
+            self.tokens += tokens;
+            self.microusd += cost.microusd;
+            self.missing.extend(&cost.missing);
+        } else {
+            self.missing.insert("token_usage");
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
 pub(crate) struct Report {
     pub(crate) inference: Estimate,
+    pub(crate) input_tokens: TokenEstimate,
+    pub(crate) output_tokens: TokenEstimate,
     pub(crate) unallocated: Estimate,
     pub(crate) benchmark: Estimate,
     pub(crate) keys: BTreeMap<String, Estimate>,
@@ -92,6 +114,8 @@ struct Turn {
     ended: Option<i64>,
     completed: bool,
     visible: bool,
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
 }
 
 struct Attempt {
@@ -253,6 +277,8 @@ impl Meter {
                 estimate.completed = 1;
                 if turn.visible {
                     report.inference.add(&estimate);
+                    report.input_tokens.add(turn.input_tokens, &estimate);
+                    report.output_tokens.add(turn.output_tokens, &estimate);
                     report.keys.entry(turn.key).or_default().add(&estimate);
                     if turn
                         .ended
@@ -296,10 +322,43 @@ pub(super) fn admit(db: &Connection, id: &str, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn terminal(db: &Connection, id: &str, completed: bool) -> Result<()> {
+pub(super) fn upgrade(db: &Connection) -> Result<()> {
+    db.execute_batch(SCHEMA)?;
+    let has_token_usage: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pragma_table_info('cost_turn') WHERE name='input_tokens')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_token_usage {
+        db.execute_batch(
+            "ALTER TABLE cost_turn ADD COLUMN input_tokens INTEGER;
+             ALTER TABLE cost_turn ADD COLUMN output_tokens INTEGER;
+             UPDATE cost_turn AS c
+             SET input_tokens=json_extract(t.numeric_json,'$.prompt_tokens'),
+                 output_tokens=json_extract(t.numeric_json,'$.output_tokens')
+             FROM request_telemetry t WHERE c.id=t.id AND c.completed=1",
+        )?;
+    }
+    Ok(())
+}
+
+pub(super) fn terminal(
+    db: &Connection,
+    id: &str,
+    completed: bool,
+    input_tokens: Option<u64>,
+    output_tokens: u64,
+) -> Result<()> {
     db.execute(
-        "UPDATE cost_turn SET ended=?, completed=? WHERE id=? AND ended IS NULL",
-        params![utc_ms(), completed, id],
+        "UPDATE cost_turn SET ended=?, completed=?, input_tokens=?, output_tokens=?
+         WHERE id=? AND ended IS NULL",
+        params![
+            utc_ms(),
+            completed,
+            input_tokens.map(i64::try_from).transpose()?,
+            i64::try_from(output_tokens)?,
+            id,
+        ],
     )?;
     Ok(())
 }
@@ -429,9 +488,12 @@ impl Store {
             overhead: BTreeMap::new(),
             benchmark: Estimate::default(),
         };
-        let mut turns = db.prepare("SELECT t.id,t.key_id,t.ended,coalesce(t.completed,0),
-            ?2 IS NULL OR coalesce(k.owner=?2,0) FROM cost_turn t LEFT JOIN api_keys k ON k.id=t.key_id
-            WHERE t.ended>=?1 OR t.ended IS NULL")?;
+        let mut turns = db.prepare(
+            "SELECT t.id,t.key_id,t.ended,coalesce(t.completed,0),
+            ?2 IS NULL OR coalesce(k.owner=?2,0), t.input_tokens, t.output_tokens
+            FROM cost_turn t LEFT JOIN api_keys k ON k.id=t.key_id
+            WHERE t.ended>=?1 OR t.ended IS NULL",
+        )?;
         let turns = turns
             .query_map(params![lower, owner], |r| {
                 Ok(Turn {
@@ -440,6 +502,8 @@ impl Store {
                     ended: r.get(2)?,
                     completed: r.get(3)?,
                     visible: r.get(4)?,
+                    input_tokens: r.get::<_, Option<i64>>(5)?.map(|tokens| tokens as u64),
+                    output_tokens: r.get::<_, Option<i64>>(6)?.map(|tokens| tokens as u64),
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -613,6 +677,8 @@ mod tests {
             ended: Some(1_000),
             completed,
             visible,
+            input_tokens: if id == "b" { None } else { Some(200) },
+            output_tokens: Some(50),
         };
         let report = meter.resolve(
             vec![
@@ -626,8 +692,57 @@ mod tests {
         assert_eq!(report.unallocated.microusd, 0.0);
         assert_eq!(report.inference.microusd, 1_200.0);
         assert_eq!(report.inference.completed, 2);
+        assert_eq!(report.input_tokens.tokens, 200);
+        assert_eq!(report.input_tokens.microusd, 650.0);
+        assert!(report.input_tokens.missing.contains("token_usage"));
+        assert_eq!(report.output_tokens.tokens, 100);
+        assert_eq!(report.output_tokens.microusd, 1_200.0);
+        assert!(!report.output_tokens.missing.contains("token_usage"));
         assert_eq!(report.keys["a"].microusd, 650.0);
         assert_eq!(report.turns["b"].microusd, 550.0);
+    }
+
+    #[test]
+    fn token_usage_survives_expiry_and_backfills_from_retained_telemetry() {
+        let dir = crate::tests::TestDir::new();
+        let path = dir.0.join("costs.sqlite3");
+        let store = Store::open(&path).unwrap();
+        let key = store
+            .create_api_key("costs", None, None)
+            .unwrap()
+            .unwrap()
+            .id
+            .to_string();
+        let complete = |store: &Store, input, output| {
+            let id = Uuid::new_v4();
+            let mut timing = crate::request_timing::RequestTiming::default();
+            timing.prompt_tokens = Some(input);
+            timing.output_tokens = output;
+            assert!(store.admit_request(id, &key).unwrap());
+            store
+                .end_with_timing(id, "Completed", output, Some(&timing))
+                .unwrap();
+        };
+        complete(&store, 700, 60);
+        let db = store.0.lock().unwrap();
+        db.execute_batch(
+            "ALTER TABLE cost_turn DROP COLUMN input_tokens;
+             ALTER TABLE cost_turn DROP COLUMN output_tokens;",
+        )
+        .unwrap();
+        drop(db);
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        complete(&store, 300, 40);
+        {
+            let db = store.0.lock().unwrap();
+            db.execute("UPDATE request_timings SET started=0", [])
+                .unwrap();
+        }
+        store.expire().unwrap();
+        let report = store.cost_report(7, None).unwrap();
+        assert_eq!(report.input_tokens.tokens, 1_000);
+        assert_eq!(report.output_tokens.tokens, 100);
     }
 
     #[test]

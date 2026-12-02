@@ -125,7 +125,7 @@ impl Store {
         upgrade.execute_batch(worker_resources::SCHEMA)?;
         upgrade.execute_batch(timelines::SCHEMA)?;
         spot_penalties::upgrade(&upgrade)?;
-        upgrade.execute_batch(costs::SCHEMA)?;
+        costs::upgrade(&upgrade)?;
         upgrade.execute_batch(checkpoints::SCHEMA)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
@@ -246,7 +246,13 @@ impl Store {
             |row| row.get(0),
         ).optional()?;
         if key_id.is_some() {
-            costs::terminal(&tx, &id.to_string(), outcome == "Completed")?;
+            costs::terminal(
+                &tx,
+                &id.to_string(),
+                outcome == "Completed",
+                timing.and_then(|timing| timing.prompt_tokens),
+                output_tokens,
+            )?;
             let code = match outcome {
                 "Completed" => "completed",
                 "Incomplete" => "incomplete",

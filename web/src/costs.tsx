@@ -3,9 +3,12 @@ import { apiFetch, errorMessage, post } from "./api";
 import { Button, Card, Field, Input, muted, Notice, Select } from "./ui";
 
 export type Cost = { microusd: number; completed: number; missing: string[] };
+type TokenCost = { microusd: number; tokens: number; missing: string[] };
 type Rates = Record<(typeof rates)[number][0], number | null>;
 type Report = {
   inference: Cost;
+  input_tokens: TokenCost;
+  output_tokens: TokenCost;
   unallocated: Cost;
   benchmark: Cost;
   keys: Record<string, Cost>;
@@ -67,9 +70,18 @@ export function CostPeriod({ days, choose }: { days: number; choose: (value: num
 
 export function CostValue({ value, perTurn = false }: { value?: Cost; perTurn?: boolean }) {
   if (!value || (perTurn && !value.completed)) return <>—</>;
+  return <EstimatedMoney microusd={value.microusd / (perTurn ? value.completed : 1)} partial={!!value.missing.length} />;
+}
+
+function TokenCostValue({ value }: { value?: TokenCost }) {
+  if (!value?.tokens) return <>—</>;
+  return <EstimatedMoney microusd={value.microusd * 1_000_000 / value.tokens} partial={!!value.missing.length} />;
+}
+
+function EstimatedMoney({ microusd, partial }: { microusd: number; partial: boolean }) {
   return <span className="whitespace-nowrap tabular-nums">
-    {money(value.microusd / (perTurn ? value.completed : 1))}
-    {!!value.missing.length && <sup className="ml-0.5" title="Partial estimate">
+    {money(microusd)}
+    {partial && <sup className="ml-0.5" title="Partial estimate">
       <span aria-hidden="true">*</span><span className="sr-only">Partial estimate</span>
     </sup>}
   </span>;
@@ -87,6 +99,8 @@ export function CostSummary({ data, admin, period }: {
       <div><dt className={muted}>Period spend</dt><dd><CostValue value={report.inference} /></dd></div>
       <div><dt className={muted}>Completed turns</dt><dd>{report.inference.completed.toLocaleString()}</dd></div>
       <div><dt className={muted}>Cost per completed turn</dt><dd><CostValue value={report.inference} perTurn /></dd></div>
+      <div><dt className={muted}>Cost per 1M input tokens</dt><dd><TokenCostValue value={report.input_tokens} /></dd></div>
+      <div><dt className={muted}>Cost per 1M output tokens</dt><dd><TokenCostValue value={report.output_tokens} /></dd></div>
       {admin && <>
         <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} /></dd></div>
         <div><dt className={muted}>Benchmark spend</dt><dd><CostValue value={report.benchmark} /></dd></div>

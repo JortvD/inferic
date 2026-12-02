@@ -84,6 +84,8 @@ export interface GatewayStatus {
   requests: number;
   idle_seconds: number;
   startup_warm_timeout_seconds: number;
+  planned_migration: { enabled: boolean; improvement_percent: number };
+  migration_candidate: string | null;
   allocation_timeout_seconds: number;
   handoff: HandoffSettings;
   inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };

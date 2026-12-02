@@ -728,3 +728,117 @@ with openai.OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0,
         tokio::join!(client, serve);
     }).await.unwrap();
 }
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn planned_migration_keeps_streaming_then_resumes_with_the_old_gpu_checkpoint() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let RunningWorker {
+            wire: mut old,
+            id: old_id,
+            lifecycle,
+            ..
+        } = gateway.start_worker(&app).await;
+        let endpoint = format!("http://{}/v1/responses", gateway.public);
+        let prompt = || {
+            gateway
+                .client
+                .post(&endpoint)
+                .bearer_auth(TOKEN)
+                .header("inferic-resume", "true")
+                .json(&json!({"model":"inferic","input":"fixture","stream":true}))
+        };
+        let mut recovering =
+            SseReader::new(prompt().send().await.unwrap().error_for_status().unwrap());
+        let Command::Infer { id, attempt: 1, .. } = old.receive().await else {
+            panic!("first request must reach the serving worker");
+        };
+        old.frame(id, Some(chunk(vec![1], "first")), vec![text_delta("first")])
+            .await;
+        assert_eq!(recovering.next().await.unwrap().1["delta"], "first");
+
+        let (new_id, replacement) = runtime::tests::start_loopback_replacement(&app, old_id).await;
+        let mut new = LoopbackWorker::new(
+            LoopbackWorker::connect(gateway.public, new_id, Some(Uuid::new_v4())).await,
+        );
+        assert!(matches!(new.receive().await, Command::Artifacts { .. }));
+        let mut finishing =
+            SseReader::new(prompt().send().await.unwrap().error_for_status().unwrap());
+        let Command::Infer {
+            id: finishing_id,
+            attempt: 1,
+            ..
+        } = old.receive().await
+        else {
+            panic!("a request during replacement startup must reach the old worker");
+        };
+
+        new.ready().await;
+        assert!(matches!(old.receive().await, Command::PlannedDrain));
+        assert_eq!(lifecycle.await.unwrap().unwrap(), "migrated");
+        let mut fresh = SseReader::new(prompt().send().await.unwrap().error_for_status().unwrap());
+        let Command::Infer {
+            id: fresh_id,
+            attempt: 1,
+            ..
+        } = new.receive().await
+        else {
+            panic!("a request after cutover must reach the replacement");
+        };
+
+        let complete =
+            || json!({"type":"response.completed","response":{"status":"completed","output":[]}});
+        old.frame(finishing_id, None, vec![complete()]).await;
+        assert_eq!(
+            finishing.next().await.unwrap().1["type"],
+            "response.completed"
+        );
+        old.send(Report::Handoff {
+            gpu: Some(inferic_protocol::GpuCheckpoint {
+                worker: old_id,
+                files: Vec::new(),
+            }),
+        })
+        .await;
+        let Command::Infer {
+            id: resumed,
+            attempt: 2,
+            gpu: Some(snapshot),
+            tail,
+            ..
+        } = new.receive().await
+        else {
+            panic!("unfinished inference must resume from the old GPU checkpoint");
+        };
+        assert_eq!(resumed, id);
+        assert_eq!(snapshot.worker, old_id);
+        assert_eq!(tail.len(), 1);
+        new.send(Report::Frame {
+            id,
+            ordinal: 1,
+            pending: pending(Some(chunk(vec![2], " second")), vec![text_delta(" second")]),
+        })
+        .await;
+        new.send(Report::Frame {
+            id,
+            ordinal: 2,
+            pending: pending(None, vec![complete()]),
+        })
+        .await;
+        assert_eq!(recovering.next().await.unwrap().1["delta"], " second");
+        assert_eq!(
+            recovering.next().await.unwrap().1["type"],
+            "response.completed"
+        );
+        assert!(recovering.next().await.is_none());
+        new.frame(fresh_id, None, vec![complete()]).await;
+        assert_eq!(fresh.next().await.unwrap().1["type"], "response.completed");
+
+        replacement.abort();
+    })
+    .await
+    .expect("loopback migration should route both workers and finish every stream");
+}

@@ -13,10 +13,17 @@ use serde::Serialize;
 use serde_json::json;
 use uuid::Uuid;
 
+#[derive(Clone, Copy)]
 pub enum WorkerEnd {
     Released,
     Failed,
     Interrupted,
+}
+
+pub(crate) const CANDIDATE_SLOT: &str = "candidate_slot";
+
+pub(crate) fn draining_key(id: Uuid) -> String {
+    format!("draining_slot_{id}")
 }
 
 type CleanupEntry = (SlotRecord, bool, Option<String>, u64);
@@ -137,9 +144,80 @@ CREATE TABLE IF NOT EXISTS worker_cleanup (
     CREATE INDEX IF NOT EXISTS spot_worker_phase_order ON spot_worker_phases(worker_id, sequence);
 ";
 
+fn mark_ready(tx: &Transaction<'_>, id: Uuid, elapsed_ms: u64) -> Result<()> {
+    let id = id.to_string();
+    if tx.execute(
+            "UPDATE spot_workers SET state='ready', ready_ms=? WHERE id=? AND state IN ('allocating', 'booting')",
+            params![elapsed_ms as i64, id],
+        )? > 0 {
+            super::costs::gpu_start(tx, &id)?;
+            entry(tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
+            emit(tx, Event::WorkerReady, json!({"worker_id":id,"ready_ms":elapsed_ms}), utc_ms())?;
+        }
+    capacity_restored(tx, &id, utc_ms())?;
+    lifecycle(
+        tx,
+        &id,
+        "serve",
+        "Serve inference requests",
+        PhaseStatus::Running,
+        None,
+    )?;
+    Ok(())
+}
+
+fn mark_draining(tx: &Transaction<'_>, id: Uuid, planned: bool) -> Result<()> {
+    let id = id.to_string();
+    if tx.execute(
+        "UPDATE spot_workers SET state='draining' WHERE id=? AND state IN ('allocating', 'booting', 'ready')",
+        [&id],
+    )? > 0 {
+        let detail = if planned {
+            entry(tx, &id, "migration", "Planned migration started after the replacement became ready", None, None)?;
+            "The replacement is serving new requests while active streams finish or checkpoint."
+        } else {
+            record_shutdown_notice(tx, &id)?;
+            "Shutdown notice received. The gateway can launch a replacement while active streams finish or checkpoint."
+        };
+        lifecycle(tx, &id, "drain", "Drain and hand off requests", PhaseStatus::Running, Some(detail))?;
+    }
+    Ok(())
+}
+
+fn record_shutdown_notice(tx: &Transaction<'_>, id: &str) -> Result<()> {
+    if !tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM spot_worker_entries WHERE worker_id=? AND level='shutdown')",
+        [id],
+        |row| row.get::<_, bool>(0),
+    )? {
+        super::spot_penalties::record(tx, id)?;
+        entry(
+            tx,
+            id,
+            "shutdown",
+            "Worker reported receipt of SIGTERM",
+            None,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn start_spot_worker(
         &self,
+        id: Uuid,
+        slot: &impl Serialize,
+        provider: &str,
+        offer: &Offer,
+        trigger: Option<Uuid>,
+    ) -> Result<()> {
+        self.start_worker_in_slot("slot", id, slot, provider, offer, trigger)
+    }
+
+    pub(crate) fn start_worker_in_slot(
+        &self,
+        key: &str,
         id: Uuid,
         slot: &impl Serialize,
         provider: &str,
@@ -151,8 +229,8 @@ impl Store {
         let worker_id = id;
         let id = id.to_string();
         tx.execute(
-            "INSERT INTO settings VALUES ('slot', ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
-            [serde_json::to_string(slot)?],
+            "INSERT INTO settings VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            params![key, serde_json::to_string(slot)?],
         )?;
         tx.execute(
             "INSERT INTO spot_workers(id, offer, model, revision, state, started_at)
@@ -364,24 +442,7 @@ impl Store {
     pub fn worker_ready(&self, id: Uuid, elapsed_ms: u64) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
-        let id = id.to_string();
-        if tx.execute(
-            "UPDATE spot_workers SET state='ready', ready_ms=? WHERE id=? AND state IN ('allocating', 'booting')",
-            params![elapsed_ms as i64, id],
-        )? > 0 {
-            super::costs::gpu_start(&tx, &id)?;
-            entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
-            emit(&tx, Event::WorkerReady, json!({"worker_id":id,"ready_ms":elapsed_ms}), utc_ms())?;
-        }
-        capacity_restored(&tx, &id, utc_ms())?;
-        lifecycle(
-            &tx,
-            &id,
-            "serve",
-            "Serve inference requests",
-            PhaseStatus::Running,
-            None,
-        )?;
+        mark_ready(&tx, id, elapsed_ms)?;
         tx.commit()?;
         Ok(())
     }
@@ -417,19 +478,69 @@ impl Store {
         Ok(())
     }
 
-    pub fn worker_draining(&self, id: Uuid) -> Result<()> {
+    #[cfg(test)]
+    pub(crate) fn worker_draining(&self, id: Uuid) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
-        let id = id.to_string();
-        if tx.execute(
-            "UPDATE spot_workers SET state='draining' WHERE id=? AND state IN ('allocating', 'booting', 'ready')",
-            [&id],
-        )? > 0 {
-            super::spot_penalties::record(&tx, &id)?;
-            lifecycle(&tx, &id, "drain", "Drain and hand off requests", PhaseStatus::Running,
-                Some("Shutdown notice received. The gateway can launch a replacement while active streams finish or checkpoint."))?;
-            entry(&tx, &id, "shutdown", "Worker reported receipt of SIGTERM", None, None)?;
+        mark_draining(&tx, id, false)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn transition_workers(
+        &self,
+        retiring: Option<Uuid>,
+        candidate: Option<(Uuid, u64)>,
+    ) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        if let Some(id) = retiring {
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE settings SET key=? WHERE key='slot' AND json_extract(value,'$.id')=?",
+                    params![draining_key(id), id.to_string()],
+                )? == 1,
+                "serving worker lease is missing",
+            );
+            mark_draining(&tx, id, candidate.is_some())?;
         }
+        if let Some((id, elapsed_ms)) = candidate {
+            anyhow::ensure!(
+                tx.execute(
+                    "UPDATE settings SET key='slot' WHERE key=? AND json_extract(value,'$.id')=?",
+                    params![CANDIDATE_SLOT, id.to_string()],
+                )? == 1,
+                "replacement worker lease is missing",
+            );
+            let detail = if retiring.is_some() {
+                "Replacement took over inference after a planned migration"
+            } else {
+                "Replacement took over inference after the serving worker was lost"
+            };
+            entry(&tx, &id.to_string(), "migration", detail, None, None)?;
+            mark_ready(&tx, id, elapsed_ms)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn retiring_worker_leases(&self) -> Result<Vec<(String, SlotRecord)>> {
+        let db = self.0.lock().unwrap();
+        let mut query = db.prepare(
+            "SELECT key,value FROM settings WHERE key='draining_slot' OR key GLOB 'draining_slot_*'",
+        )?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (key, value) = row?;
+            Ok((key, serde_json::from_str(&value)?))
+        })
+        .collect()
+    }
+
+    pub(crate) fn worker_shutdown_notice(&self, id: Uuid) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        record_shutdown_notice(&tx, &id.to_string())?;
         tx.commit()?;
         Ok(())
     }
@@ -469,18 +580,6 @@ impl Store {
             entry(&tx, &id, "info", "Releasing Nebius resources", None, None)?;
         }
         tx.commit()?;
-        Ok(())
-    }
-
-    pub fn move_to_draining(&self) -> Result<()> {
-        let db = self.0.lock().unwrap();
-        anyhow::ensure!(
-            db.execute(
-                "UPDATE settings SET key='draining_slot' WHERE key='slot'",
-                []
-            )? == 1,
-            "worker slot is missing",
-        );
         Ok(())
     }
 
@@ -624,7 +723,7 @@ impl Store {
             params![now() as i64, id],
         )?;
         tx.execute(
-            "DELETE FROM settings WHERE key IN ('slot', 'draining_slot') AND json_extract(value, '$.id')=?",
+            "DELETE FROM settings WHERE (key IN ('slot', 'candidate_slot', 'draining_slot') OR key GLOB 'draining_slot_*') AND json_extract(value, '$.id')=?",
             [&id],
         )?;
         tx.execute("DELETE FROM worker_cleanup WHERE id=?", [&id])?;

@@ -134,6 +134,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/handoff", post(save_handoff))
         .route("/api/worker/startup-warm", post(save_startup_warm))
+        .route("/api/worker/migration", post(save_migration))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
@@ -364,9 +365,9 @@ async fn stop_worker(
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
     let _admission = app.benchmark.lock().unwrap();
-    let active = app.slot.lock().unwrap();
+    let mut active = app.slot.lock().unwrap();
     let slot = active
-        .as_ref()
+        .as_mut()
         .filter(|slot| slot.record.id == id && !slot.record.staging)
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "That worker is no longer active."))?;
     slot.reports
@@ -378,6 +379,14 @@ async fn stop_worker(
                 "That worker is already shutting down.",
             )
         })?;
+    slot.stop_requested = true;
+    if let Some(candidate) = app.candidate.lock().unwrap().as_mut() {
+        candidate.stop_requested = true;
+        let _ = candidate
+            .reports
+            .0
+            .send(crate::worker::SlotEvent::StopRequested);
+    }
     app.startup_warm.lock().unwrap().take();
     app.wake.notify_one();
     Ok(StatusCode::ACCEPTED)
@@ -456,6 +465,13 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         (capacity, settings, settings.limits(capacity.worker))
     };
     let current = current_worker(&app)?;
+    let planned_migration = app.migration.lock().unwrap().settings;
+    let migration_candidate = app
+        .candidate
+        .lock()
+        .unwrap()
+        .as_ref()
+        .map(|slot| slot.record.id);
     let offer_penalty = current
         .as_ref()
         .map(|worker| penalties.for_offer(&worker.offer));
@@ -478,6 +494,8 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "startup_warm_timeout_seconds": *app.startup_warm_secs.lock().unwrap(),
         "allocation_timeout_seconds": *app.allocation_timeout_secs.lock().unwrap(),
         "handoff": *app.handoff.lock().unwrap(),
+        "planned_migration": planned_migration,
+        "migration_candidate": migration_candidate,
         "capacity": capacity,
         "inference_settings": inference_settings,
         "inference_limits": inference_limits,
@@ -1018,6 +1036,7 @@ async fn settings(
             "idle timeout must be 30 to 3600 seconds",
         ));
     }
+    let _admission = app.benchmark.lock().unwrap();
     app.store
         .put("idle_secs", &value.idle_seconds)
         .map_err(internal)?;
@@ -1082,6 +1101,28 @@ async fn save_allocation_timeout(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn save_migration(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<runtime::migration::Settings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if settings.improvement_percent == 0 {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Minimum improvement must be a positive whole percentage",
+        ));
+    }
+    let _admission = app.benchmark.lock().unwrap();
+    let mut migration = app.migration.lock().unwrap();
+    app.store
+        .put(runtime::migration::SETTING, &settings)
+        .map_err(internal)?;
+    migration.settings = settings;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn save_handoff(
     State(app): State<Shared>,
     headers: HeaderMap,
@@ -1108,6 +1149,7 @@ async fn save_warm_schedule(
     let schedule = settings
         .build()
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let _admission = app.benchmark.lock().unwrap();
     let mut current = app.warm_schedule.lock().unwrap();
     app.store
         .put(crate::warm_schedule::SETTING, &schedule.settings)
@@ -1198,6 +1240,7 @@ async fn gpu_scores(
     same_origin(&headers)?;
     let scores = crate::gpu_scores::Scores::from_values(value.scores)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let _admission = app.benchmark.lock().unwrap();
     scores.save(&app.store).map_err(internal)?;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
@@ -1212,6 +1255,7 @@ async fn save_spot_penalty(
     settings
         .validate()
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let _admission = app.benchmark.lock().unwrap();
     settings.save(&app.store).map_err(internal)?;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)

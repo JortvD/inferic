@@ -2,6 +2,7 @@ import { Field } from "@/components/Field";
 import { Input } from "@/components/Input";
 import { Notice } from "@/components/Notice";
 import { SettingsForm } from "@/components/SettingsForm";
+import { link } from "@/components/styles";
 import { useGatewayStatus } from "@/features/gateway/useGatewayStatus";
 
 import { HandoffForm } from "./HandoffForm";
@@ -82,6 +83,43 @@ export default function WorkerSettings() {
         </SettingsForm>
       </div>
       <WarmScheduleForm schedule={status.schedule} refresh={refresh} />
+      <SettingsForm
+        id="planned-migration"
+        title="Planned migration"
+        endpoint="/api/worker/migration"
+        version={JSON.stringify(status.planned_migration)}
+        refresh={refresh}
+        description="Launch a better-value spot GPU before draining the serving worker."
+        payload={(values) => ({
+          enabled: values.has("enabled"),
+          improvement_percent: Number(values.get("improvement")),
+        })}
+      >
+        <label className="flex items-center gap-2 text-sm font-medium">
+          <input
+            className="size-4 accent-accent"
+            type="checkbox"
+            name="enabled"
+            defaultChecked={status.planned_migration.enabled}
+          />
+          Allow planned GPU swaps
+        </label>
+        <Field label="Minimum score-per-dollar improvement (%)">
+          <Input
+            type="number"
+            name="improvement"
+            min={1}
+            step={1}
+            defaultValue={status.planned_migration.improvement_percent}
+            required
+          />
+        </Field>
+        {status.migration_candidate && (
+          <a className={link} href={`/workers/${status.migration_candidate}`}>
+            View replacement startup
+          </a>
+        )}
+      </SettingsForm>
       <HandoffForm settings={status.handoff} refresh={refresh} />
     </>
   );

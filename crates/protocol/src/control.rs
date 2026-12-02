@@ -1,5 +1,6 @@
 use std::collections::VecDeque;
 
+pub const PLANNED_DRAIN_HEADER: &str = "inferic-worker-planned-drain";
 pub const SESSION_HEADER: &str = "inferic-worker-session";
 pub const ACTIVE_GRACE_SECS: u64 = 30;
 

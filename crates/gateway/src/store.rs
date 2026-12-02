@@ -10,7 +10,7 @@ pub(crate) mod spot_penalties;
 pub(crate) mod timelines;
 pub(crate) mod webhooks;
 mod worker_resources;
-mod workers;
+pub(crate) mod workers;
 pub use workers::{WorkerDetail, WorkerEnd, WorkerPage, WorkerRecord};
 pub(crate) use workers::{WorkerFilters, WorkerHistoryPage};
 

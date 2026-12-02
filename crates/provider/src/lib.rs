@@ -115,8 +115,16 @@ pub struct ExcludedOffer {
     pub reason: OfferExclusion,
 }
 
+#[derive(Clone)]
+pub struct MarketQuote {
+    pub region: String,
+    pub platform: String,
+    pub gpu_hour_microusd: u64,
+}
+
 #[derive(Default)]
 pub struct Inventory {
+    pub market_quotes: Vec<MarketQuote>,
     pub placements: Vec<Placement>,
     pub projects: Vec<ProjectStatus>,
     pub excluded_offers: Vec<ExcludedOffer>,

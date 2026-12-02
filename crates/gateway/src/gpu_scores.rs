@@ -57,9 +57,31 @@ impl Scores {
             .collect()
     }
 
+    fn adjusted_score(&self, platform: &str, penalty_percent: u32) -> u128 {
+        u128::from(self.units(platform)) * u128::from(100 - penalty_percent)
+    }
+
+    pub(crate) fn clears_migration_threshold(
+        &self,
+        candidate: &inferic_provider::Offer,
+        active: &inferic_provider::Offer,
+        active_price: u64,
+        penalties: &Penalties,
+        percent: u32,
+    ) -> bool {
+        let candidate_score =
+            self.adjusted_score(&candidate.platform, penalties.for_offer(candidate));
+        let active_score = self.adjusted_score(&active.platform, penalties.for_offer(active));
+        candidate_score > 0
+            && candidate_score * u128::from(active_price) * 100
+                >= active_score
+                    * u128::from(candidate.gpu_hour_microusd)
+                    * (100 + u128::from(percent))
+    }
+
     pub(crate) fn compare_offers(&self, a: &OfferOrder<'_>, b: &OfferOrder<'_>) -> Ordering {
-        let score_a = u128::from(self.units(a.platform)) * u128::from(100 - a.penalty_percent);
-        let score_b = u128::from(self.units(b.platform)) * u128::from(100 - b.penalty_percent);
+        let score_a = self.adjusted_score(a.platform, a.penalty_percent);
+        let score_b = self.adjusted_score(b.platform, b.penalty_percent);
         // Compare adjusted score / price by cross multiplication so decimal ties stay exact.
         (score_b * u128::from(a.price))
             .cmp(&(score_a * u128::from(b.price)))

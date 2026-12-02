@@ -245,7 +245,7 @@ impl Store {
         let reached = daily.reached || monthly.reached;
         let draining = (reached || previous_state.draining)
             && tx.query_row(
-                "SELECT EXISTS(SELECT 1 FROM settings WHERE key IN ('slot','draining_slot')
+                "SELECT EXISTS(SELECT 1 FROM settings WHERE (key IN ('slot','candidate_slot','draining_slot') OR key GLOB 'draining_slot_*')
                            AND json_extract(value,'$.staging')=0)
                  OR EXISTS(SELECT 1 FROM worker_cleanup)",
                 [],

@@ -97,6 +97,7 @@ async fn main() -> Result<()> {
     } else {
         None
     };
+    let migration = runtime::migration::State::load(&store)?;
     let install = store.unseal::<NebiusSetup>(&encryption_key, "provider")?;
     let app = Arc::new(App {
         store,
@@ -109,7 +110,9 @@ async fn main() -> Result<()> {
         installed: tokio::sync::Mutex::new(None),
         checkpoint_keys: Mutex::default(),
         slot: Mutex::new(None),
-        draining: Mutex::new(None),
+        candidate: Mutex::default(),
+        draining: Mutex::default(),
+        migration: Mutex::new(migration),
         ready: watch::channel(None).0,
         manifest: Mutex::new(manifest),
         demand: AtomicUsize::new(0),

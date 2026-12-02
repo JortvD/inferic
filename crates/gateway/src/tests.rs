@@ -98,7 +98,9 @@ fn app_with_store(store: store::Store) -> Shared {
         installed: tokio::sync::Mutex::new(None),
         checkpoint_keys: Mutex::default(),
         slot: Mutex::new(None),
-        draining: Mutex::new(None),
+        candidate: Mutex::default(),
+        draining: Mutex::default(),
+        migration: Mutex::new(crate::runtime::migration::State::default()),
         ready: watch::channel(None).0,
         manifest: Mutex::new(Some(test_manifest())),
         demand: AtomicUsize::new(0),
@@ -1413,6 +1415,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
         token: "fixture".into(),
         reports: SlotReports(reports),
         connected: true,
+        stop_requested: false,
         generation: 0,
         control: None,
     });
@@ -1846,6 +1849,7 @@ impl LoopbackWorker {
             token: TOKEN.into(),
             reports: SlotReports(reports),
             connected: false,
+            stop_requested: false,
             generation: 0,
             control: None,
         });
@@ -1864,6 +1868,10 @@ impl LoopbackWorker {
             request.headers_mut().insert(
                 protocol::control::SESSION_HEADER,
                 runner.to_string().parse().unwrap(),
+            );
+            request.headers_mut().insert(
+                protocol::control::PLANNED_DRAIN_HEADER,
+                "1".parse().unwrap(),
             );
         }
         tokio_tungstenite::connect_async(request).await.unwrap().0
@@ -2395,6 +2403,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         token: "worker-fixture".into(),
         reports: SlotReports(reports),
         connected: true,
+        stop_requested: false,
         generation: 0,
         control: None,
     });
@@ -2743,6 +2752,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         token: "worker-fixture".into(),
         reports: SlotReports(reports),
         connected: true,
+        stop_requested: false,
         generation: 0,
         control: None,
     });
@@ -3944,7 +3954,7 @@ async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacit
         let (reports, mut events) = mpsc::unbounded_channel();
         *app.slot.lock().unwrap() = Some(Slot {
             record: SlotRecord { id, project: "fixture".into(), staging: false }, token: TOKEN.into(),
-            reports: SlotReports(reports), connected: false, generation: 0, control: None,
+            reports: SlotReports(reports), connected: false, stop_requested: false, generation: 0, control: None,
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

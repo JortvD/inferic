@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
 use inferic_protocol::{
     Command, Report, WORKER_COMMAND_LIMIT, WorkerMode,
-    control::{ACTIVE_GRACE_SECS, Outbox, SESSION_HEADER},
+    control::{ACTIVE_GRACE_SECS, Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use std::time::Duration;
 use tokio::{
@@ -250,6 +250,9 @@ async fn connect_worker(
             request
                 .headers_mut()
                 .insert(SESSION_HEADER, runner.to_string().parse()?);
+            request
+                .headers_mut()
+                .insert(PLANNED_DRAIN_HEADER, "1".parse()?);
         }
         let socket_config = WebSocketConfig::default()
             .max_message_size(Some(WORKER_COMMAND_LIMIT))

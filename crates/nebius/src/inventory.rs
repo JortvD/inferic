@@ -84,6 +84,7 @@ impl Nebius {
             statuses.push(status);
             eligible.extend(offers);
         }
+        drop(checks);
         let mut by_region = BTreeMap::<String, HashSet<String>>::new();
         for placement in &eligible {
             by_region
@@ -137,6 +138,15 @@ impl Nebius {
             &image_exclusions,
         );
         Ok(Inventory {
+            market_quotes: prices
+                .into_iter()
+                .filter(|price| price.microusd > 0)
+                .map(|price| inferic_provider::MarketQuote {
+                    region: price.region,
+                    platform: price.platform,
+                    gpu_hour_microusd: price.microusd,
+                })
+                .collect(),
             placements: eligible,
             excluded_offers,
             projects: statuses,

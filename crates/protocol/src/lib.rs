@@ -225,6 +225,7 @@ pub enum Command {
         sequence: u64,
         message: Box<Command>,
     },
+    PlannedDrain,
     BenchmarkStart {
         id: Uuid,
         mode: benchmark::Mode,

@@ -1,4 +1,9 @@
-use crate::store::{WorkerEnd, spot_penalties};
+pub(crate) mod migration;
+
+use crate::store::{
+    WorkerEnd, spot_penalties,
+    workers::{CANDIDATE_SLOT, draining_key},
+};
 use crate::{
     app::{Shared, record_spot},
     worker::{self, Slot, SlotEvent, SlotRecord, SlotReports},
@@ -33,7 +38,8 @@ pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     );
     ensure!(
         app.slot.lock().unwrap().is_none()
-            && app.draining.lock().unwrap().is_none()
+            && app.candidate.lock().unwrap().is_none()
+            && app.draining.lock().unwrap().is_empty()
             && app.store.worker_cleanup()?.is_empty(),
         "wait for the current worker to stop before installing"
     );
@@ -105,12 +111,26 @@ pub async fn refresh_offers(app: Shared) {
         let Some(cloud) = app.installed.lock().await.clone() else {
             continue;
         };
-        refresh_cloud_offers(&app, &cloud).await;
+        let sampled = Instant::now();
+        match cloud.inventory().await {
+            Ok(inventory) if publish_current_offers(&app, &cloud, &inventory).await => {
+                app.migration
+                    .lock()
+                    .unwrap()
+                    .observe(&cloud, sampled, &inventory);
+            }
+            Ok(_) => {}
+            Err(error) => {
+                app.migration.lock().unwrap().missed(&cloud);
+                tracing::debug!(%error, "could not refresh dashboard offers");
+            }
+        }
     }
 }
 
 pub async fn supervise(app: Shared, initial: Option<installer::NebiusSetup>) {
     tokio::spawn(supervise_cleanup(app.clone()));
+    tokio::spawn(migration::supervise(app.clone()));
     let mut pending_startup = initial;
     loop {
         if let Err(error) = tick(&app, &mut pending_startup).await {
@@ -166,15 +186,32 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         }
         return Ok(());
     };
-    if app.draining.lock().unwrap().is_none()
-        && let Some(orphan) = app.store.get::<SlotRecord>("draining_slot")?
     {
-        app.store.worker_releasing(
-            orphan.id,
-            "Gateway restarted during worker handoff",
-            WorkerEnd::Interrupted,
-        )?;
-        app.store.enqueue_worker_cleanup(&orphan, "draining_slot")?;
+        let _admission = app.benchmark.lock().unwrap();
+        let active = app.slot.lock().unwrap();
+        let candidate = app.candidate.lock().unwrap();
+        let draining = app.draining.lock().unwrap();
+        for (key, orphan) in app.store.retiring_worker_leases()? {
+            if !draining.contains_key(&orphan.id) {
+                app.store.worker_releasing(
+                    orphan.id,
+                    "Gateway restarted during worker handoff",
+                    WorkerEnd::Interrupted,
+                )?;
+                app.store.enqueue_worker_cleanup(&orphan, &key)?;
+            }
+        }
+        if active.is_some() || candidate.is_some() {
+            return Ok(());
+        }
+        if let Some(orphan) = app.store.get::<SlotRecord>(CANDIDATE_SLOT)? {
+            app.store.worker_releasing(
+                orphan.id,
+                "Gateway restarted during replacement startup",
+                WorkerEnd::Interrupted,
+            )?;
+            app.store.enqueue_worker_cleanup(&orphan, CANDIDATE_SLOT)?;
+        }
     }
     if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
         if orphan.staging {
@@ -233,7 +270,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     }
     if !app.needs_worker() {
         if app.paused.load(Ordering::Acquire) {
-            if app.draining.lock().unwrap().is_some() || app.store.cleanup_blocks_launch()? {
+            if !app.draining.lock().unwrap().is_empty() || app.store.cleanup_blocks_launch()? {
                 state(app, "cleaning_up", None);
             } else {
                 state(app, "paused", None);
@@ -243,7 +280,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         }
         return Ok(());
     }
-    if app.store.cleanup_blocks_launch()? {
+    if launch_blocked(app)? {
         state(
             app,
             "waiting_for_vm_stop",
@@ -278,7 +315,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     let mut last_failed_worker = None;
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
-        while app.store.cleanup_blocks_launch()? {
+        while launch_blocked(app)? {
             if !app.needs_worker() {
                 return Ok(());
             }
@@ -325,26 +362,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             &mut events,
         )
         .await;
-        if matches!(&result, Ok("preempting")) {
-            begin_handoff(app, record, events).await?;
-            app.wake.notify_one();
+        finish_gpu(app, record.clone(), events, &result).await?;
+        if matches!(&result, Ok("preempting" | "migrated")) {
             return Ok(());
         }
-        let outcome = match &result {
-            Ok(reason) => (*reason).to_owned(),
-            Err(error) => format!("{error:#}"),
-        };
-        crate::benchmarks::worker_lost(app, record.id, &outcome);
-        enqueue_cleanup(
-            app,
-            &record,
-            &outcome,
-            if result.is_err() {
-                WorkerEnd::Failed
-            } else {
-                WorkerEnd::Released
-            },
-        )?;
         if let Err(error) = result {
             launch_failed |= !app.store.worker_was_ready(record.id)?;
             last_failed_worker = Some(record.id);
@@ -373,6 +394,17 @@ async fn open_slot(
     offer: &Offer,
     reports: mpsc::UnboundedSender<SlotEvent>,
     cloud: &Arc<installer::Installation>,
+) -> Result<Option<(SlotRecord, InstanceRequest)>> {
+    open_worker_slot(app, launch, offer, reports, cloud, None).await
+}
+
+async fn open_worker_slot(
+    app: &Shared,
+    launch: Launch,
+    offer: &Offer,
+    reports: mpsc::UnboundedSender<SlotEvent>,
+    cloud: &Arc<installer::Installation>,
+    replacement_for: Option<Uuid>,
 ) -> Result<Option<(SlotRecord, InstanceRequest)>> {
     let id = Uuid::new_v4();
     let token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
@@ -416,6 +448,16 @@ async fn open_slot(
     if !is_current(&installed, cloud) || !app.needs_worker() {
         return Ok(None);
     }
+    if let Some(active) = replacement_for {
+        if reservation.current.is_some() || !migration::can_launch(app, cloud, active, offer)? {
+            return Ok(None);
+        }
+    } else if app.slot.lock().unwrap().is_some()
+        || app.candidate.lock().unwrap().is_some()
+        || launch_blocked(app)?
+    {
+        return Ok(None);
+    }
     let capacity = app.capacity.lock().unwrap().worker;
     let context = app
         .inference
@@ -438,18 +480,37 @@ async fn open_slot(
     } else {
         reservation.cold_start_request
     };
-    app.store
-        .start_spot_worker(id, &record, cloud.provider.name(), offer, trigger)?;
-    reservation.cold_start_request = None;
-    *app.slot.lock().unwrap() = Some(Slot {
+    let slot = Slot {
         record: record.clone(),
         token,
         reports: SlotReports(reports),
         connected: false,
+        stop_requested: false,
         generation: 0,
         control: None,
-    });
-    {
+    };
+    if let Some(active) = replacement_for {
+        app.store.start_worker_in_slot(
+            CANDIDATE_SLOT,
+            id,
+            &record,
+            cloud.provider.name(),
+            offer,
+            None,
+        )?;
+        *app.candidate.lock().unwrap() = Some(slot);
+        record_spot(app.store.worker_log(
+            id,
+            "migration",
+            &format!("Starting replacement for worker {active}"),
+            None,
+            None,
+        ));
+    } else {
+        app.store
+            .start_spot_worker(id, &record, cloud.provider.name(), offer, trigger)?;
+        reservation.cold_start_request = None;
+        *app.slot.lock().unwrap() = Some(slot);
         let mut status = app.status.lock().unwrap();
         status.placement = Some(json!(offer));
         status.state = "allocating".into();
@@ -467,9 +528,23 @@ async fn open_slot(
     )))
 }
 
+fn launch_blocked(app: &Shared) -> Result<bool> {
+    Ok(app.draining.lock().unwrap().len() >= 2 || app.store.cleanup_blocks_launch()?)
+}
+
 fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, end: WorkerEnd) -> Result<()> {
+    let mut active = app.slot.lock().unwrap();
+    let mut candidate = app.candidate.lock().unwrap();
+    let (slot, key) = if candidate
+        .as_ref()
+        .is_some_and(|slot| slot.record.id == record.id)
+    {
+        (&mut *candidate, CANDIDATE_SLOT)
+    } else {
+        (&mut *active, "slot")
+    };
     app.store.worker_releasing(record.id, reason, end)?;
-    app.store.enqueue_worker_cleanup(record, "slot")?;
+    app.store.enqueue_worker_cleanup(record, key)?;
     app.ready.send_if_modified(|ready| {
         if ready.as_ref().is_some_and(|worker| worker.id == record.id) {
             ready.take();
@@ -478,7 +553,6 @@ fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, end: WorkerE
             false
         }
     });
-    let mut slot = app.slot.lock().unwrap();
     if slot
         .as_ref()
         .is_some_and(|slot| slot.record.id == record.id)
@@ -487,6 +561,74 @@ fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, end: WorkerE
         control.disconnect();
     }
     Ok(())
+}
+
+pub(super) async fn finish_gpu(
+    app: &Shared,
+    record: SlotRecord,
+    events: mpsc::UnboundedReceiver<SlotEvent>,
+    result: &Result<&'static str>,
+) -> Result<()> {
+    let outcome = match result {
+        Ok(reason) => (*reason).to_owned(),
+        Err(error) => format!("{error:#}"),
+    };
+    crate::benchmarks::worker_lost(app, record.id, &outcome);
+    loop {
+        let finish = {
+            let _admission = app.benchmark.lock().unwrap();
+            finish_worker_role(app, &record, result, &outcome)
+        };
+        match finish {
+            Ok(true) => {
+                await_handoff(app, record, events, result);
+                break;
+            }
+            Ok(false) => break,
+            Err(error) => {
+                tracing::warn!(worker = %record.id, %error, "worker lease cleanup will retry");
+                sleep(Duration::from_secs(5)).await;
+            }
+        }
+    }
+    app.wake.notify_one();
+    Ok(())
+}
+
+fn finish_worker_role(
+    app: &Shared,
+    record: &SlotRecord,
+    result: &Result<&'static str>,
+    outcome: &str,
+) -> Result<bool> {
+    if app.draining.lock().unwrap().contains_key(&record.id) {
+        return Ok(true);
+    }
+    if matches!(result, Ok("preempting")) {
+        let mut active = app.slot.lock().unwrap();
+        if active
+            .as_ref()
+            .is_some_and(|slot| slot.record.id == record.id)
+        {
+            app.store.transition_workers(Some(record.id), None)?;
+            // No other worker is serving at this point. A viable candidate can take over.
+            app.ready.send_replace(None);
+            app.draining
+                .lock()
+                .unwrap()
+                .insert(record.id, active.take().unwrap());
+            return Ok(true);
+        }
+        drop(active);
+        app.store.worker_shutdown_notice(record.id)?;
+    }
+    let end = if result.is_err() {
+        WorkerEnd::Failed
+    } else {
+        WorkerEnd::Released
+    };
+    enqueue_cleanup(app, record, outcome, end)?;
+    Ok(false)
 }
 
 async fn supervise_cleanup(app: Shared) {
@@ -599,24 +741,15 @@ async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRec
     release_resources(app, cloud, record).await
 }
 
-async fn begin_handoff(
+fn await_handoff(
     app: &Shared,
     record: SlotRecord,
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
-) -> Result<()> {
+    result: &Result<&'static str>,
+) {
     let timeout = HandoffSettings::GATEWAY_TIMEOUT_SECONDS;
     let deadline = Instant::now() + Duration::from_secs(timeout);
-    app.ready.send_replace(None);
-    app.store.worker_draining(record.id)?;
-    // The previous draining worker must be gone before allocating a third VM.
-    while app.draining.lock().unwrap().is_some() {
-        sleep(Duration::from_millis(200)).await;
-    }
-    app.store.move_to_draining()?;
-    {
-        let mut slot = app.slot.lock().unwrap();
-        *app.draining.lock().unwrap() = slot.take();
-    }
+    let planned = !matches!(result, Ok("preempting"));
     let app = app.clone();
     tokio::spawn(async move {
         let handoff = tokio::time::timeout_at(deadline, async {
@@ -625,6 +758,9 @@ async fn begin_handoff(
                     Some(SlotEvent::Handoff(true)) => break Ok("GPU checkpoint published"),
                     Some(SlotEvent::Handoff(false)) => {
                         break Ok("Handoff completed without a GPU checkpoint");
+                    }
+                    Some(SlotEvent::Preempting) => {
+                        record_spot(app.store.worker_shutdown_notice(record.id));
                     }
                     Some(SlotEvent::Disconnected(reason) | SlotEvent::Failed(reason)) => {
                         break Err(reason);
@@ -636,20 +772,26 @@ async fn begin_handoff(
         })
         .await;
         drop(events);
+        let failed = if planned {
+            WorkerEnd::Interrupted
+        } else {
+            WorkerEnd::Failed
+        };
         let (outcome, end) = match handoff {
             Ok(Ok(outcome)) => (outcome.to_owned(), WorkerEnd::Released),
-            Ok(Err(reason)) => (
-                format!("Shutdown handoff interrupted · {reason}"),
-                WorkerEnd::Failed,
-            ),
+            Ok(Err(reason)) => (format!("Shutdown handoff interrupted · {reason}"), failed),
             Err(_) => (
                 format!("Shutdown handoff timed out after {timeout} seconds"),
-                WorkerEnd::Failed,
+                failed,
             ),
         };
-        record_spot(app.store.worker_releasing(record.id, &outcome, end));
+        let key = draining_key(record.id);
         loop {
-            match app.store.enqueue_worker_cleanup(&record, "draining_slot") {
+            let release = (|| {
+                app.store.worker_releasing(record.id, &outcome, end)?;
+                app.store.enqueue_worker_cleanup(&record, &key)
+            })();
+            match release {
                 Ok(()) => break,
                 Err(error) => {
                     tracing::warn!(worker = %record.id, %error, "draining worker cleanup will retry");
@@ -657,10 +799,9 @@ async fn begin_handoff(
                 }
             }
         }
-        app.draining.lock().unwrap().take();
+        app.draining.lock().unwrap().remove(&record.id);
         app.wake.notify_one();
     });
-    Ok(())
 }
 
 async fn release_resources(
@@ -776,6 +917,17 @@ async fn run_gpu(
     request: InstanceRequest,
     events: &mut mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<&'static str> {
+    run_worker(app, project, provider_name, request, events, None).await
+}
+
+async fn run_worker(
+    app: &Shared,
+    project: &dyn ComputeProject,
+    provider_name: &str,
+    request: InstanceRequest,
+    events: &mut mpsc::UnboundedReceiver<SlotEvent>,
+    mut replacement: Option<migration::Candidate<'_>>,
+) -> Result<&'static str> {
     let began = Instant::now();
     let allocation_timeout_secs = *app.allocation_timeout_secs.lock().unwrap();
     let allocation_deadline = began + Duration::from_secs(allocation_timeout_secs);
@@ -803,7 +955,9 @@ async fn run_gpu(
             app.store
                 .worker_booting(request.id, began.elapsed().as_millis() as u64),
         );
-        state(app, "booting", None);
+        if replacement.is_none() {
+            serving_state(app, request.id, "booting", None);
+        }
     }
     if app.budget.borrow().blocked() {
         return Ok("Worker released after spending limit");
@@ -819,6 +973,7 @@ async fn run_gpu(
     let mut reconnect_attempt = 0;
     let mut boot_completed = false;
     let mut idle_since = None;
+    let mut replacement_ready = None;
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let id = request.id;
@@ -840,23 +995,25 @@ async fn run_gpu(
                         return Err(anyhow!("worker did not become ready"));
                     }
                     let _admission = app.benchmark.lock().unwrap();
-                    {
-                        let mut warm = app.startup_warm.lock().unwrap();
-                        if let Some(starting @ crate::startup_warm::Warm::Starting(_)) = *warm {
-                            if starting.deadline(0) <= Instant::now() && !app.scheduled_worker() {
-                                return Ok("Startup warm request expired before the worker became ready");
-                            }
-                            *warm = Some(crate::startup_warm::Warm::Ready(Instant::now()));
-                        }
+                    if app.draining.lock().unwrap().contains_key(&id) {
+                        return Ok("migrated");
+                    }
+                    if app.paused.load(Ordering::Acquire) && app.demand.load(Ordering::Acquire) == 0 {
+                        return Ok("Worker released after gateway pause");
                     }
                     allocated = true;
                     boot_completed = true;
                     reconnect_deadline = None;
-                    idle_since = Some(Instant::now());
-                    record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
-                    app.ready.send_replace(Some(worker));
-                    state(app, "ready", None);
+                    if replacement.is_some() {
+                        replacement_ready = Some(worker);
+                    } else {
+                        if !publish_ready(app, worker, began) {
+                            return Ok("Startup warm request expired before the worker became ready");
+                        }
+                        idle_since = Some(Instant::now());
+                    }
                 }
+                Some(SlotEvent::Migrated) => return Ok("migrated"),
                 Some(SlotEvent::Preempting) => {
                     return Ok("preempting");
                 }
@@ -869,8 +1026,11 @@ async fn run_gpu(
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::EngineRecovering) => {
                     idle_since = None;
+                    replacement_ready = None;
                     reconnect_deadline = None;
-                    state(app, "engine_recovering", Some("Restarting the inference engine on the current VM".into()));
+                    if replacement.is_none() {
+                        serving_state(app, id, "engine_recovering", Some("Restarting the inference engine on the current VM".into()));
+                    }
                 }
                 Some(SlotEvent::ControlDetached(reason)) => {
                     app.ready.send_if_modified(|ready| {
@@ -880,11 +1040,15 @@ async fn run_gpu(
                         } else { false }
                     });
                     idle_since = None;
+                    replacement_ready = None;
                     reconnect_deadline = Some(Instant::now() + Duration::from_secs(inferic_protocol::control::ACTIVE_GRACE_SECS));
-                    state(app, "reconnecting", Some(reason));
+                    if replacement.is_none() {
+                        serving_state(app, id, "reconnecting", Some(reason));
+                    }
                 }
                 Some(SlotEvent::StartupDetached(reason)) => {
                     idle_since = None;
+                    replacement_ready = None;
                     reconnect_deadline = Some(Instant::now() + STARTUP_RECONNECT_GRACE);
                     reconnect_attempt += 1;
                     record_spot(app.store.worker_phase(request.id, WorkerPhase {
@@ -896,7 +1060,9 @@ async fn run_gpu(
                         detail: Some(reason.clone()),
                         transfer: None,
                     }));
-                    state(app, "reconnecting", Some(reason));
+                    if replacement.is_none() {
+                        serving_state(app, id, "reconnecting", Some(reason));
+                    }
                 }
                 Some(SlotEvent::StartupAttached) => {
                     if let Some(deadline) = reconnect_deadline.take() {
@@ -910,7 +1076,9 @@ async fn run_gpu(
                             transfer: None,
                         }));
                     }
-                    state(app, "booting", Some("Worker control connection restored".into()));
+                    if replacement.is_none() {
+                        serving_state(app, id, "booting", Some("Worker control connection restored".into()));
+                    }
                 }
                 Some(SlotEvent::Disconnected(reason)) => {
                     let diagnostic = observe_disconnected_vm(app, project, provider_name, request.id, provider_id).await;
@@ -926,8 +1094,8 @@ async fn run_gpu(
                             allocated = true;
                             let elapsed_ms = began.elapsed().as_millis() as u64;
                             record_spot(app.store.worker_booting(request.id, elapsed_ms));
-                            if reconnect_deadline.is_none() {
-                                state(app, "booting", None);
+                            if reconnect_deadline.is_none() && replacement.is_none() {
+                                serving_state(app, id, "booting", None);
                             }
                         }
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
@@ -961,7 +1129,30 @@ async fn run_gpu(
                 "Worker control reconnect window expired".into()
             })));
         }
+        if let Some(candidate) = replacement {
+            ensure!(
+                Instant::now() < boot_deadline,
+                "replacement worker startup or cutover timed out"
+            );
+            match candidate
+                .advance(app, id, replacement_ready.as_ref(), began)
+                .await?
+            {
+                migration::Progress::Waiting => continue,
+                migration::Progress::Cancelled => {
+                    return Ok("Planned migration cancelled before cutover");
+                }
+                migration::Progress::Promoted(since) => {
+                    replacement = None;
+                    replacement_ready = None;
+                    idle_since = Some(since);
+                }
+            }
+        }
         let reservation = app.benchmark.lock().unwrap();
+        if app.draining.lock().unwrap().contains_key(&id) {
+            return Ok("migrated");
+        }
         let demand = app.demand.load(Ordering::Acquire);
         let mut idle_deadline = None;
         let reason = if budget_blocked {
@@ -1008,6 +1199,33 @@ async fn run_gpu(
             return Ok(reason);
         }
     }
+}
+
+// The caller holds the admission lock so accepted requests and a ready publication
+// observe the same warm lease state.
+fn publish_ready(app: &Shared, worker: Arc<worker::Worker>, began: Instant) -> bool {
+    let now = Instant::now();
+    {
+        let mut warm = app.startup_warm.lock().unwrap();
+        if let Some(lease) = *warm {
+            let seconds = *app.startup_warm_secs.lock().unwrap();
+            if lease.deadline(seconds) <= now {
+                if !app.scheduled_worker() {
+                    return false;
+                }
+                *warm = None;
+            } else if matches!(lease, crate::startup_warm::Warm::Starting(_)) {
+                *warm = Some(crate::startup_warm::Warm::Ready(now));
+            }
+        }
+    }
+    record_spot(
+        app.store
+            .worker_ready(worker.id, (now - began).as_millis() as u64),
+    );
+    app.ready.send_replace(Some(worker));
+    state(app, "ready", None);
+    true
 }
 
 async fn observe_disconnected_vm(
@@ -1073,6 +1291,13 @@ fn capacity_wait(
     status.state = "waiting_for_capacity".into();
     status.detail = Some(detail.into());
     status.retry_at_ms = Some(crate::store::benchmarks::utc_ms() + 5_000);
+}
+
+fn serving_state(app: &Shared, id: Uuid, name: &str, detail: Option<String>) {
+    let _admission = app.benchmark.lock().unwrap();
+    if !app.draining.lock().unwrap().contains_key(&id) {
+        state(app, name, detail);
+    }
 }
 
 fn state(app: &Shared, name: &str, detail: Option<String>) {
@@ -1442,7 +1667,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn loopback_installation(offer: &Offer) -> Arc<installer::Installation> {
+    pub(super) fn loopback_installation(offer: &Offer) -> Arc<installer::Installation> {
         let provider = Arc::new(OfferScan {
             placement: inferic_provider::Placement {
                 offer: offer.clone(),
@@ -1491,7 +1716,79 @@ pub(crate) mod tests {
         let mut request = instance_request();
         request.id = id;
         let project = SlowProvider::default();
-        run_gpu(&app, &project, "loopback", request, &mut events).await
+        let result = run_gpu(&app, &project, "loopback", request, &mut events).await;
+        if matches!(result, Ok("migrated")) {
+            let record = app
+                .draining
+                .lock()
+                .unwrap()
+                .get(&id)
+                .unwrap()
+                .record
+                .clone();
+            finish_gpu(&app, record, events, &result).await?;
+        }
+        result
+    }
+
+    pub(crate) async fn start_loopback_replacement(
+        app: &Shared,
+        active: Uuid,
+    ) -> (Uuid, tokio::task::JoinHandle<Result<&'static str>>) {
+        use inferic_provider::{Inventory, MarketQuote, Placement};
+
+        let mut offer = app.store.worker_summary(active).unwrap().unwrap().offer;
+        let quote = MarketQuote {
+            region: offer.region.clone(),
+            platform: offer.platform.clone(),
+            gpu_hour_microusd: offer.gpu_hour_microusd,
+        };
+        offer.platform = "gpu-h200-sxm".into();
+        offer.gpu_hour_microusd /= 2;
+        let cloud = loopback_installation(&offer);
+        *app.installed.lock().await = Some(cloud.clone());
+        let inventory = Inventory {
+            market_quotes: vec![quote],
+            placements: vec![Placement {
+                offer: offer.clone(),
+                subnet_id: "fixture".into(),
+            }],
+            ..Inventory::default()
+        };
+        for _ in 0..2 {
+            app.migration
+                .lock()
+                .unwrap()
+                .observe(&cloud, Instant::now(), &inventory);
+        }
+        let manifest = app.manifest.lock().unwrap().take();
+        let launch = Launch {
+            project_id: offer.project_id.clone(),
+            platform: offer.platform.clone(),
+            ..instance_request().launch
+        };
+        let (reports, mut events) = mpsc::unbounded_channel();
+        let opened = open_worker_slot(app, launch, &offer, reports, &cloud, Some(active)).await;
+        *app.manifest.lock().unwrap() = manifest;
+        let (record, request) = opened.unwrap().unwrap();
+        app.candidate.lock().unwrap().as_mut().unwrap().token = crate::tests::TOKEN.into();
+        let id = record.id;
+        let app = app.clone();
+        let task = tokio::spawn(async move {
+            let candidate = migration::Candidate::new(&cloud, &offer, active);
+            let result = run_worker(
+                &app,
+                &SlowProvider::default(),
+                "fixture",
+                request,
+                &mut events,
+                Some(candidate),
+            )
+            .await;
+            finish_gpu(&app, record, events, &result).await?;
+            result
+        });
+        (id, task)
     }
 
     #[tokio::test(start_paused = true)]
@@ -1652,6 +1949,7 @@ pub(crate) mod tests {
             token: "fixture".into(),
             reports: SlotReports(reports),
             connected: true,
+            stop_requested: false,
             generation: 0,
             control: None,
         });
@@ -1776,6 +2074,65 @@ pub(crate) mod tests {
             "Worker reached the startup warm timeout"
         );
         assert!(!app.needs_worker());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_admitted_prompt_replaces_the_startup_warm_timer() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let dir = TestDir::new();
+        let app = app(&dir);
+        *app.startup_warm_secs.lock().unwrap() = 5;
+        *app.idle_secs.lock().unwrap() = 40;
+        *app.startup_warm.lock().unwrap() =
+            Some(crate::startup_warm::Warm::Starting(Instant::now()));
+        let request = instance_request();
+        let project = SlowProvider::default();
+        let (reports, mut events) = mpsc::unbounded_channel();
+        let (commands, mut queue) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(request.id, commands));
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        tokio::pin!(run);
+        reports.send(SlotEvent::Connected(worker)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut run)
+                .await
+                .is_err()
+        );
+        let prompt = Request::post("/v1/responses")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {}", crate::tests::TOKEN))
+            .body(Body::from(
+                json!({"model":"inferic","input":"fixture","stream":true}).to_string(),
+            ))
+            .unwrap();
+        let response = crate::http::public_router(app.clone())
+            .oneshot(prompt)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(app.startup_warm_deadline().is_none());
+        assert!(matches!(
+            queue.recv().await,
+            Some(inferic_protocol::Command::Infer { .. })
+        ));
+        drop(response);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(39), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(3), &mut run)
+                .await
+                .unwrap()
+                .unwrap(),
+            "Worker reached the idle timeout"
+        );
     }
 
     #[tokio::test(start_paused = true)]

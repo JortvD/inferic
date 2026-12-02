@@ -166,13 +166,6 @@ async fn service(
     let client = engine_client()?;
     let (engine, weights_to_reclaim) =
         engine::start(config, reports, root, manifest, &client).await?;
-    tracing::info!(context = config.context, "worker is ready for inference");
-    reports
-        .send(Report::Ready {
-            context: config.context,
-        })
-        .await?;
-    serving.send_replace(true);
     let inference = Inference {
         storage: checkpoint::Storage::new(config, owner, reports.clone())?,
         reports: reports.clone(),
@@ -181,6 +174,13 @@ async fn service(
         importing: Arc::default(),
         finished: Arc::default(),
     };
+    tracing::info!(context = config.context, "worker is ready for inference");
+    reports
+        .send(Report::Ready {
+            context: config.context,
+        })
+        .await?;
+    serving.send_replace(true);
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
@@ -281,6 +281,9 @@ async fn service(
             }
         };
         match command {
+            Command::PlannedDrain => {
+                outgoing.get_or_insert_with(tokio::time::Instant::now);
+            }
             Command::BenchmarkStart { id, mode }
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
             {

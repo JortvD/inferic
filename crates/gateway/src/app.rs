@@ -30,7 +30,9 @@ pub(crate) struct App {
     pub(crate) installed: tokio::sync::Mutex<Option<Arc<Installation>>>,
     pub(crate) checkpoint_keys: Mutex<HashMap<Uuid, crate::worker::CheckpointAccessState>>,
     pub(crate) slot: Mutex<Option<Slot>>,
-    pub(crate) draining: Mutex<Option<Slot>>,
+    pub(crate) candidate: Mutex<Option<Slot>>,
+    pub(crate) draining: Mutex<HashMap<Uuid, Slot>>,
+    pub(crate) migration: Mutex<crate::runtime::migration::State>,
     pub(crate) ready: watch::Sender<Option<Arc<Worker>>>,
     pub(crate) manifest: Mutex<Option<Manifest>>,
     pub(crate) demand: AtomicUsize,
@@ -90,14 +92,33 @@ impl App {
     }
 
     pub(crate) fn current_worker_id(&self) -> Option<Uuid> {
-        let slot_id = |slot: &Mutex<Option<Slot>>| {
-            slot.lock()
-                .unwrap()
-                .as_ref()
-                .filter(|slot| !slot.record.staging)
-                .map(|slot| slot.record.id)
-        };
-        slot_id(&self.slot).or_else(|| slot_id(&self.draining))
+        self.slot
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|slot| !slot.record.staging)
+            .map(|slot| slot.record.id)
+            .or_else(|| {
+                self.candidate
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map(|slot| slot.record.id)
+            })
+            .or_else(|| self.draining.lock().unwrap().keys().next().copied())
+    }
+
+    pub(crate) fn with_connectable_slot<T>(
+        &self,
+        id: Uuid,
+        f: impl FnOnce(Option<&mut Slot>) -> T,
+    ) -> T {
+        let mut active = self.slot.lock().unwrap();
+        if let Some(slot) = active.as_mut().filter(|slot| slot.record.id == id) {
+            return f(Some(slot));
+        }
+        let mut candidate = self.candidate.lock().unwrap();
+        f(candidate.as_mut().filter(|slot| slot.record.id == id))
     }
 }
 

@@ -18,7 +18,7 @@ use inferic_artifacts as artifacts;
 use inferic_protocol::{
     CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
     PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind, WorkerPhase,
-    control::{Outbox, SESSION_HEADER},
+    control::{Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -38,6 +38,7 @@ pub(crate) struct Slot {
     pub(crate) token: String,
     pub(crate) reports: SlotReports,
     pub(crate) connected: bool,
+    pub(crate) stop_requested: bool,
     pub(crate) generation: u64,
     pub(crate) control: Option<Arc<ControlSession>>,
 }
@@ -66,6 +67,7 @@ pub(crate) enum SlotEvent {
     EngineRecovering,
     StartupAttached,
     Preempting,
+    Migrated,
     StopRequested,
     Handoff(bool),
     Failed(String),
@@ -76,6 +78,7 @@ pub(crate) struct Worker {
     pub(crate) send: mpsc::UnboundedSender<Command>,
     requests: Mutex<WorkerRequests>,
     pub(crate) benchmark_available: AtomicBool,
+    pub(crate) planned_drain: AtomicBool,
 }
 
 pub(crate) struct ControlSession {
@@ -116,6 +119,7 @@ impl Worker {
             id,
             send,
             benchmark_available: AtomicBool::new(false),
+            planned_drain: AtomicBool::new(false),
             requests: Mutex::new(WorkerRequests {
                 accepting: true,
                 online: true,
@@ -175,6 +179,16 @@ impl Worker {
         self.requests.lock().unwrap().online = online;
     }
 
+    pub(crate) fn can_accept(&self) -> bool {
+        let requests = self.requests.lock().unwrap();
+        requests.accepting && requests.online && !self.send.is_closed()
+    }
+
+    pub(crate) fn while_accepting<T>(&self, publish: impl FnOnce() -> T) -> Option<T> {
+        let requests = self.requests.lock().unwrap();
+        (requests.accepting && requests.online && !self.send.is_closed()).then(publish)
+    }
+
     pub(crate) fn stop_accepting(&self) {
         self.requests.lock().unwrap().accepting = false;
     }
@@ -215,15 +229,20 @@ pub(crate) enum WorkerEvent {
 }
 
 fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
-    for slots in [&app.slot, &app.draining] {
-        if let Some(slot) = slots
-            .lock()
-            .unwrap()
-            .as_ref()
-            .filter(|slot| slot.record.id == id && auth(headers, &slot.token))
-        {
-            return Ok(slot.record.staging);
-        }
+    if let Some(staging) = app.with_connectable_slot(id, |slot| {
+        slot.filter(|slot| auth(headers, &slot.token))
+            .map(|slot| slot.record.staging)
+    }) {
+        return Ok(staging);
+    }
+    if let Some(slot) = app
+        .draining
+        .lock()
+        .unwrap()
+        .get(&id)
+        .filter(|slot| auth(headers, &slot.token))
+    {
+        return Ok(slot.record.staging);
     }
     Err(api_error(
         StatusCode::UNAUTHORIZED,
@@ -323,6 +342,17 @@ pub(crate) struct CheckpointAccessState {
     pub worker: Option<Uuid>,
     keys: HashSet<String>,
     snapshots: HashSet<Uuid>,
+}
+
+pub(crate) fn prepare_handoff(app: &App, id: Uuid) {
+    app.checkpoint_keys
+        .lock()
+        .unwrap()
+        .entry(id)
+        .or_insert_with(|| CheckpointAccessState {
+            worker: Some(id),
+            ..Default::default()
+        });
 }
 
 pub(crate) async fn sign_checkpoint(
@@ -475,36 +505,35 @@ pub(crate) async fn connect(
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid worker control session"))
         })
         .transpose()?;
-    if app
-        .slot
-        .lock()
-        .unwrap()
-        .as_ref()
-        .filter(|slot| slot.record.id == id)
-        .and_then(|slot| slot.control.as_ref())
-        .is_some_and(|control| control.runner != runner)
-    {
-        return Err(api_error(
-            StatusCode::FORBIDDEN,
-            "Worker control session does not match",
-        ));
-    }
-    if app
-        .slot
-        .lock()
-        .unwrap()
-        .as_ref()
-        .is_some_and(|slot| slot.record.id == id && slot.connected)
-    {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "worker control connection is still attached",
-        ));
-    }
+    let planned_drain = runner.is_some()
+        && headers
+            .get(PLANNED_DRAIN_HEADER)
+            .is_some_and(|value| value == "1");
+    app.with_connectable_slot(id, |slot| {
+        let slot =
+            slot.ok_or_else(|| api_error(StatusCode::FORBIDDEN, "Worker is shutting down"))?;
+        if slot
+            .control
+            .as_ref()
+            .is_some_and(|control| control.runner != runner)
+        {
+            return Err(api_error(
+                StatusCode::FORBIDDEN,
+                "Worker control session does not match",
+            ));
+        }
+        if slot.connected {
+            return Err(api_error(
+                StatusCode::CONFLICT,
+                "worker control connection is still attached",
+            ));
+        }
+        Ok(())
+    })?;
     Ok(ws
         .max_message_size(WORKER_MESSAGE_LIMIT)
         .max_frame_size(WORKER_MESSAGE_LIMIT)
-        .on_upgrade(move |socket| worker_socket(app, id, runner, socket)))
+        .on_upgrade(move |socket| worker_socket(app, id, runner, planned_drain, socket)))
 }
 
 pub(crate) async fn guest_exit(
@@ -553,21 +582,21 @@ async fn send_worker(
     Ok(())
 }
 
-async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebSocket) {
-    let (events, generation, control, fresh) = {
-        let mut slot = app.slot.lock().unwrap();
-        let Some(slot) = slot
-            .as_mut()
-            .filter(|slot| slot.record.id == id && !slot.connected)
-        else {
-            return;
-        };
+async fn worker_socket(
+    app: Shared,
+    id: Uuid,
+    runner: Option<Uuid>,
+    planned_drain: bool,
+    socket: WebSocket,
+) {
+    let Some((events, generation, control, fresh)) = app.with_connectable_slot(id, |slot| {
+        let slot = slot.filter(|slot| !slot.connected)?;
         if slot
             .control
             .as_ref()
             .is_some_and(|control| control.runner != runner)
         {
-            return;
+            return None;
         }
         let fresh = slot.control.is_none();
         let control = slot
@@ -582,7 +611,13 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
         if slot.generation > 1 && !control.worker.requests.lock().unwrap().assigned {
             let _ = slot.reports.0.send(SlotEvent::StartupAttached);
         }
-        (slot.reports.clone(), slot.generation, control, fresh)
+        control
+            .worker
+            .planned_drain
+            .store(planned_drain, Ordering::Release);
+        Some((slot.reports.clone(), slot.generation, control, fresh))
+    }) else {
+        return;
     };
     let worker = control.worker.clone();
     record_spot(app.store.worker_connected(id));
@@ -873,14 +908,8 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                         Report::Preempting => {
                             preempting = true;
                             worker.stop_accepting();
-                            app.checkpoint_keys
-                                .lock()
-                                .unwrap()
-                                .entry(id)
-                                .or_insert_with(|| CheckpointAccessState {
-                                    worker: Some(id),
-                                    ..Default::default()
-                                });
+                            prepare_handoff(&app, id);
+                            record_spot(app.store.worker_shutdown_notice(id));
                             let _ = events.0.send(SlotEvent::Preempting);
                         }
                         Report::Handoff { gpu } => {
@@ -973,11 +1002,10 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
         && !preempting
         && runner.is_some()
     {
-        let mut slot = app.slot.lock().unwrap();
-        if let Some(slot) = slot
-            .as_mut()
-            .filter(|slot| slot.record.id == id && slot.generation == generation)
-        {
+        let detached = app.with_connectable_slot(id, |slot| {
+            let Some(slot) = slot.filter(|slot| slot.generation == generation) else {
+                return false;
+            };
             slot.connected = false;
             let assigned = worker.requests.lock().unwrap().assigned;
             app.ready.send_if_modified(|ready| {
@@ -1003,6 +1031,9 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                 SlotEvent::StartupDetached(reason.clone())
             };
             let _ = events.0.send(event);
+            true
+        });
+        if detached {
             return;
         }
     }
@@ -1046,17 +1077,22 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                 None,
             ));
         }
-        let mut active = app.slot.lock().unwrap();
-        if let Some(slot) = active
-            .as_mut()
-            .filter(|slot| slot.record.id == id && slot.generation == generation)
-            && !assigned
-            && !benchmarking
-            && !preempting
-        {
-            slot.connected = false;
-            let _ = slot.reports.0.send(SlotEvent::StartupDetached(reason));
-        } else {
+        let startup_detached = app.with_connectable_slot(id, |slot| {
+            if let Some(slot) = slot.filter(|slot| slot.generation == generation)
+                && !assigned
+                && !benchmarking
+                && !preempting
+            {
+                slot.connected = false;
+                let _ = slot
+                    .reports
+                    .0
+                    .send(SlotEvent::StartupDetached(reason.clone()));
+                return true;
+            }
+            false
+        });
+        if !startup_detached {
             let _ = events.0.send(SlotEvent::Disconnected(reason));
         }
     }

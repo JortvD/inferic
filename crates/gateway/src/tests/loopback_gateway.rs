@@ -1,9 +1,13 @@
 use super::{
     Command, LoopbackWorker, Report, Shared, StatusCode, TOKEN, TestDir, Uuid, Value, app, chunk,
-    codex_command, json, pending, public_router, text_delta,
+    codex_command, json, pending, public_router, sse_data, text_delta,
 };
 use crate::{
     admin::dashboard_router, dashboard_auth::Auth, runtime, store::timelines::response_id,
+};
+use inferic_protocol::{
+    CheckpointBatch, CheckpointObject, WaitKind,
+    checkpoints::{Decision, Policy, Pressure, Recovery},
 };
 use reqwest::{Client, header};
 use std::{net::SocketAddr, time::Duration};
@@ -15,6 +19,13 @@ struct LoopbackGateway {
     client: Client,
     cookie: String,
     tasks: [JoinHandle<()>; 2],
+}
+
+struct RunningWorker {
+    wire: LoopbackWorker,
+    id: Uuid,
+    runner: Uuid,
+    lifecycle: JoinHandle<anyhow::Result<&'static str>>,
 }
 
 impl LoopbackGateway {
@@ -79,6 +90,54 @@ impl LoopbackGateway {
         .await
         .unwrap_or_else(|_| panic!("worker did not enter {state}"));
     }
+
+    async fn start_worker(&self, app: &Shared) -> RunningWorker {
+        let (record, events) = LoopbackWorker::register(app);
+        let offer = inferic_provider::Offer {
+            project_id: record.project.clone(),
+            region: "loopback".into(),
+            platform: "fixture".into(),
+            preset: "fixture".into(),
+            gpu: "fixture".into(),
+            count: 1,
+            vram_gb_per_gpu: 141,
+            gpu_hour_microusd: 3_600_000,
+        };
+        let id = record.id;
+        app.store
+            .start_spot_worker(id, &record, "loopback", &offer)
+            .unwrap();
+        let lifecycle = tokio::spawn(runtime::tests::serve_loopback_worker(
+            app.clone(),
+            id,
+            events,
+        ));
+        let runner = Uuid::new_v4();
+        let mut wire =
+            LoopbackWorker::new(LoopbackWorker::connect(self.public, id, Some(runner)).await);
+        assert!(matches!(wire.receive().await, Command::Artifacts { .. }));
+        wire.ready().await;
+        self.wait_for_worker_state("ready").await;
+        RunningWorker {
+            wire,
+            id,
+            runner,
+            lifecycle,
+        }
+    }
+
+    async fn pause(&self) {
+        let pause = self
+            .client
+            .post(format!("{}/api/worker/pause", self.admin))
+            .header(header::ORIGIN, &self.admin)
+            .header(header::COOKIE, &self.cookie)
+            .json(&json!({"paused": true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(pause.status(), StatusCode::NO_CONTENT);
+    }
 }
 
 impl Drop for LoopbackGateway {
@@ -104,32 +163,8 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
         let dir = TestDir::new();
         let app = app(&dir);
         let gateway = LoopbackGateway::start(&app).await;
-        let (record, events) = LoopbackWorker::register(&app);
-        let offer = inferic_provider::Offer {
-            project_id: record.project.clone(),
-            region: "loopback".into(),
-            platform: "fixture".into(),
-            preset: "fixture".into(),
-            gpu: "fixture".into(),
-            count: 1,
-            vram_gb_per_gpu: 141,
-            gpu_hour_microusd: 3_600_000,
-        };
-        app.store
-            .start_spot_worker(record.id, &record, "loopback", &offer)
-            .unwrap();
-        let lifecycle = tokio::spawn(runtime::tests::serve_loopback_worker(
-            app.clone(),
-            record.id,
-            events,
-        ));
-        let runner = Uuid::new_v4();
-        let mut worker = LoopbackWorker::new(
-            LoopbackWorker::connect(gateway.public, record.id, Some(runner)).await,
-        );
-        assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
-        worker.ready().await;
-        gateway.wait_for_worker_state("ready").await;
+        let RunningWorker { wire: mut worker, id: worker_id, runner, lifecycle } =
+            gateway.start_worker(&app).await;
 
         let codex = codex_command(&dir, gateway.public)
             .await
@@ -162,7 +197,7 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
         worker.send_reliable(first()).await;
         worker.socket.close(None).await.unwrap();
         gateway.wait_for_worker_state("reconnecting").await;
-        worker.socket = LoopbackWorker::connect(gateway.public, record.id, Some(runner)).await;
+        worker.socket = LoopbackWorker::connect(gateway.public, worker_id, Some(runner)).await;
         worker
             .send(Report::Reliable {
                 sequence: 1,
@@ -263,18 +298,228 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
         assert_eq!(costs["inference"]["completed"], 1);
         assert_eq!(costs["keys"][key]["completed"], 1);
 
-        let pause = gateway
-            .client
-            .post(format!("{}/api/worker/pause", gateway.admin))
-            .header(header::ORIGIN, &gateway.admin)
-            .header(header::COOKIE, &gateway.cookie)
-            .json(&json!({"paused": true}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(pause.status(), StatusCode::NO_CONTENT);
+        gateway.pause().await;
         assert_eq!(lifecycle.await.unwrap().unwrap(), "Worker released after gateway pause");
     })
     .await
     .expect("loopback Gateway and Codex should finish the recovery fixture");
+}
+
+struct SseReader {
+    response: reqwest::Response,
+    buffered: Vec<u8>,
+}
+
+impl SseReader {
+    fn new(response: reqwest::Response) -> Self {
+        Self {
+            response,
+            buffered: Vec::new(),
+        }
+    }
+
+    async fn next(&mut self) -> Option<(u64, Value)> {
+        loop {
+            if let Some(end) = self.buffered.windows(2).position(|bytes| bytes == b"\n\n") {
+                let frame: Vec<_> = self.buffered.drain(..end + 2).collect();
+                if let Some(event) = sse_data(&frame).into_iter().next() {
+                    let frame = std::str::from_utf8(&frame).unwrap();
+                    let id = frame
+                        .lines()
+                        .find_map(|line| line.strip_prefix("id: "))
+                        .unwrap();
+                    return Some((id.parse().unwrap(), event));
+                }
+            } else {
+                self.buffered.extend(self.response.chunk().await.unwrap()?);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn client_reconnects_during_checkpoint_pressure_while_gateway_drains() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let RunningWorker {
+            wire: mut worker,
+            lifecycle,
+            ..
+        } = gateway.start_worker(&app).await;
+        let endpoint = format!("http://{}/v1/responses", gateway.public);
+        let start = || {
+            gateway
+                .client
+                .post(&endpoint)
+                .bearer_auth(TOKEN)
+                .header("inferic-resume", "true")
+                .header("inferic-checkpoint-policy", "recompute")
+                .json(&json!({"model": "inferic", "stream": true, "input": "fixture"}))
+        };
+        let response = start().send().await.unwrap().error_for_status().unwrap();
+        let response_id = response.headers()["inferic-response-id"]
+            .to_str()
+            .unwrap()
+            .to_owned();
+        let mut original = SseReader::new(response);
+        let Command::Infer {
+            id,
+            attempt: 1,
+            checkpoint_policy: Policy::Recompute,
+            ..
+        } = worker.receive().await
+        else {
+            panic!("expected an inference using the client's checkpoint policy");
+        };
+        let prefix = pending(Some(chunk(vec![1], "first")), vec![text_delta("first")]);
+        let bytes = prefix.bytes;
+        worker
+            .send_reliable(attempt(
+                id,
+                1,
+                Report::Frame {
+                    id,
+                    ordinal: 0,
+                    pending: prefix,
+                },
+            ))
+            .await;
+        let (cursor, first) = original.next().await.unwrap();
+        assert_eq!(cursor, 1);
+        assert_eq!(first["delta"], "first");
+        let resume = || {
+            gateway
+                .client
+                .get(format!("{endpoint}/{response_id}/events"))
+                .bearer_auth(TOKEN)
+                .header("last-event-id", cursor.to_string())
+        };
+        assert_eq!(
+            resume().send().await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        drop(original);
+
+        worker
+            .send_reliable(attempt(
+                id,
+                1,
+                Report::RequestWait {
+                    id,
+                    kind: WaitKind::CheckpointCredits,
+                    active: true,
+                },
+            ))
+            .await;
+        worker
+            .send_reliable(attempt(
+                id,
+                1,
+                Report::CheckpointMeasurement {
+                    id,
+                    pressure: Pressure {
+                        buffered_bytes: bytes as u64,
+                        high_water_bytes: bytes as u64,
+                        credit_wait_ms: 250,
+                        retries: 1,
+                        ..Default::default()
+                    },
+                    recovery: Some(Recovery {
+                        decision: Some(Decision::RecomputeRequested),
+                        ..Default::default()
+                    }),
+                },
+            ))
+            .await;
+        gateway.pause().await;
+        assert_eq!(
+            start().send().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let status = gateway.get("/api/status").await;
+        assert_eq!(status["requests"], 1);
+        assert_eq!(status["worker"]["state"], "ready");
+        assert!(!lifecycle.is_finished());
+
+        let mut resumed = loop {
+            let response = resume().send().await.unwrap();
+            if response.status() == StatusCode::CONFLICT {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                continue;
+            }
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["inferic-response-id"], response_id);
+            break SseReader::new(response);
+        };
+        worker
+            .send_reliable(attempt(
+                id,
+                1,
+                Report::BatchSaved {
+                    id,
+                    batch: CheckpointBatch {
+                        first: 0,
+                        end: 1,
+                        object: CheckpointObject {
+                            key: "fixture".into(),
+                            bytes,
+                            sha256: "a".repeat(64),
+                        },
+                    },
+                },
+            ))
+            .await;
+        worker
+            .send_reliable(attempt(
+                id,
+                1,
+                Report::RequestWait {
+                    id,
+                    kind: WaitKind::CheckpointCredits,
+                    active: false,
+                },
+            ))
+            .await;
+        worker.send_reliable(attempt(id, 1, Report::Frame {
+            id, ordinal: 1,
+            pending: pending(None, vec![
+                json!({"type": "response.completed", "response": {"id": "fixture", "output": []}}),
+            ]),
+        })).await;
+        let (last, completed) = resumed.next().await.unwrap();
+        assert_eq!(last, 2);
+        assert_eq!(completed["type"], "response.completed");
+        assert_eq!(completed["response"]["id"], response_id);
+        assert!(resumed.next().await.is_none());
+        assert_eq!(
+            lifecycle.await.unwrap().unwrap(),
+            "Worker released after gateway pause"
+        );
+        let timeline = gateway.get(&format!("/api/requests/{id}/timeline")).await;
+        let entries = timeline["entries"].as_array().unwrap();
+        let wait: Vec<_> = entries
+            .iter()
+            .filter(|event| event["code"] == "checkpoint_credits")
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(wait, ["wait_started", "wait_ended"]);
+        assert!(
+            entries
+                .iter()
+                .any(|event| event["kind"] == "checkpoint_saved")
+        );
+        assert_eq!(
+            timeline["checkpoints"][0]["pressure"]["credit_wait_ms"],
+            250
+        );
+        assert_eq!(
+            timeline["checkpoints"][0]["recovery"]["decision"],
+            "recompute_requested"
+        );
+    })
+    .await
+    .expect("client should reconnect and finish with the gateway paused");
 }

@@ -2852,7 +2852,7 @@ async fn request_local_failure_retries_without_disturbing_its_sibling() {
 
 #[tokio::test]
 #[ignore = "requires loopback networking"]
-async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_streams() {
+async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacity() {
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
     async fn command(socket: &mut FixtureSocket, matches: impl Fn(&Command) -> bool) -> Command {
         while let Some(message) = socket.next().await {
@@ -2901,7 +2901,7 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         )
         .await;
     }
-    tokio::time::timeout(Duration::from_secs(8), async {
+    tokio::time::timeout(Duration::from_secs(15), async {
         let dir = TestDir::new();
         let app = app(&dir);
         let id = Uuid::new_v4();
@@ -2929,7 +2929,8 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         app.ready.send_replace(Some(ready.clone()));
         let mut streams = Vec::new();
         let mut first_response_id = None;
-        for cursor in [2, 3] {
+        let last_command = app.capacity.lock().unwrap().active_requests as u64 + 1;
+        for cursor in 2..=last_command {
             let mut post = request();
             if cursor == 2 {
                 post.headers_mut().insert("inferic-resume", "true".parse().unwrap());
@@ -2959,10 +2960,12 @@ async fn active_worker_reconnect_replays_lost_ack_without_duplicating_two_stream
         let wrong = connect(Uuid::new_v4()).await.unwrap_err();
         assert!(matches!(wrong, tokio_tungstenite::tungstenite::Error::Http(response) if response.status() == 403));
         let (mut socket, _) = connect(runner).await.unwrap();
-        let replay = command(&mut socket, |command| matches!(command, Command::Reliable { .. })).await;
-        assert!(matches!(replay, Command::Reliable { sequence: 3, message }
-            if matches!(*message, Command::Infer { id, .. } if id == streams[1].0)));
-        report(&mut socket, Report::ControlAck { sequence: 3 }).await;
+        for (sequence, (id, _)) in (3..=last_command).zip(streams.iter().skip(1)) {
+            let replay = command(&mut socket, |command| matches!(command, Command::Reliable { .. })).await;
+            assert!(matches!(replay, Command::Reliable { sequence: replayed, message }
+                if replayed == sequence && matches!(*message, Command::Infer { id: replay_id, attempt: 1, .. } if replay_id == *id)));
+        }
+        report(&mut socket, Report::ControlAck { sequence: last_command }).await;
         frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
         report(&mut socket, Report::Ready { context: CONTEXT_LIMIT }).await;
         let SlotEvent::Connected(reconnected) = events.recv().await.unwrap() else { panic!("reconnect ready"); };

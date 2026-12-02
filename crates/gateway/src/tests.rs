@@ -909,7 +909,7 @@ fn idle_timeout_migrates_legacy_default_only_once() {
 }
 
 #[tokio::test]
-async fn request_pages_hold_ten_and_exclude_arrivals_after_the_snapshot() {
+async fn request_pages_support_variable_sizes_and_keep_snapshot_stable() {
     let dir = TestDir::new();
     let app = app(&dir);
     let mut sorted = Vec::new();
@@ -944,6 +944,7 @@ async fn request_pages_hold_ten_and_exclude_arrivals_after_the_snapshot() {
     assert_eq!(second["requests"][0]["id"], sorted[31]);
 
     let response = router
+        .clone()
         .oneshot(read(&format!("5&snapshot={}", first["snapshot"])))
         .await
         .unwrap();
@@ -951,6 +952,28 @@ async fn request_pages_hold_ten_and_exclude_arrivals_after_the_snapshot() {
         serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
     assert_eq!(last["requests"].as_array().unwrap().len(), 2);
     assert_eq!(last["requests"][1]["id"], sorted[0]);
+
+    for (page, size, len, first_id) in [(1, 25, 25, 41), (2, 25, 17, 16), (1, 50, 42, 41)] {
+        let response = router
+            .clone()
+            .oneshot(read(&format!("{page}&page_size={size}&snapshot={}", first["snapshot"])))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 16384).await.unwrap()).unwrap();
+        assert_eq!(result["total"], 42);
+        assert_eq!(result["requests"].as_array().unwrap().len(), len);
+        assert_eq!(result["requests"][0]["id"], sorted[first_id]);
+    }
+    for invalid in [0, 101] {
+        let response = router
+            .clone()
+            .oneshot(read(&format!("1&page_size={invalid}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
 }
 
 #[tokio::test]

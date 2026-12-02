@@ -2,9 +2,12 @@ import { useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
 import { useCosts } from "./costs";
 import { navigate, useLocation } from "./navigation";
-import { duration, pageSize, RequestRows, useRequestPage } from "./recent-requests";
+import { duration, RequestRows, useRequestPage } from "./recent-requests";
 import { RequestTimeline } from "./request-timeline";
 import { Button, Card, Field, Input, muted, Notice, Page, PageHeading, Select } from "./ui";
+
+const pageSizes = [10, 25, 50, 100];
+const defaultPageSize = 25;
 
 const count = (value?: number | null) => value == null ? "—" : value.toLocaleString();
 const timingFields = [
@@ -35,17 +38,19 @@ function requestParams(source: URLSearchParams, admin: boolean, names: string[])
   return params;
 }
 
-function requestUrl(params: URLSearchParams) {
+function requestUrl(params: URLSearchParams, pageSize: number) {
+  if (pageSize !== defaultPageSize) params.set("page_size", String(pageSize));
   return params.size ? "/requests?" + params.toString() : "/requests";
 }
 
 type KeyOption = { id: string; name: string };
 
-function RequestFilters({ applied, admin, keys, keysError }: {
+function RequestFilters({ applied, admin, keys, keysError, pageSize }: {
   applied: URLSearchParams;
   admin: boolean;
   keys: KeyOption[];
   keysError: string;
+  pageSize: number;
 }) {
   const [more, setMore] = useState(() => advanced.some(name => applied.has(name)));
   const [error, setError] = useState("");
@@ -75,7 +80,7 @@ function RequestFilters({ applied, admin, keys, keysError }: {
       worker && !uuid.test(worker) ? "Enter the full worker ID." :
       from && to && from > to ? "The end date must be on or after the start date." : "";
     setError(message);
-    if (!message) navigate(requestUrl(params), { scroll: false });
+    if (!message) navigate(requestUrl(params, pageSize), { scroll: false });
   }}>
     <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
       <Field label="Response ID"><Input {...input("response_id")} placeholder="resp_…" /></Field>
@@ -113,7 +118,7 @@ function RequestFilters({ applied, admin, keys, keysError }: {
         event.currentTarget.form?.reset();
         setError("");
         setSelectedKey("");
-        navigate("/requests", { scroll: false });
+        navigate(requestUrl(new URLSearchParams(), pageSize), { scroll: false });
       }}>Clear filters</Button>
     </div>
   </form>;
@@ -121,12 +126,16 @@ function RequestFilters({ applied, admin, keys, keysError }: {
 
 export function Requests({ admin }: { admin: boolean }) {
   const location = useLocation();
+  const sizeParam = Number(location.searchParams.get("page_size"));
+  const pageSize = pageSizes.includes(sizeParam) ? sizeParam : defaultPageSize;
   const applied = requestParams(location.searchParams, admin, filterNames);
   const query = requestParams(location.searchParams, admin, [...filterNames, "page", "snapshot"]);
+  query.set("page_size", String(pageSize));
   const queryString = query.toString();
   const exact = applied.has("response_id");
   const result = useRequestPage(queryString);
   const data = result?.data;
+  const offset = data ? (data.page - 1) * pageSize : 0;
   const costs = useCosts(1);
   const [keys, setKeys] = useState<KeyOption[]>([]);
   const [keysError, setKeysError] = useState("");
@@ -161,28 +170,37 @@ export function Requests({ admin }: { admin: boolean }) {
     const next = new URLSearchParams(applied);
     if (page > 1) next.set("page", String(page));
     next.set("snapshot", String(data.snapshot));
-    navigate(requestUrl(next), { scroll: false });
+    navigate(requestUrl(next, pageSize), { scroll: false });
   }
 
   return <Page wide>
     <PageHeading title="Requests" />
     <Card>
-      <RequestFilters key={applied.toString()} applied={applied} admin={admin} keys={keys} keysError={keysError} />
+      <RequestFilters key={applied.toString()} applied={applied} admin={admin} keys={keys} keysError={keysError} pageSize={pageSize} />
     </Card>
     <Card>
       {result?.error && <Notice tone="error">{result.error}</Notice>}
       {!result && <p className={muted}>Loading requests…</p>}
-      {data && (data.requests.length ? <>
+      {data && (data.requests.length ?
         <RequestRows rows={data.requests} turnCosts={costs.report?.turns} selected={selected}
           onSelect={id => setSelection({ query: queryString, id: selected === id ? null : id })} />
-        <nav aria-label="Request pages" className="mt-3 flex flex-wrap items-center justify-between gap-3">
-          <p className={muted} role="status">{(data.page - 1) * pageSize + 1}–{(data.page - 1) * pageSize + data.requests.length} of {data.total} requests</p>
-          <div className="flex gap-2">
-            <Button disabled={data.page <= 1} onClick={() => go(data.page - 1)}>Newer</Button>
-            <Button disabled={data.page * pageSize >= data.total} onClick={() => go(data.page + 1)}>Older</Button>
-          </div>
-        </nav>
-      </> : <p className={muted} role="status">{applied.size ? "No requests match these filters." : "No requests yet."}</p>)}
+        : <p className={muted} role="status">{applied.size ? "No requests match these filters." : "No requests yet."}</p>)}
+      <nav aria-label="Request pages" className="mt-3 flex flex-wrap items-center justify-between gap-3">
+        <p className={muted} role="status">{data && data.total > 0 ?
+          `${offset + 1}–${offset + data.requests.length} of ${data.total} requests` : ""}</p>
+        <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+          <label className="flex items-center gap-2 text-xs text-slate-600">
+            Rows per page
+            <Select compact value={pageSize} onChange={event => {
+              navigate(requestUrl(new URLSearchParams(applied), Number(event.currentTarget.value)), { scroll: false });
+            }}>
+              {pageSizes.map(size => <option key={size} value={size}>{size}</option>)}
+            </Select>
+          </label>
+          <Button compact disabled={!data || data.page <= 1} onClick={() => data && go(data.page - 1)}>Newer</Button>
+          <Button compact disabled={!data || data.page * pageSize >= data.total} onClick={() => data && go(data.page + 1)}>Older</Button>
+        </div>
+      </nav>
     </Card>
     {detail && <Card id="request-detail" title="Request details" action={
       <span className={muted}>Triggered worker start · {detail.triggered_worker_start == null ? "Unknown" :

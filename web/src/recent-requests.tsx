@@ -39,7 +39,6 @@ const milliseconds = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2
 export const duration = (value?: number | null) => value == null ? "—" : milliseconds.format(value) + " ms";
 interface RequestPage { requests: RequestTiming[]; page: number; total: number; snapshot: number }
 
-export const pageSize = 10;
 const date = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit", second: "2-digit" });
 
 export function useRequestPage(query: string) {
@@ -112,7 +111,7 @@ export function RequestRows({ rows, turnCosts, onSelect, selected }: {
 }
 
 export function RecentRequests({ turnCosts }: { turnCosts?: Record<string, Cost> }) {
-  const result = useRequestPage("");
+  const result = useRequestPage("page_size=10");
   return <Card title="Recent requests" titleId="recent-requests-title"
     action={<a className={link + " text-sm"} href="/requests">View all requests</a>}>
     {result?.error && <Notice tone="error">{result.error}</Notice>}

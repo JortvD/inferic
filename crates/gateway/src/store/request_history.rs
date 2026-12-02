@@ -46,6 +46,9 @@ impl Trigger {
     }
 }
 
+pub(crate) const DEFAULT_PAGE_SIZE: u32 = 10;
+pub(crate) const MAX_PAGE_SIZE: u32 = 100;
+
 #[derive(Default)]
 pub(crate) struct Filters {
     pub id: Option<Uuid>,
@@ -70,17 +73,17 @@ impl Store {
         snapshot: Option<i64>,
         owner: Option<&str>,
     ) -> Result<RequestPage> {
-        self.find_timings(page, snapshot, owner, Filters::default())
+        self.find_timings(page, DEFAULT_PAGE_SIZE, snapshot, owner, Filters::default())
     }
 
     pub(crate) fn find_timings(
         &self,
         page: u32,
+        page_size: u32,
         snapshot: Option<i64>,
         owner: Option<&str>,
         filters: Filters,
     ) -> Result<RequestPage> {
-        const PAGE_SIZE: u32 = 10;
         let db = self.0.lock().unwrap();
         let scope =
             "(:owner IS NULL OR r.api_key_id IN (SELECT id FROM api_keys WHERE owner=:owner))";
@@ -149,10 +152,10 @@ impl Store {
             bindings,
             |row| row.get(0),
         )?;
-        let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
-        let offset = (page - 1) * PAGE_SIZE;
+        let page = page.clamp(1, total.div_ceil(page_size).max(1));
+        let offset = (page - 1) * page_size;
         let mut query = db.prepare(&format!(
-            "{matching} ORDER BY r.started DESC, seq DESC LIMIT {PAGE_SIZE} OFFSET {offset}"
+            "{matching} ORDER BY r.started DESC, seq DESC LIMIT {page_size} OFFSET {offset}"
         ))?;
         let requests = query
             .query_map(bindings, |row| {
@@ -246,6 +249,7 @@ mod tests {
         let found = db
             .find_timings(
                 9,
+                DEFAULT_PAGE_SIZE,
                 None,
                 None,
                 Filters {
@@ -271,6 +275,7 @@ mod tests {
         let found = db
             .find_timings(
                 1,
+                DEFAULT_PAGE_SIZE,
                 None,
                 None,
                 Filters {

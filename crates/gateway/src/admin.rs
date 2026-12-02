@@ -6,7 +6,9 @@ use crate::{
     http::{ApiError, api_error, internal},
     metrics, runtime, store,
     store::{
-        request_history::{Filters, Status as RequestStatus, Trigger},
+        request_history::{
+            DEFAULT_PAGE_SIZE, Filters, MAX_PAGE_SIZE, Status as RequestStatus, Trigger,
+        },
         spot_penalties,
     },
 };
@@ -470,6 +472,7 @@ async fn revoke_api_key(
 struct RequestQuery {
     response_id: Option<String>,
     page: Option<u32>,
+    page_size: Option<u32>,
     snapshot: Option<i64>,
     started_from: Option<String>,
     started_to: Option<String>,
@@ -535,6 +538,13 @@ async fn request_history(
             "Minimum attempts must be at least one.",
         ));
     }
+    let page_size = query.page_size.unwrap_or(DEFAULT_PAGE_SIZE);
+    if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Choose between 1 and 100 requests per page.",
+        ));
+    }
     let filters = Filters {
         id,
         started_from,
@@ -552,6 +562,7 @@ async fn request_history(
     let page = tokio::task::spawn_blocking(move || {
         app.store.find_timings(
             query.page.unwrap_or(1),
+            page_size,
             query.snapshot,
             principal.owner(),
             filters,

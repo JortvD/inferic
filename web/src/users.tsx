@@ -76,7 +76,7 @@ export function Users() {
   return <>
     {error && <Notice tone="error">{error}</Notice>}
     <Card title="Invitations" titleId="invitations-title"
-      action={<Button variant="primary" disabled={working || !!url} onClick={() => void act("/api/invites", true)}>Create invite link</Button>}>
+      action={<Button compact variant="primary" disabled={working || !!url} onClick={() => void act("/api/invites", true)}>Create invite link</Button>}>
       {url && <div className="mb-4 space-y-3 rounded-lg bg-blue-50 p-4">
         <Field label="Signup link" hint="Send this link to one person. It expires in seven days and can be used once.">
           <Input ref={input} value={url} readOnly onFocus={event => event.currentTarget.select()} className="w-full font-mono" />

@@ -25,17 +25,21 @@ export function PageHeading({ title, description, action }: {
   </div>;
 }
 
-export function Card({ title, children, action, id, titleId }: {
+export function Card({ title, children, action, titleAside, id, titleId }: {
   title?: string;
   children: ReactNode;
   action?: ReactNode;
+  titleAside?: ReactNode;
   id?: string;
   titleId?: string;
 }) {
   return <section id={id} className={surface + " p-4 sm:p-6"} aria-labelledby={titleId}>
-    {title && <div className="mb-4 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
-      <h2 id={titleId} className="text-base font-semibold tracking-tight text-slate-950">{title}</h2>
-      {action}
+    {title && <div className={"mb-4 flex items-center justify-between gap-x-1.5 gap-y-2 sm:gap-x-3 " + (titleAside ? "" : "flex-wrap")}>
+      <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
+        <h2 id={titleId} className="text-base font-semibold leading-tight tracking-tight text-slate-950">{title}</h2>
+        {titleAside}
+      </div>
+      {action && <div className={"ml-auto min-w-0 " + (titleAside ? "shrink-0" : "")}>{action}</div>}
     </div>}
     {children}
   </section>;
@@ -47,10 +51,11 @@ const buttonStyles = {
   plain: "border-transparent text-accent hover:bg-blue-50",
 };
 
-export function Button({ variant = "secondary", type = "button", className = "", ...props }:
-  ButtonHTMLAttributes<HTMLButtonElement> & { variant?: keyof typeof buttonStyles }) {
+export function Button({ variant = "secondary", type = "button", compact = false, className = "", ...props }:
+  ButtonHTMLAttributes<HTMLButtonElement> & { variant?: keyof typeof buttonStyles; compact?: boolean }) {
   return <button type={type}
-    className={"inline-flex min-h-9 cursor-pointer items-center justify-center rounded-lg border px-3 py-1.5 text-center text-sm font-semibold transition-colors disabled:cursor-default disabled:opacity-55 " + buttonStyles[variant] + " " + className}
+    className={"inline-flex cursor-pointer items-center justify-center rounded-lg border text-center font-semibold transition-colors disabled:cursor-default disabled:opacity-55 " +
+      (compact ? "h-8 whitespace-nowrap px-2.5 text-xs " : "min-h-9 px-3 py-1.5 text-sm ") + buttonStyles[variant] + " " + className}
     {...props} />;
 }
 
@@ -62,8 +67,10 @@ export function Input({ className = "", ...props }: ComponentPropsWithRef<"input
   return <input className={control + " " + className} {...props} />;
 }
 
-export function Select(props: SelectHTMLAttributes<HTMLSelectElement>) {
-  return <select {...props} className={control} />;
+export function Select({ compact = false, className = "", ...props }:
+  SelectHTMLAttributes<HTMLSelectElement> & { compact?: boolean }) {
+  const size = compact ? "h-8 min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 text-xs font-semibold text-slate-800 shadow-xs hover:bg-slate-50" : control;
+  return <select {...props} className={size + " " + className} />;
 }
 
 export function Field({ label, hint, children }: {

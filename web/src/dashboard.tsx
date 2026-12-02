@@ -288,14 +288,19 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
       </Badge>} />
     </Suspense>
     <DashboardCosts admin />
-    <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
-      <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
-      <div className="mb-2 flex justify-end">
-        <Button className="min-h-7 px-2 py-0 text-xs" aria-pressed={hideIneligible}
-          onClick={() => setHideIneligible(!hideIneligible)}>
-          {hideIneligible ? "Show ineligible" : "Hide ineligible"}
-        </Button>
-      </div>
+    <Card title="Offers" titleId="offers-title" action={<div className="flex items-center gap-1 sm:gap-3">
+      {worker.offers_updated_at && <time
+        className="whitespace-nowrap text-xs tabular-nums text-slate-600"
+        dateTime={new Date(worker.offers_updated_at * 1000).toISOString()}
+        title={new Date(worker.offers_updated_at * 1000).toLocaleString()}>
+        Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString(undefined, {
+          hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+        })}
+      </time>}
+      <Button compact aria-pressed={hideIneligible} onClick={() => setHideIneligible(!hideIneligible)}>
+        {hideIneligible ? "Show ineligible" : "Hide ineligible"}
+      </Button>
+    </div>}>
       {visibleOffers.length === 0 ? <p className={muted}>{offers.length ? "No eligible offers." :
         worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
         <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / $", "Startup", "Eligibility"]} compact>

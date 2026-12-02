@@ -143,9 +143,9 @@ export function ApiKeys({ admin }: { admin: boolean }) {
       </div>
     </Card>}
     <Card title="Manage keys" titleId="manage-keys-title" action={keys && keys.length > 0 ?
-      <div className="flex flex-wrap items-center gap-3">
-        <span className="text-xs text-slate-600">{numActive} active</span>
-        <Select aria-label="Filter keys by status" value={filter} onChange={event => setFilter(event.target.value as Status | "all")}>
+      <div className="flex items-center gap-2">
+        <span className="whitespace-nowrap text-xs text-slate-600">{numActive} active</span>
+        <Select compact aria-label="Filter keys by status" value={filter} onChange={event => setFilter(event.target.value as Status | "all")}>
           <option value="all">All statuses</option>
           <option value="active">Active</option>
           <option value="expired">Expired</option>

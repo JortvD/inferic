@@ -372,7 +372,7 @@ export function BenchmarkDetail({ id }: { id: string }) {
       </ol> : <p className={muted}>Waiting for the worker’s first phase update.</p>}
     </Card>
     <Timeline events={events} end={end} range={range} select={time => { choose(null); setRange(time); }} candidate={selected?.id} />
-    <Card title="Candidate comparison" titleId="benchmark-comparison" action={selected || range !== null ? <Button onClick={() => choose(null)}>Clear selection</Button> : undefined}>
+    <Card title="Candidate comparison" titleId="benchmark-comparison" action={selected || range !== null ? <Button compact onClick={() => choose(null)}>Clear selection</Button> : undefined}>
       <div className="mb-4 flex flex-wrap items-end gap-3">
         <Field label="Workload"><Select value={workload} onChange={e => setWorkload(e.target.value)}><option value="">All workloads</option>
           {["solo", "concurrent", "long_context"].map(group => <option key={group} value={group}>{label(group)}</option>)}</Select></Field>
@@ -418,7 +418,7 @@ export function BenchmarkDetail({ id }: { id: string }) {
         </div>
       </div>}
     </Card>
-    <Card title="Request traces" titleId="benchmark-traces" action={range !== null ? <Button onClick={() => setRange(null)}>Clear time filter</Button> : undefined}>
+    <Card title="Request traces" titleId="benchmark-traces" action={range !== null ? <Button compact onClick={() => setRange(null)}>Clear time filter</Button> : undefined}>
       {requests.length ? <DataTable label="Request traces" columns={["Offset", "Fixture", "First useful", "Output", "Cached", "Status", "Trace"]}>
         {requests.slice(0, limit).map(event => {
           const sample = event.data.sample as Fields;

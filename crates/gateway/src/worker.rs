@@ -66,6 +66,7 @@ pub(crate) enum SlotEvent {
     EngineRecovering,
     StartupAttached,
     Preempting,
+    StopRequested,
     Handoff(bool),
     Failed(String),
 }

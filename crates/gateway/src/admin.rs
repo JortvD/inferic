@@ -116,6 +116,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
+        .route("/api/workers/{id}/stop", post(stop_worker))
         .route("/api/workers/{id}/resources", get(worker_resources))
         .route_service("/", ServeFile::new(format!("{web}/index.html")))
         .route_service("/benchmarks", ServeFile::new(format!("{web}/index.html")))
@@ -267,6 +268,29 @@ async fn worker_history(
         .map_err(internal)?
         .map(Json)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))
+}
+
+async fn stop_worker(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let active = app.slot.lock().unwrap();
+    let slot = active
+        .as_ref()
+        .filter(|slot| slot.record.id == id && !slot.record.staging)
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "That worker is no longer active."))?;
+    slot.reports
+        .0
+        .send(crate::worker::SlotEvent::StopRequested)
+        .map_err(|_| {
+            api_error(
+                StatusCode::CONFLICT,
+                "That worker is already shutting down.",
+            )
+        })?;
+    Ok(StatusCode::ACCEPTED)
 }
 
 #[derive(Deserialize)]

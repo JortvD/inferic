@@ -1,8 +1,8 @@
 import { useLocation } from "./navigation";
 import { lazy, Suspense, useEffect, useState } from "react";
-import { apiFetch, errorMessage } from "./api";
+import { apiFetch, errorMessage, post } from "./api";
 import { elapsed, formatPrice } from "./format";
-import { Badge, Card, DataTable, Facts, link, muted, Notice, Page, PageHeading } from "./ui";
+import { Actions, Badge, Button, Card, DataTable, Facts, link, muted, Notice, Page, PageHeading } from "./ui";
 
 const WorkerResourcesCharts = lazy(() => import("./live-overview").then(module => ({ default: module.WorkerResourcesCharts })));
 
@@ -130,6 +130,21 @@ export function WorkerHistory() {
   const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
   const workers = data?.workers;
   const current = data?.current_worker;
+  const [stopping, setStopping] = useState<string | null>(null);
+  const [stopError, setStopError] = useState("");
+
+  async function stopWorker(id: string) {
+    if (!window.confirm("Stop this worker? Active requests may be interrupted. Pending requests or a warm schedule can start a replacement.")) return;
+    setStopping(id);
+    setStopError("");
+    try {
+      await post(`/api/workers/${id}/stop`, {});
+    } catch (failure) {
+      setStopError(errorMessage(failure));
+      setStopping(null);
+    }
+  }
+
   const history = <div className="space-y-3">
     {error && <Notice tone="error">{error}</Notice>}
     {!data && !error && <p className={muted}>Loading workers…</p>}
@@ -157,7 +172,15 @@ export function WorkerHistory() {
 
   return <Page>
     <PageHeading title="Workers" />
-    {current && <Card title="Current worker" titleId="current-worker-title" action={<WorkerStatus state={current.state} />}>
+    {stopError && <Notice tone="error">{stopError}</Notice>}
+    {current && <Card title="Current worker" titleId="current-worker-title" action={<Actions>
+      <WorkerStatus state={current.state} />
+      {["allocating", "booting", "ready"].includes(current.state) &&
+        <Button type="button" compact variant="plain" className="text-rose-700 hover:bg-rose-50"
+          disabled={stopping === current.id} onClick={() => void stopWorker(current.id)}>
+          {stopping === current.id ? "Stopping…" : "Stop worker"}
+        </Button>}
+    </Actions>}>
       <Facts rows={[
         ["Worker", <a className={link} href={`/workers/${current.id}`}>{current.id.slice(0, 8)}</a>],
         ["GPU", current.offer.gpu || current.offer.platform],

@@ -745,6 +745,12 @@ async fn run_gpu(
                 Some(SlotEvent::Preempting) => {
                     return Ok("preempting");
                 }
+                Some(SlotEvent::StopRequested) => {
+                    if let Some(worker) = app.ready.borrow().as_ref().filter(|worker| worker.id == id) {
+                        worker.stop_accepting();
+                    }
+                    return Ok("Worker stopped by an administrator");
+                }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::EngineRecovering) => {
                     ready = false;
@@ -1308,6 +1314,73 @@ pub(crate) mod tests {
         app.demand.store(0, Ordering::Release);
         app.wake.notify_one();
         assert_eq!(run.await.unwrap(), "Worker released after gateway pause");
+        let (frames, _receiver) = mpsc::unbounded_channel();
+        assert!(!worker.register(Uuid::new_v4(), frames));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stop_targets_the_current_worker_without_pausing_inference() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let request = instance_request();
+        let id = request.id;
+        let (reports, mut events) = mpsc::unbounded_channel();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(id, commands));
+        app.demand.store(1, Ordering::Release);
+        reports.send(SlotEvent::Connected(worker.clone())).unwrap();
+        *app.slot.lock().unwrap() = Some(Slot {
+            record: SlotRecord {
+                id,
+                project: "fixture".into(),
+                staging: false,
+            },
+            token: "fixture".into(),
+            reports: SlotReports(reports),
+            connected: true,
+            generation: 0,
+            control: None,
+        });
+
+        let router = crate::admin::admin_router(app.clone());
+        let stop = |id| {
+            Request::post(format!("/api/workers/{id}/stop"))
+                .header("host", "localhost")
+                .header("origin", "http://localhost")
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(stop(Uuid::new_v4()))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        let stop_current = async {
+            project.0.notified().await;
+            assert_eq!(
+                router.oneshot(stop(id)).await.unwrap().status(),
+                StatusCode::ACCEPTED
+            );
+        };
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(run, stop_current)
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.unwrap(), "Worker stopped by an administrator");
+        assert!(!app.paused.load(Ordering::Acquire));
         let (frames, _receiver) = mpsc::unbounded_channel();
         assert!(!worker.register(Uuid::new_v4(), frames));
     }

@@ -10,7 +10,6 @@ type Report = {
   input_tokens: TokenCost;
   output_tokens: TokenCost;
   unallocated: Cost;
-  benchmark: Cost;
   keys: Record<string, Cost>;
   turns: Record<string, Cost>;
   rates: Rates | null;
@@ -101,10 +100,7 @@ export function CostSummary({ data, admin, period }: {
       <div><dt className={muted}>Cost per completed turn</dt><dd><CostValue value={report.inference} perTurn /></dd></div>
       <div><dt className={muted}>Cost per 1M input tokens</dt><dd><TokenCostValue value={report.input_tokens} /></dd></div>
       <div><dt className={muted}>Cost per 1M output tokens</dt><dd><TokenCostValue value={report.output_tokens} /></dd></div>
-      {admin && <>
-        <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} /></dd></div>
-        <div><dt className={muted}>Benchmark spend</dt><dd><CostValue value={report.benchmark} /></dd></div>
-      </>}
+      {admin && <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} /></dd></div>}
     </dl>}
   </Card>;
 }

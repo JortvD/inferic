@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useEffect, useRef, useState, type FormEvent, type ReactNode } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { CostPeriod, CostValue, useCosts } from "./costs";
+import { CostPeriod, CostValue, useCosts, type Cost } from "./costs";
 import { Actions, Badge, Button, Card, DataTable, Field, Input, muted, Notice, Page, PageHeading, Select } from "./ui";
 
 type Status = "active" | "expired" | "revoked";
@@ -23,7 +23,6 @@ interface ApiKey {
   output_tokens: number;
 }
 
-type Form = { mode: "new" } | { mode: "edit" | "replace"; key: ApiKey };
 type Secret = { name: string; value: string };
 const statusTone = { active: "success", expired: "warning", revoked: "neutral" } as const;
 const time = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "short" });
@@ -40,7 +39,8 @@ export function ApiKeys({ admin }: { admin: boolean }) {
   const costs = useCosts(days);
   const [keys, setKeys] = useState<ApiKey[] | null>(null);
   const [readError, setReadError] = useState("");
-  const [form, setForm] = useState<Form | null>(null);
+  const [creating, setCreating] = useState(false);
+  const [expanded, setExpanded] = useState<string | null>(null);
   const [secret, setSecret] = useState<Secret | null>(null);
   const [copied, setCopied] = useState(false);
   const [copyError, setCopyError] = useState(false);
@@ -79,9 +79,9 @@ export function ApiKeys({ admin }: { admin: boolean }) {
   }, []);
 
   useEffect(() => {
-    if (form) editor.current?.scrollIntoView({ block: "nearest" });
+    if (creating) editor.current?.scrollIntoView({ block: "nearest" });
     if (secret) secretInput.current?.focus();
-  }, [form, secret]);
+  }, [creating, secret]);
 
   const visible = keys?.filter(key => filter === "all" || key.status === filter);
   const numActive = keys?.filter(key => key.status === "active").length;
@@ -116,19 +116,16 @@ export function ApiKeys({ admin }: { admin: boolean }) {
 
   return <Page>
     <PageHeading title="Keys" action={
-      <Button variant="primary" disabled={!!form || !!secret} onClick={() => setForm({ mode: "new" })}>Generate API key</Button>
+      <Button variant="primary" disabled={creating || !!secret} onClick={() => setCreating(true)}>Generate API key</Button>
     } />
-    {form && <div ref={editor}>
-      <KeyForm key={form.mode + ("key" in form ? form.key.id : "")} form={form} close={() => setForm(null)}
-        onSaved={value => {
-          setForm(null);
-          if (value) {
-            setCopied(false);
-            setCopyError(false);
-            setSecret(value);
-          }
-          void refresh();
-        }} />
+    {creating && <div ref={editor}>
+      <KeyForm close={() => setCreating(false)} onSaved={value => {
+        setCreating(false);
+        setCopied(false);
+        setCopyError(false);
+        setSecret(value);
+        void refresh();
+      }} />
     </div>}
     {secret && <Card title={`${secret.name} is ready`} titleId="new-key-title">
       <Notice tone="success">Copy this secret now. You can only see the full key on this screen.</Notice>
@@ -144,65 +141,59 @@ export function ApiKeys({ admin }: { admin: boolean }) {
         {copyError && <p role="status" className={muted}>The key is selected. Use your keyboard to copy it.</p>}
       </div>
     </Card>}
-    <Card title="Manage keys" titleId="manage-keys-title" action={keys && keys.length > 0 ?
-      <div className="flex items-center gap-2">
+    <Card>
+      {!!keys?.length && <div className="mb-3 flex items-center justify-between gap-2">
         <span className="whitespace-nowrap text-xs text-slate-600">{numActive} active</span>
-        <Select compact aria-label="Filter keys by status" value={filter} onChange={event => setFilter(event.target.value as Status | "all")}>
+        <Select compact aria-label="Filter keys by status" value={filter} onChange={event => {
+          setFilter(event.target.value as Status | "all");
+          setExpanded(null);
+        }}>
           <option value="all">All statuses</option>
           <option value="active">Active</option>
           <option value="expired">Expired</option>
           <option value="revoked">Revoked</option>
         </Select>
-      </div> : undefined}>
+      </div>}
       {readError && <Notice tone="error">{readError}</Notice>}
-      {costs.error && <Notice tone="error">{costs.error}</Notice>}
-      <div className="mb-3"><CostPeriod days={days} choose={setDays} /></div>
       {!keys && !readError && <p className={muted}>Loading keys…</p>}
       {keys?.length === 0 && <p className={muted}>Generate a key to connect Codex or another API client.</p>}
       {!!keys?.length && visible?.length === 0 && <p className={muted}>No keys match this status.</p>}
-      {!!visible?.length && <DataTable label="API key usage" columns={["Key", ...(admin ? ["Owner"] : []), "Expiry", "Usage", "Estimated cost", "Last used", "Actions"]}>
-        {visible.map(key => <tr key={key.id} className="align-top">
-          <td>
-            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <span className="font-semibold text-slate-900 [overflow-wrap:anywhere]">{key.name}</span>
-              <Badge tone={statusTone[key.status]}><span className="capitalize">{key.status}</span></Badge>
-            </div>
-            <code className="mt-1 block text-slate-600">{key.prefix}…</code>
-          </td>
-          {admin && <td className="whitespace-nowrap">{key.owner ?? "Administrator"}</td>}
-          <td className="text-slate-700">
-            {key.expires_at === null ? key.revoke_on_inactive ? null : "Never" : time.format(key.expires_at * 1000)}
-            {key.revoke_on_inactive && <p className="text-xs text-slate-600">24h inactivity</p>}
-          </td>
-          <td className="min-w-30 text-slate-700">
-            <p>{count.format(key.requests)} requests</p>
-            <p className="text-xs">{count.format(key.completed)} completed · {count.format(key.failed)} failed</p>
-            <p className="text-xs">{count.format(key.output_tokens)} output tokens</p>
-          </td>
-          <td className="min-w-32">
-            <CostValue value={costs.report?.keys[key.id]} />
-            {costs.report?.keys[key.id] && <p className="mt-1 text-xs text-slate-600">
-              {costs.report.keys[key.id].completed} completed · <CostValue value={costs.report.keys[key.id]} perTurn /> per turn
-            </p>}
-          </td>
-          <td className="text-slate-700">{key.last_used_at === null ? "Never" : time.format(key.last_used_at * 1000)}</td>
-          <td>
-            <div className="flex flex-wrap gap-1.5">
-              {key.status === "active" && key.kind !== "codex" && <Button variant="plain" disabled={!!form || !!secret}
-                onClick={() => setForm({ mode: "edit", key })}>Edit</Button>}
-              <Button variant="plain" disabled={!!form || !!secret}
-                onClick={() => setForm({ mode: "replace", key })}>Replace</Button>
-              {key.status !== "revoked" && <Button variant="plain" className="text-rose-700 hover:bg-rose-50"
-                onClick={() => {
-                  setSelected(key);
-                  setRevokeError("");
-                  confirmation.current?.showModal();
-                }}>Revoke</Button>}
-            </div>
-          </td>
-        </tr>)}
+      {!!visible?.length && <DataTable label="API keys" columns={["Key", "Status"]} compact>
+        {visible.map(key => {
+          const open = expanded === key.id;
+          const detailsId = `key-details-${key.id}`;
+          return <Fragment key={key.id}>
+            <tr>
+              <th scope="row" className="font-normal">
+                <button type="button" aria-expanded={open} aria-controls={detailsId}
+                  onClick={() => setExpanded(open ? null : key.id)}
+                  className="flex w-full cursor-pointer items-center gap-3 rounded-sm px-3 py-2 text-left focus-visible:outline-offset-[-2px]">
+                  <span aria-hidden="true" className={"size-1.5 shrink-0 border-b border-r border-slate-500 " +
+                    (open ? "rotate-45" : "-rotate-45")} />
+                  <span className="w-0 min-w-0 flex-1">
+                    <span title={key.name} className={"block font-semibold text-slate-900 " +
+                      (open ? "[overflow-wrap:anywhere]" : "truncate")}>{key.name}</span>
+                    <code className="block text-xs text-slate-600">{key.prefix}…</code>
+                  </span>
+                </button>
+              </th>
+              <td className="w-0 whitespace-nowrap">
+                <Badge tone={statusTone[key.status]}><span className="capitalize">{key.status}</span></Badge>
+              </td>
+            </tr>
+            <tr id={detailsId} hidden={!open}>
+              <td colSpan={2} className="bg-slate-50 !p-0">
+                {open && <KeyDetails apiKey={key} admin={admin} cost={costs.report?.keys[key.id]}
+                  costError={costs.error} period={<CostPeriod days={days} choose={setDays} />} onRevoke={() => {
+                    setSelected(key);
+                    setRevokeError("");
+                    confirmation.current?.showModal();
+                  }} />}
+              </td>
+            </tr>
+          </Fragment>;
+        })}
       </DataTable>}
-      {!!keys?.length && <p className="mt-3 text-xs text-slate-600">Usage counts accepted inference requests. Output tokens are counted when a request ends.</p>}
     </Card>
     <dialog ref={confirmation} role="alertdialog" aria-labelledby="revoke-key-title" aria-describedby="revoke-key-message"
       onClose={() => setSelected(null)} onCancel={event => { if (revoking) event.preventDefault(); }}
@@ -221,10 +212,52 @@ export function ApiKeys({ admin }: { admin: boolean }) {
   </Page>;
 }
 
-function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSaved: (value?: Secret) => void }) {
-  const existing = "key" in form ? form.key : undefined;
-  const editing = form.mode === "edit";
-  const [expiry, setExpiry] = useState(editing ? existing?.expires_at ? "custom" : "never" : "30");
+function KeyDetails({ apiKey, admin, cost, costError, period, onRevoke }: {
+  apiKey: ApiKey;
+  admin: boolean;
+  cost?: Cost;
+  costError: string;
+  period: ReactNode;
+  onRevoke: () => void;
+}) {
+  const formatTime = (value: number | null) => value === null ? "Never" : time.format(value * 1000);
+  const rows: [string, ReactNode][] = [
+    ...(admin ? [["Owner", apiKey.owner ?? "Administrator"] as [string, string]] : []),
+    ["Type", apiKey.kind === "codex" ? "Codex quick start" : "Standard"],
+    ["Created", formatTime(apiKey.created_at)],
+    ["Expires", formatTime(apiKey.expires_at)],
+    ["Inactivity revocation", apiKey.revoke_on_inactive ? "After 24 hours" : "Off"],
+    ["Last used", formatTime(apiKey.last_used_at)],
+    ...(apiKey.revoked_at !== null ? [["Revoked", formatTime(apiKey.revoked_at)] as [string, string]] : []),
+    ["Requests", count.format(apiKey.requests)],
+    ["Completed", count.format(apiKey.completed)],
+    ["Failed", count.format(apiKey.failed)],
+    ["Output tokens", count.format(apiKey.output_tokens)],
+  ];
+  return <div className="space-y-3 px-3 py-3 sm:px-5">
+    <dl className="grid grid-cols-2 gap-x-4 gap-y-3 sm:grid-cols-3 lg:grid-cols-4">
+      {rows.map(([label, value]) => <div key={label} className="min-w-0">
+        <dt className="text-xs text-slate-600">{label}</dt>
+        <dd className="font-medium tabular-nums text-slate-900 [overflow-wrap:anywhere]">{value}</dd>
+      </div>)}
+    </dl>
+    <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3">
+      <dl className="flex flex-wrap gap-x-5 gap-y-2">
+        <div><dt className="text-xs text-slate-600">Estimated cost</dt><dd><CostValue value={cost} /></dd></div>
+        <div><dt className="text-xs text-slate-600">Cost per completed turn</dt><dd><CostValue value={cost} perTurn /></dd></div>
+        <div><dt className="text-xs text-slate-600">Completed in period</dt><dd>{cost ? count.format(cost.completed) : "—"}</dd></div>
+      </dl>
+      <div className="ml-auto">{period}</div>
+    </div>
+    {costError && <Notice tone="error">{costError}</Notice>}
+    {apiKey.status !== "revoked" && <div className="flex justify-end">
+      <Button compact variant="plain" className="text-rose-700 hover:bg-rose-50" onClick={onRevoke}>Revoke</Button>
+    </div>}
+  </div>;
+}
+
+function KeyForm({ close, onSaved }: { close: () => void; onSaved: (value: Secret) => void }) {
+  const [expiry, setExpiry] = useState("30");
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
 
@@ -243,17 +276,12 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
     setPending(true);
     setError("");
     try {
-      const response = await post(editing && existing ? `/api/keys/${existing.id}` : "/api/keys", {
-        name, expires_at,
-        ...(!editing ? { revoke_on_inactive: values.has("revoke_on_inactive") } : {}),
-        ...(form.mode === "replace" ? { replacement_for: form.key.id } : {}),
+      const response = await post("/api/keys", {
+        name, expires_at, revoke_on_inactive: values.has("revoke_on_inactive"),
       });
-      if (editing) onSaved();
-      else {
-        const { key } = await response.json();
-        if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
-        onSaved({ name, value: key });
-      }
+      const { key } = await response.json();
+      if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
+      onSaved({ name, value: key });
     } catch (error) {
       setError(errorMessage(error));
     } finally {
@@ -261,12 +289,11 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
     }
   }
 
-  return <Card title={editing ? "Edit API key" : form.mode === "replace" ? "Create replacement key" : "Generate API key"}>
+  return <Card title="Generate API key">
     <form className="space-y-4" onSubmit={event => void submit(event)}>
-      {form.mode === "replace" && <p className={muted}>Update the client with the new key, then revoke the old key when you are ready.</p>}
       <div className="grid items-start gap-3 sm:grid-cols-2">
         <Field label="Key name">
-          <Input name="name" autoComplete="off" placeholder="e.g. Codex on laptop" maxLength={80} required defaultValue={existing?.name} autoFocus />
+          <Input name="name" autoComplete="off" placeholder="e.g. Codex on laptop" maxLength={80} required autoFocus />
         </Field>
         <Field label="Expiry">
           <Select value={expiry} onChange={event => setExpiry(event.target.value)}>
@@ -279,15 +306,15 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
         </Field>
         {expiry === "custom" && <Field label="Expires at" hint="Uses your local time.">
           <Input name="date" type="datetime-local" step={1} required
-            defaultValue={existing?.expires_at ? localDate(existing.expires_at) : localDate(Date.now() / 1000 + 30 * day)} />
+            defaultValue={localDate(Date.now() / 1000 + 30 * day)} />
         </Field>}
       </div>
-      {!editing && <label className="flex items-center gap-2 text-sm text-slate-700">
+      <label className="flex items-center gap-2 text-sm text-slate-700">
         <input type="checkbox" name="revoke_on_inactive" /> Revoke after 24 hours of inactivity
-      </label>}
+      </label>
       {error && <Notice tone="error">{error}</Notice>}
       <Actions>
-        <Button variant="primary" type="submit" disabled={pending}>{pending ? "Saving…" : editing ? "Save changes" : "Generate key"}</Button>
+        <Button variant="primary" type="submit" disabled={pending}>{pending ? "Saving…" : "Generate key"}</Button>
         <Button disabled={pending} onClick={close}>Cancel</Button>
       </Actions>
     </form>

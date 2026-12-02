@@ -15,6 +15,8 @@ interface ApiKey {
   expires_at: number | null;
   revoked_at: number | null;
   last_used_at: number | null;
+  kind: "standard" | "codex";
+  revoke_on_inactive: boolean;
   requests: number;
   completed: number;
   failed: number;
@@ -168,7 +170,10 @@ export function ApiKeys({ admin }: { admin: boolean }) {
             <code className="mt-1 block text-slate-600">{key.prefix}…</code>
           </td>
           {admin && <td className="whitespace-nowrap">{key.owner ?? "Administrator"}</td>}
-          <td className="text-slate-700">{key.expires_at === null ? "Never" : time.format(key.expires_at * 1000)}</td>
+          <td className="text-slate-700">
+            {key.expires_at === null ? key.revoke_on_inactive ? null : "Never" : time.format(key.expires_at * 1000)}
+            {key.revoke_on_inactive && <p className="text-xs text-slate-600">24h inactivity</p>}
+          </td>
           <td className="min-w-30 text-slate-700">
             <p>{count.format(key.requests)} requests</p>
             <p className="text-xs">{count.format(key.completed)} completed · {count.format(key.failed)} failed</p>
@@ -183,7 +188,7 @@ export function ApiKeys({ admin }: { admin: boolean }) {
           <td className="text-slate-700">{key.last_used_at === null ? "Never" : time.format(key.last_used_at * 1000)}</td>
           <td>
             <div className="flex flex-wrap gap-1.5">
-              {key.status === "active" && <Button variant="plain" disabled={!!form || !!secret}
+              {key.status === "active" && key.kind !== "codex" && <Button variant="plain" disabled={!!form || !!secret}
                 onClick={() => setForm({ mode: "edit", key })}>Edit</Button>}
               <Button variant="plain" disabled={!!form || !!secret}
                 onClick={() => setForm({ mode: "replace", key })}>Replace</Button>
@@ -240,6 +245,7 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
     try {
       const response = await post(editing && existing ? `/api/keys/${existing.id}` : "/api/keys", {
         name, expires_at,
+        ...(!editing ? { revoke_on_inactive: values.has("revoke_on_inactive") } : {}),
         ...(form.mode === "replace" ? { replacement_for: form.key.id } : {}),
       });
       if (editing) onSaved();
@@ -276,6 +282,9 @@ function KeyForm({ form, close, onSaved }: { form: Form; close: () => void; onSa
             defaultValue={existing?.expires_at ? localDate(existing.expires_at) : localDate(Date.now() / 1000 + 30 * day)} />
         </Field>}
       </div>
+      {!editing && <label className="flex items-center gap-2 text-sm text-slate-700">
+        <input type="checkbox" name="revoke_on_inactive" /> Revoke after 24 hours of inactivity
+      </label>}
       {error && <Notice tone="error">{error}</Notice>}
       <Actions>
         <Button variant="primary" type="submit" disabled={pending}>{pending ? "Saving…" : editing ? "Save changes" : "Generate key"}</Button>

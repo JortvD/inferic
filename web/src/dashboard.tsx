@@ -1,6 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { apiFetch, errorMessage } from "./api";
+import { apiFetch, errorMessage, post } from "./api";
+import { codexCommand } from "./codex-command";
 import { formatPrice } from "./format";
 import { CostPeriod, CostSummary, useCosts } from "./costs";
 import type { StagingStatus } from "./artifact-staging";
@@ -199,6 +200,73 @@ function SpotRetry({ at }: { at: number }) {
 
 const formatScore = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format;
 
+function CodexQuickStart({ gateway }: { gateway: string }) {
+  const [working, setWorking] = useState(false);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [manual, setManual] = useState("");
+  const manualInput = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (manual) {
+      manualInput.current?.focus();
+      manualInput.current?.select();
+    }
+  }, [manual]);
+
+  async function copy() {
+    setWorking(true);
+    setError("");
+    setMessage("");
+    const command = manual ? Promise.resolve(manual) : post("/api/keys/codex", {}).then(async response => {
+      const { key } = await response.json();
+      if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
+      return codexCommand(gateway, key);
+    });
+    try {
+      if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+        // Keep the clipboard write in the click gesture while the gateway generates the key.
+        const text = command.then(value => new Blob([value], { type: "text/plain" }));
+        void text.catch(() => {});
+        await navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]);
+      } else {
+        const value = await command;
+        await navigator.clipboard.writeText(value);
+      }
+      setManual("");
+      setMessage("Codex command copied.");
+    } catch {
+      try {
+        setManual(await command);
+        setError("Automatic copy failed. Copy the selected command manually.");
+      } catch (problem) {
+        setError(errorMessage(problem));
+      }
+    } finally {
+      setWorking(false);
+    }
+  }
+
+  return <div className="mt-4 space-y-2">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="text-sm font-semibold text-slate-950">Run with Codex</h3>
+      <Button compact disabled={working} onClick={() => void copy()}>
+        {working ? "Generating key…" : "Copy Codex command"}
+      </Button>
+    </div>
+    {!manual ? <code className="block rounded-lg bg-slate-50 px-3.5 py-2.5 text-xs text-slate-800 ring-1 ring-inset ring-slate-200 [overflow-wrap:anywhere]">
+      INFERIC_API_KEY=&lt;generated on copy&gt; codex -m inferic …
+    </code> : <>
+      <textarea ref={manualInput} aria-label="Codex command" readOnly value={manual} rows={5}
+        onFocus={event => event.currentTarget.select()} spellCheck={false} autoComplete="off"
+        className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 font-mono text-xs text-slate-900" />
+      <Button compact variant="plain" onClick={() => { setManual(""); setError(""); }}>Hide command</Button>
+    </>}
+    <p className="text-xs text-slate-600">The key expires after 30 days or 24 hours without an inference request.</p>
+    <p role="status" className={error ? "text-sm text-rose-700" : "sr-only"}>{error || message}</p>
+  </div>;
+}
+
 export function InferenceUrl({ gateway }: { gateway: string }) {
   const [copyState, setCopyState] = useState<"ready" | "copied" | "error">("ready");
   const timer = useRef<number | undefined>(undefined);
@@ -221,6 +289,7 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
     <p role="status" className={copyState === "error" ? "mt-2 text-sm text-rose-700" : "sr-only"}>
       {copyState === "error" ? "Could not copy the URL. Select it to copy manually." : copyState === "copied" ? "Inference URL copied." : ""}
     </p>
+    <CodexQuickStart gateway={gateway} />
   </Card>;
 }
 

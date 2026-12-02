@@ -4,6 +4,7 @@ WORKDIR /app/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci
 COPY web/ ./
+COPY deploy/inferic.models.json ../deploy/inferic.models.json
 RUN npm run build
 
 FROM rust:1-bookworm AS rust-source

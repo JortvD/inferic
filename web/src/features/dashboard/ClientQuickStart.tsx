@@ -78,7 +78,6 @@ export function ClientQuickStart({
     <div className="space-y-1">
       <h3 className="text-xs font-medium text-slate-600">{client.name}</h3>
       <CopyBox
-        buttonBelow
         label={`Copy ${client.name} command`}
         copied={!!message}
         busy={working}
@@ -102,7 +101,7 @@ export function ClientQuickStart({
             className={commandTextStyle + " overflow-x-auto overflow-y-hidden whitespace-pre"}
             tabIndex={0}
           >
-            <code className="block w-max min-w-full text-right">{client.preview(gateway)}</code>
+            <code>{client.preview(gateway)}</code>
           </pre>
         )}
       </CopyBox>

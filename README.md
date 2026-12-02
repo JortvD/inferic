@@ -129,6 +129,12 @@ With automatic KV cache sizing, Inferic defaults to a 262,144-token context and 
 
 Generate a named key under **Keys**, set it as `INFERIC_API_KEY` in the shell, and run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. Regular keys can opt into revocation after 24 hours of inactivity. Revoking a key prevents new requests and lets accepted requests finish.
 
+Select **Low**, **Medium**, or **Extra High** in Codex’s `/model` picker. Existing persistent profiles can copy the updated model catalog to see these options. Extra High is Qwen’s default.
+
+## Claude Code and OpenCode
+
+Install Claude Code or OpenCode 2, sign in to the Inferic dashboard, and copy its launch command from below the Codex command. Each copy creates an Inferic key that expires after 30 days or 24 hours of inactivity. The Claude Code command runs Qwen through Inferic’s Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` routes. OpenCode uses Inferic’s Chat Completions API.
+
 ## Benchmarks
 
 Open **Settings → Benchmarks** while a worker is idle and ready. Simple and Deep runs target 30 and 120 minutes, respectively. A run reserves the worker and restores the original serving profile after testing. The run page offers JSON summaries, CSV comparisons, and compressed JSON Lines evidence.
@@ -177,7 +183,11 @@ A detached turn can run for up to two minutes. Terminal events are retained for 
 
 ### Choose a checkpoint policy
 
-Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses or Chat Completions POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. Failed or incompatible GPU checkpoint imports fall back to prefix recomputation.
+Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses, Chat Completions, or Messages POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. Failed or incompatible GPU checkpoint imports fall back to prefix recomputation.
+
+At the idle timeout or during planned migration, Inferic can save up to two recent sessions’ resident GPU state in the private checkpoint bucket. Exports share the configured handoff budget and are limited to 16 GiB per departing worker. Snapshots expire after 24 hours. Codex supplies its session metadata automatically. Other clients can send a stable `Inferic-Session-Id` along with the same API key on each turn. The replacement reuses compatible blocks when available and recomputes missing context.
+
+Serving defaults to FP8 attention KV, compiled decode, and FlashInfer autotuning. Successful startup on a new runtime and GPU profile saves its compile and tuning cache to the installation’s bucket. A failed compiled startup falls back to QuickDecode. Explicit GPU score overrides and context settings continue to apply.
 
 ## Development
 

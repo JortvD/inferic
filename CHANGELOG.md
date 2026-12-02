@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Rank default GPU offers using memory-bandwidth scores. Keep operator overrides.
+- Use FP8 attention KV by default and account for its smaller footprint when sizing the model context.
+- Persist vLLM compilation and FlashInfer autotune caches in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.
+- Offer Low, Medium, and Extra High reasoning in the Codex model picker. Extra High remains the default.
+- Save compatible KV for up to two recent sessions when a worker reaches its idle timeout or drains for planned migration.
+- Add Claude Code and OpenCode launch commands underneath Codex on the signed-in dashboard. Serve Claude Code through Anthropic-compatible Messages and token counting.
+
 - Move inference to a better-value spot GPU once the replacement is ready. Planned migration is enabled by default with a 20% score-per-dollar improvement threshold, configurable in Worker settings.
 - Warm a GPU in the background when the generated Codex command starts. Workers warmed this way wait five minutes after readiness for a first request by default.
 

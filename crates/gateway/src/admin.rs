@@ -5,7 +5,10 @@ use crate::{
     env,
     http::{ApiError, api_error, internal},
     metrics, runtime, store,
-    store::request_history::{Filters, Status as RequestStatus, Trigger},
+    store::{
+        request_history::{Filters, Status as RequestStatus, Trigger},
+        spot_penalties,
+    },
 };
 use axum::{
     Extension, Json, Router,
@@ -107,6 +110,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/schedule", post(save_warm_schedule))
         .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/gpu-scores", post(gpu_scores))
+        .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
         .route("/api/workers/{id}/resources", get(worker_resources))
@@ -304,7 +308,12 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         });
     let scores = crate::gpu_scores::Scores::load(&app.store).map_err(internal)?;
     let mut worker = app.status.lock().unwrap().clone();
-    worker.sort_offers(&scores, &app.store.readiness(provider).map_err(internal)?);
+    let spot_penalty = spot_penalties::Settings::load(&app.store).map_err(internal)?;
+    let penalties = app
+        .store
+        .spot_penalties(provider, spot_penalty)
+        .map_err(internal)?;
+    worker.sort_offers(&scores, &penalties);
     let (paused, requests) = {
         let _admission = app.benchmark.lock().unwrap();
         (
@@ -326,6 +335,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "current_worker": current_worker(&app)?,
         "worker": worker,
         "gpu_scores": scores.values(),
+        "spot_penalty": spot_penalty,
         "artifact_ready": app.manifest.lock().unwrap().is_some(),
         "configured": bucket_project.is_some(),
         "bucket_project": bucket_project,
@@ -839,6 +849,20 @@ async fn gpu_scores(
     let scores = crate::gpu_scores::Scores::from_values(value.scores)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     scores.save(&app.store).map_err(internal)?;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_spot_penalty(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<spot_penalties::Settings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    settings
+        .validate()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    settings.save(&app.store).map_err(internal)?;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

@@ -1903,11 +1903,19 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         assert_eq!(response.status(), expected);
     }
     app.store
-        .worker_releasing(id, "Nebius stopped the instance", true)
+        .worker_releasing(
+            id,
+            "Nebius stopped the instance",
+            crate::store::WorkerEnd::Failed,
+        )
         .unwrap();
 
     let db = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
-    db.worker_releasing(id, "Gateway restarted while the worker was active", false)
+    db.worker_releasing(
+        id,
+        "Gateway restarted while the worker was active",
+        crate::store::WorkerEnd::Interrupted,
+    )
         .unwrap();
     db.finish_spot_worker(id).unwrap();
     db.finish_spot_worker(id).unwrap();
@@ -2023,7 +2031,7 @@ fn spot_worker_history_paginates_without_repeating_rows() {
                 .start_spot_worker(id, &slot, "Nebius", &offer, None)
                 .unwrap();
             app.store
-                .worker_releasing(id, "Idle timeout", false)
+                .worker_releasing(id, "Idle timeout", crate::store::WorkerEnd::Released)
                 .unwrap();
             app.store.finish_spot_worker(id).unwrap();
             id.to_string()
@@ -2762,6 +2770,99 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     placements[0].offer.gpu_hour_microusd += 1;
     scores.rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
+}
+
+#[tokio::test]
+async fn spot_penalty_settings_persist_and_change_dashboard_offer_order() {
+    use inferic_provider::{Inventory, Offer, Placement};
+
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = admin_router(app.clone());
+    let offer = Offer {
+        project_id: "cheap".into(),
+        region: "region".into(),
+        platform: "gpu-h100-sxm".into(),
+        preset: "single".into(),
+        gpu: "H100".into(),
+        count: 1,
+        vram_gb_per_gpu: 96,
+        gpu_hour_microusd: 970_000,
+    };
+    let other = Offer {
+        project_id: "other".into(),
+        gpu_hour_microusd: 1_000_000,
+        ..offer.clone()
+    };
+    app.status.lock().unwrap().update_offers(
+        "Nebius",
+        &Inventory {
+            placements: [offer.clone(), other]
+                .map(|offer| Placement {
+                    offer,
+                    subnet_id: "subnet".into(),
+                })
+                .to_vec(),
+            ..Default::default()
+        },
+    );
+    let worker = Uuid::new_v4();
+    app.store
+        .start_spot_worker(worker, &(), "Nebius", &offer, None)
+        .unwrap();
+    app.store
+        .worker_releasing(worker, "Allocation failed", crate::store::WorkerEnd::Failed)
+        .unwrap();
+
+    let status = || async {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::get("/api/status")
+                    .header("host", "127.0.0.1:8781")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        serde_json::from_slice::<Value>(&to_bytes(response.into_body(), 65_536).await.unwrap())
+            .unwrap()
+    };
+    let dashboard = status().await;
+    assert_eq!(dashboard["spot_penalty"], json!({"percent":5,"hours":24}));
+    assert_eq!(dashboard["worker"]["offers"][0]["project"], "other");
+    assert_eq!(dashboard["worker"]["offers"][1]["penalty_percent"], 5);
+    assert!(dashboard["worker"]["offers"][1].get("readiness").is_none());
+
+    for (percent, hours, origin, expected) in [
+        (2, 12, "https://different.example", StatusCode::FORBIDDEN),
+        (101, 12, "http://127.0.0.1:8781", StatusCode::BAD_REQUEST),
+        (2, 0, "http://127.0.0.1:8781", StatusCode::BAD_REQUEST),
+        (2, 12, "http://127.0.0.1:8781", StatusCode::NO_CONTENT),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/worker/spot-penalty")
+                    .header("host", "127.0.0.1:8781")
+                    .header("origin", origin)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "percent": percent, "hours": hours }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let dashboard = status().await;
+    assert_eq!(dashboard["worker"]["offers"][0]["project"], "cheap");
+    assert_eq!(dashboard["worker"]["offers"][0]["penalty_percent"], 2);
+    let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    let saved = store::spot_penalties::Settings::load(&reopened).unwrap();
+    assert_eq!((saved.percent, saved.hours), (2, 12));
 }
 
 #[tokio::test]

@@ -624,7 +624,7 @@ async fn worker_resources_survive_release_and_gateway_restart() {
         gateway.pause().await;
         lifecycle.await.unwrap().unwrap();
         app.store
-            .worker_releasing(id, "fixture ended", false)
+            .worker_releasing(id, "fixture ended", crate::store::WorkerEnd::Released)
             .unwrap();
         app.store.finish_spot_worker(id).unwrap();
         let saved = gateway.get(&path).await;

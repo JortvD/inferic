@@ -7,6 +7,12 @@ use rusqlite::{OptionalExtension, Row, Transaction, params};
 use serde::Serialize;
 use uuid::Uuid;
 
+pub enum WorkerEnd {
+    Released,
+    Failed,
+    Interrupted,
+}
+
 type CleanupEntry = (SlotRecord, bool, Option<String>, u64);
 
 const PAGE_SIZE: usize = 20;
@@ -130,7 +136,7 @@ impl Store {
                 [trigger.to_string()],
             )?;
         }
-        super::readiness::start(&tx, worker_id, provider, offer)?;
+        super::spot_penalties::start(&tx, worker_id, provider, offer)?;
         super::costs::worker_start(&tx, &id, offer.gpu_hour_microusd)?;
         entry(
             &tx,
@@ -278,7 +284,6 @@ impl Store {
             "UPDATE spot_workers SET state='ready', ready_ms=? WHERE id=? AND state IN ('allocating', 'booting')",
             params![elapsed_ms as i64, id],
         )? > 0 {
-            super::readiness::finish(&tx, &id, true)?;
             super::costs::gpu_start(&tx, &id)?;
             entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
         }
@@ -317,6 +322,7 @@ impl Store {
             "UPDATE spot_workers SET state='draining' WHERE id=? AND state IN ('allocating', 'booting', 'ready')",
             [&id],
         )? > 0 {
+            super::spot_penalties::record(&tx, &id)?;
             lifecycle(&tx, &id, "drain", "Drain and hand off requests", PhaseStatus::Running,
                 Some("Shutdown notice received. The gateway can launch a replacement while active streams finish or checkpoint."))?;
             entry(&tx, &id, "shutdown", "Worker reported receipt of SIGTERM", None, None)?;
@@ -325,7 +331,8 @@ impl Store {
         Ok(())
     }
 
-    pub fn worker_releasing(&self, id: Uuid, outcome: &str, failed: bool) -> Result<()> {
+    pub fn worker_releasing(&self, id: Uuid, outcome: &str, end: WorkerEnd) -> Result<()> {
+        let failed = !matches!(end, WorkerEnd::Released);
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let id = id.to_string();
@@ -334,8 +341,8 @@ impl Store {
             params![outcome, failed, id],
         )? > 0 {
             entry(&tx, &id, if failed { "error" } else { "info" }, outcome, None, None)?;
-            if failed {
-                super::readiness::record_failed_probes(&tx, Some(&id))?;
+            if matches!(end, WorkerEnd::Failed) {
+                super::spot_penalties::record(&tx, &id)?;
             }
             close_running_phases(&tx, &id, failed, outcome)?;
             lifecycle(&tx, &id, "release", "Release Nebius resources", PhaseStatus::Running, None)?;

@@ -1,3 +1,4 @@
+use crate::store::{WorkerEnd, spot_penalties};
 use crate::{
     app::{Shared, record_spot},
     worker::{self, Slot, SlotEvent, SlotRecord, SlotReports},
@@ -164,8 +165,11 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     if app.draining.lock().unwrap().is_none()
         && let Some(orphan) = app.store.get::<SlotRecord>("draining_slot")?
     {
-        app.store
-            .worker_releasing(orphan.id, "Gateway restarted during worker handoff", true)?;
+        app.store.worker_releasing(
+            orphan.id,
+            "Gateway restarted during worker handoff",
+            WorkerEnd::Interrupted,
+        )?;
         app.store.enqueue_worker_cleanup(&orphan, "draining_slot")?;
     }
     if let Some(orphan) = app.store.get::<SlotRecord>("slot")? {
@@ -186,7 +190,7 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
                 app,
                 &orphan,
                 "Gateway restarted while the worker was active",
-                true,
+                WorkerEnd::Interrupted,
             )?;
         }
     }
@@ -244,7 +248,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     let mut inventory = cloud.inventory().await?;
     crate::gpu_scores::Scores::load(&app.store)?.rank(
         &mut inventory.placements,
-        &app.store.readiness(cloud.provider.name())?,
+        &app.store.spot_penalties(
+            cloud.provider.name(),
+            spot_penalties::Settings::load(&app.store)?,
+        )?,
     );
     if !publish_current_offers(app, &cloud, &inventory).await {
         return Ok(());
@@ -313,7 +320,16 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             Err(error) => format!("{error:#}"),
         };
         crate::benchmarks::worker_lost(app, record.id, &outcome);
-        enqueue_cleanup(app, &record, &outcome, result.is_err())?;
+        enqueue_cleanup(
+            app,
+            &record,
+            &outcome,
+            if result.is_err() {
+                WorkerEnd::Failed
+            } else {
+                WorkerEnd::Released
+            },
+        )?;
         if let Err(error) = result {
             launch_failed = true;
             record_attempt(app, &placement, error.to_string());
@@ -416,8 +432,8 @@ async fn open_slot(
     )))
 }
 
-fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, failed: bool) -> Result<()> {
-    app.store.worker_releasing(record.id, reason, failed)?;
+fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, end: WorkerEnd) -> Result<()> {
+    app.store.worker_releasing(record.id, reason, end)?;
     app.store.enqueue_worker_cleanup(record, "slot")?;
     app.ready.send_if_modified(|ready| {
         if ready.as_ref().is_some_and(|worker| worker.id == record.id) {
@@ -505,6 +521,7 @@ async fn begin_handoff(
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<()> {
     app.ready.send_replace(None);
+    app.store.worker_draining(record.id)?;
     // The previous draining worker must be gone before allocating a third VM.
     while app.draining.lock().unwrap().is_some() {
         sleep(Duration::from_millis(200)).await;
@@ -514,7 +531,6 @@ async fn begin_handoff(
         let mut slot = app.slot.lock().unwrap();
         *app.draining.lock().unwrap() = slot.take();
     }
-    record_spot(app.store.worker_draining(record.id));
     let app = app.clone();
     tokio::spawn(async move {
         let handoff = tokio::time::timeout(Duration::from_secs(50), async {
@@ -534,12 +550,18 @@ async fn begin_handoff(
         })
         .await;
         drop(events);
-        let (outcome, failed) = match handoff {
-            Ok(Ok(outcome)) => (outcome.to_owned(), false),
-            Ok(Err(reason)) => (format!("Shutdown handoff interrupted · {reason}"), true),
-            Err(_) => ("Shutdown handoff timed out after 50 seconds".into(), true),
+        let (outcome, end) = match handoff {
+            Ok(Ok(outcome)) => (outcome.to_owned(), WorkerEnd::Released),
+            Ok(Err(reason)) => (
+                format!("Shutdown handoff interrupted · {reason}"),
+                WorkerEnd::Failed,
+            ),
+            Err(_) => (
+                "Shutdown handoff timed out after 50 seconds".into(),
+                WorkerEnd::Failed,
+            ),
         };
-        record_spot(app.store.worker_releasing(record.id, &outcome, failed));
+        record_spot(app.store.worker_releasing(record.id, &outcome, end));
         loop {
             match app.store.enqueue_worker_cleanup(&record, "draining_slot") {
                 Ok(()) => break,
@@ -675,16 +697,12 @@ async fn run_gpu(
         match tokio::time::timeout_at(allocation_deadline, project.start_worker(&request)).await {
             Ok(result) => result?,
             Err(error) => {
-                record_spot(app.store.record_unready(request.id));
                 return Err(error).with_context(|| {
                     format!("{provider_name} did not allocate within 60 seconds")
                 });
             }
         };
     record_spot(app.store.worker_allocated_id(request.id, &instance.id));
-    if matches!(instance.status, Status::ProvisioningFailed) {
-        record_spot(app.store.record_unready(request.id));
-    }
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
@@ -713,7 +731,6 @@ async fn run_gpu(
             event = events.recv() => match event {
                 Some(SlotEvent::Connected(worker)) => {
                     if !boot_completed && Instant::now() >= boot_deadline {
-                        record_spot(app.store.record_unready(request.id));
                         return Err(anyhow!("worker did not become ready"));
                     }
                     allocated = true;
@@ -726,7 +743,6 @@ async fn run_gpu(
                     state(app, "ready", None);
                 }
                 Some(SlotEvent::Preempting) => {
-                    record_spot(app.store.record_unready(id));
                     return Ok("preempting");
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
@@ -796,7 +812,6 @@ async fn run_gpu(
                         Status::Stopped | Status::RuntimeError | Status::ProvisioningFailed => {
                             let reason = instance.diagnostic.unwrap_or_else(|| format!("{provider_name} reported VM status {:?}", instance.status));
                             record_spot(app.store.worker_log(request.id, "provider", &reason, None, None));
-                            record_spot(app.store.record_unready(id));
                             return Err(anyhow!(reason));
                         }
                         _ => {}
@@ -805,11 +820,6 @@ async fn run_gpu(
             }
             _ = sleep(Duration::from_secs(1)) => {}
             _ = app.wake.notified() => {}
-        }
-        if (!allocated && Instant::now() >= allocation_deadline)
-            || (!boot_completed && Instant::now() >= boot_deadline)
-        {
-            record_spot(app.store.record_unready(id));
         }
         ensure!(
             allocated || Instant::now() < allocation_deadline,

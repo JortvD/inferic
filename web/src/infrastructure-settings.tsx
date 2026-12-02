@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { useStatus, type CapacitySettings, type WarmSchedule } from "./dashboard";
+import { useStatus, type CapacitySettings, type SpotPenaltySettings, type WarmSchedule } from "./dashboard";
 import { CostRates } from "./costs";
 import { NebiusSetup } from "./nebius";
 import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
@@ -72,7 +72,7 @@ export function WorkerSettings() {
           void act("/api/worker/gpu-scores", { scores });
         }}>
         <h3 className="text-sm font-semibold text-slate-900">GPU performance scores</h3>
-        <p className={muted}>The Gateway tries the highest score per dollar first. Equal value favors the higher score. Repeated startup failures temporarily move an offer behind other choices. Every GPU starts at 1.</p>
+        <p className={muted}>The Gateway tries the highest score per dollar first. Equal value favors the higher score. Every GPU starts at 1.</p>
         <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
           {Object.entries(status.gpu_scores).map(([platform, score]) =>
             <label className="grid gap-1 text-sm text-slate-700" key={platform}>
@@ -88,8 +88,34 @@ export function WorkerSettings() {
     <WarmScheduleForm schedule={status.schedule} working={working} save={settings => void act("/api/worker/schedule", settings)} />
     <CapacityForm capacity={status.capacity} working={working} save={settings => void act("/api/worker/capacity", settings)} />
     <PlacementSettings configured={status.configured} />
+    <SpotPenaltyForm settings={status.spot_penalty} working={working} save={settings => void act("/api/worker/spot-penalty", settings)} />
     <CostRates />
   </>;
+}
+
+function SpotPenaltyForm({ settings, working, save }: {
+  settings: SpotPenaltySettings;
+  working: boolean;
+  save: (settings: SpotPenaltySettings) => void;
+}) {
+  return <Card title="Spot offer penalties">
+    <form className="space-y-4" key={JSON.stringify(settings)} onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      save({ percent: Number(fields.get("percent")), hours: Number(fields.get("hours")) });
+    }}>
+      <p className={muted}>Each failed or preempted worker lowers its offer’s base score by this percentage. Penalties add up and expire individually.</p>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Field label="Penalty per worker (%)" hint="Use 0 to disable the penalty.">
+          <Input name="percent" type="number" min="0" max="100" step="1" defaultValue={settings.percent} required />
+        </Field>
+        <Field label="Penalty duration (hours)">
+          <Input name="hours" type="number" min="1" step="1" defaultValue={settings.hours} required />
+        </Field>
+      </div>
+      <Button type="submit" disabled={working}>Save spot penalty</Button>
+    </form>
+  </Card>;
 }
 
 function WarmScheduleForm({ schedule, working, save }: {

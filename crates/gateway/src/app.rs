@@ -1,10 +1,7 @@
 use crate::{
     capacity::{CapacitySettings, Limit},
     metrics::LiveMetrics,
-    store::{
-        Store,
-        readiness::{Readiness, ReadinessEstimate},
-    },
+    store::{Store, spot_penalties::Penalties},
     worker::{Slot, Worker},
 };
 use inferic_artifacts::Manifest;
@@ -94,7 +91,7 @@ pub(crate) struct DashboardOffer {
     gpu_hour_microusd: u64,
     provider: &'static str,
     project: Option<String>,
-    readiness: Option<ReadinessEstimate>,
+    penalty_percent: u32,
     region: String,
     gpu: String,
     platform: String,
@@ -136,7 +133,7 @@ impl Dashboard {
                     gpu_hour_microusd: offer.gpu_hour_microusd,
                     provider,
                     project: Some(offer.project_id.clone()),
-                    readiness: None,
+                    penalty_percent: 0,
                     region: offer.region.clone(),
                     gpu: offer.gpu.clone(),
                     platform: offer.platform.clone(),
@@ -153,7 +150,7 @@ impl Dashboard {
                         gpu_hour_microusd: offer.gpu_hour_microusd,
                         provider,
                         project: None,
-                        readiness: None,
+                        penalty_percent: 0,
                         region: offer.region.clone(),
                         gpu: offer.gpu.clone(),
                         platform: offer.platform.clone(),
@@ -170,17 +167,17 @@ impl Dashboard {
     pub(crate) fn sort_offers(
         &mut self,
         scores: &crate::gpu_scores::Scores,
-        readiness: &Readiness,
+        penalties: &Penalties,
     ) {
         for offer in &mut self.offers {
-            offer.readiness =
-                offer
-                    .project
-                    .as_deref()
-                    .zip(offer.preset.as_deref())
-                    .map(|(project, preset)| {
-                        readiness.get(project, &offer.region, &offer.platform, preset)
-                    });
+            offer.penalty_percent = offer
+                .project
+                .as_deref()
+                .zip(offer.preset.as_deref())
+                .map(|(project, preset)| {
+                    penalties.get(project, &offer.region, &offer.platform, preset)
+                })
+                .unwrap_or_default();
         }
         self.offers.sort_by(|a, b| {
             a.exclusion
@@ -197,9 +194,7 @@ impl Dashboard {
                                 project: offer.project.as_deref().unwrap_or_default(),
                                 region: &offer.region,
                                 preset: offer.preset.as_deref().unwrap_or_default(),
-                                cooling: offer
-                                    .readiness
-                                    .is_some_and(|estimate| estimate.cooldown_until.is_some()),
+                                penalty_percent: offer.penalty_percent,
                             }
                         }
                         scores.compare_offers(&order(a), &order(b))

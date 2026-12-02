@@ -3,12 +3,12 @@ pub(crate) mod benchmarks;
 mod checkpoints;
 pub(crate) mod costs;
 mod keys;
-pub(crate) mod readiness;
 pub(crate) mod request_history;
+pub(crate) mod spot_penalties;
 pub(crate) mod timelines;
 mod worker_resources;
 mod workers;
-pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
+pub use workers::{WorkerDetail, WorkerEnd, WorkerPage, WorkerRecord};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,
@@ -124,8 +124,7 @@ impl Store {
         )?;
         upgrade.execute_batch(worker_resources::SCHEMA)?;
         upgrade.execute_batch(timelines::SCHEMA)?;
-        readiness::upgrade(&upgrade)?;
-        readiness::record_failed_probes(&upgrade, None)?;
+        spot_penalties::upgrade(&upgrade)?;
         upgrade.execute_batch(costs::SCHEMA)?;
         upgrade.execute_batch(checkpoints::SCHEMA)?;
         upgrade.commit()?;

@@ -1,4 +1,4 @@
-use crate::store::{Store, readiness::Readiness};
+use crate::store::{Store, spot_penalties::Penalties};
 use anyhow::{Result, ensure};
 use inferic_installer::WORKER_PLATFORMS;
 use inferic_provider::Placement;
@@ -17,7 +17,7 @@ pub(crate) struct OfferOrder<'a> {
     pub project: &'a str,
     pub region: &'a str,
     pub preset: &'a str,
-    pub cooling: bool,
+    pub penalty_percent: u32,
 }
 
 impl Scores {
@@ -57,27 +57,22 @@ impl Scores {
             .collect()
     }
 
-    pub fn compare(&self, a: (&str, u64), b: (&str, u64)) -> Ordering {
-        let (score_a, score_b) = (self.units(a.0), self.units(b.0));
-        // Compare score / price by cross multiplication so decimal ties stay exact.
-        (u128::from(score_b) * u128::from(a.1))
-            .cmp(&(u128::from(score_a) * u128::from(b.1)))
-            .then_with(|| score_b.cmp(&score_a))
-    }
-
     pub(crate) fn compare_offers(&self, a: &OfferOrder<'_>, b: &OfferOrder<'_>) -> Ordering {
-        a.cooling
-            .cmp(&b.cooling)
-            .then_with(|| self.compare((a.platform, a.price), (b.platform, b.price)))
+        let score_a = u128::from(self.units(a.platform)) * u128::from(100 - a.penalty_percent);
+        let score_b = u128::from(self.units(b.platform)) * u128::from(100 - b.penalty_percent);
+        // Compare adjusted score / price by cross multiplication so decimal ties stay exact.
+        (score_b * u128::from(a.price))
+            .cmp(&(score_a * u128::from(b.price)))
+            .then_with(|| score_b.cmp(&score_a))
             .then_with(|| {
                 (a.price, a.project, a.platform, a.preset, a.region)
                     .cmp(&(b.price, b.project, b.platform, b.preset, b.region))
             })
     }
 
-    pub(crate) fn rank(&self, placements: &mut [Placement], readiness: &Readiness) {
+    pub(crate) fn rank(&self, placements: &mut [Placement], penalties: &Penalties) {
         placements.sort_by(|a, b| {
-            fn order<'a>(placement: &'a Placement, readiness: &Readiness) -> OfferOrder<'a> {
+            fn order<'a>(placement: &'a Placement, penalties: &Penalties) -> OfferOrder<'a> {
                 let offer = &placement.offer;
                 OfferOrder {
                     platform: &offer.platform,
@@ -85,10 +80,10 @@ impl Scores {
                     project: &offer.project_id,
                     region: &offer.region,
                     preset: &offer.preset,
-                    cooling: readiness.for_offer(offer).cooldown_until.is_some(),
+                    penalty_percent: penalties.for_offer(offer),
                 }
             }
-            self.compare_offers(&order(a, readiness), &order(b, readiness))
+            self.compare_offers(&order(a, penalties), &order(b, penalties))
         });
     }
 }

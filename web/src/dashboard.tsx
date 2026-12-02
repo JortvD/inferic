@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { apiFetch, errorMessage, post } from "./api";
 import { codexCommand } from "./codex-command";
@@ -200,12 +200,30 @@ function SpotRetry({ at }: { at: number }) {
 
 const formatScore = new Intl.NumberFormat(undefined, { maximumFractionDigits: 3 }).format;
 
+const copyTextStyle = "min-w-0 font-mono text-xs leading-5 text-slate-900";
+
+function CopyBox({ label, copied, busy, onCopy, children }: {
+  label: string;
+  copied?: boolean;
+  busy?: boolean;
+  onCopy: () => void;
+  children: ReactNode;
+}) {
+  return <div className="grid grid-cols-[minmax(0,1fr)_auto] items-start gap-2 rounded-lg bg-slate-50 p-2 ring-1 ring-inset ring-slate-200 sm:gap-3 sm:px-3">
+    {children}
+    <Button compact className="w-16" aria-label={label} aria-busy={busy} disabled={busy} onClick={onCopy}>
+      {copied ? "Copied" : "Copy"}
+    </Button>
+  </div>;
+}
+
 function CodexQuickStart({ gateway }: { gateway: string }) {
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [manual, setManual] = useState("");
   const manualInput = useRef<HTMLTextAreaElement>(null);
+  const preview = codexCommand(gateway, "<generated on copy>");
 
   useEffect(() => {
     if (manual) {
@@ -247,21 +265,16 @@ function CodexQuickStart({ gateway }: { gateway: string }) {
     }
   }
 
-  return <div className="mt-4 space-y-2">
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="text-sm font-semibold text-slate-950">Run with Codex</h3>
-      <Button compact disabled={working} onClick={() => void copy()}>
-        {working ? "Generating key…" : "Copy Codex command"}
-      </Button>
-    </div>
-    {!manual ? <code className="block rounded-lg bg-slate-50 px-3.5 py-2.5 text-xs text-slate-800 ring-1 ring-inset ring-slate-200 [overflow-wrap:anywhere]">
-      INFERIC_API_KEY=&lt;generated on copy&gt; codex -m inferic …
-    </code> : <>
-      <textarea ref={manualInput} aria-label="Codex command" readOnly value={manual} rows={5}
+  return <div className="space-y-2">
+    <CopyBox label="Copy Codex command" copied={!!message} busy={working} onCopy={() => void copy()}>
+      {manual ? <textarea ref={manualInput} aria-label="Codex command" readOnly value={manual}
+        rows={preview.split("\n").length} wrap="off"
         onFocus={event => event.currentTarget.select()} spellCheck={false} autoComplete="off"
-        className="w-full rounded-lg border border-slate-300 bg-slate-50 p-3 font-mono text-xs text-slate-900" />
-      <Button compact variant="plain" onClick={() => { setManual(""); setError(""); }}>Hide command</Button>
-    </>}
+        className={copyTextStyle + " w-full resize-none overflow-x-auto rounded-sm bg-transparent"} />
+        : <pre aria-label="Codex command preview"
+          className={copyTextStyle + " whitespace-pre-wrap py-1.5 [overflow-wrap:anywhere]"}>{preview}</pre>}
+    </CopyBox>
+    {manual && <Button compact variant="plain" onClick={() => { setManual(""); setError(""); }}>Hide command</Button>}
     <p className="text-xs text-slate-600">The key expires after 30 days or 24 hours without an inference request.</p>
     <p role="status" className={error ? "text-sm text-rose-700" : "sr-only"}>{error || message}</p>
   </div>;
@@ -281,15 +294,16 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
       setCopyState("error");
     }
   }
-  return <Card title="Inference URL" id="response-gateway" titleId="response-gateway-title">
-    <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg bg-slate-50 px-3.5 py-3 ring-1 ring-inset ring-slate-200">
-      <code className="min-w-0 select-all text-slate-900">{gateway}</code>
-      <Button onClick={() => void copy()}>{copyState === "copied" ? "Copied" : "Copy URL"}</Button>
+  return <Card id="response-gateway" compact>
+    <div className="space-y-2">
+      <CopyBox label="Copy inference URL" copied={copyState === "copied"} onCopy={() => void copy()}>
+        <code className={copyTextStyle + " select-all py-1.5 [overflow-wrap:anywhere]"}>{gateway}</code>
+      </CopyBox>
+      <p role="status" className={copyState === "error" ? "text-sm text-rose-700" : "sr-only"}>
+        {copyState === "error" ? "Could not copy the URL. Select it to copy manually." : copyState === "copied" ? "Inference URL copied." : ""}
+      </p>
+      <CodexQuickStart gateway={gateway} />
     </div>
-    <p role="status" className={copyState === "error" ? "mt-2 text-sm text-rose-700" : "sr-only"}>
-      {copyState === "error" ? "Could not copy the URL. Select it to copy manually." : copyState === "copied" ? "Inference URL copied." : ""}
-    </p>
-    <CodexQuickStart gateway={gateway} />
   </Card>;
 }
 

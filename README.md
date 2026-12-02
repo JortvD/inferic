@@ -31,7 +31,7 @@ The run page links to the summary JSON, comparison CSV, and gzip-compressed JSON
 
 ## Configure Codex
 
-Use **Copy Codex command** under **Inference URL** to run Codex in a Bash or Zsh terminal with a one-time display of a new API key. The command uses the dashboard’s inference URL and supplies the provider and model configuration for that session. The key expires after 30 days or is revoked after 24 hours without an accepted inference request.
+Use **Copy** beside the Codex command on the dashboard to run Codex in a Bash or Zsh terminal with a one-time display of a new API key. The command uses the dashboard’s inference URL and supplies the provider and model configuration for that session. The key expires after 30 days or is revoked after 24 hours without an accepted inference request.
 
 For a persistent profile, copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Open **Keys**, generate a key for Codex, and copy it when it appears. Export it as `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
 

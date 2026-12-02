@@ -11,6 +11,7 @@ pub async fn sample(
     reports: &mpsc::Sender<Report>,
     client: reqwest::Client,
     mut serving: watch::Receiver<bool>,
+    max_num_seqs: u32,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -58,6 +59,12 @@ pub async fn sample(
         let kv_cache_percent = counters
             .as_ref()
             .and_then(|(_, metrics)| metrics.kv_cache_percent);
+        let engine = counters.as_ref().map(|(_, metrics)| {
+            let mut engine =
+                metrics.engine_since(last_counters.as_ref().map(|(_, previous)| previous));
+            engine.max_num_seqs = Some(max_num_seqs);
+            engine
+        });
         last_counters = counters;
         let sample = WorkerResources {
             cpu_percent,
@@ -70,6 +77,7 @@ pub async fn sample(
             prefill_tokens_per_second,
             prompt_tokens_per_second,
             kv_cache_percent,
+            engine,
         };
         if matches!(
             reports.try_send(Report::Resources { sample }),

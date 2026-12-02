@@ -855,6 +855,7 @@ async fn run_gpu(
         }
         let reservation = app.benchmark.lock().unwrap();
         let demand = app.demand.load(Ordering::Acquire);
+        let mut idle_deadline = None;
         let reason = if demand == 0 && app.paused.load(Ordering::Acquire) {
             Some("Worker released after gateway pause")
         } else if let Some(since) = &mut idle_since {
@@ -866,11 +867,14 @@ async fn run_gpu(
                     .idle_since
                     .map_or(*since, |released| (*since).max(released));
                 let limit = Duration::from_secs(*app.idle_secs.lock().unwrap());
+                idle_deadline = Some(last_active + limit);
                 (last_active.elapsed() >= limit).then_some("Worker reached the idle timeout")
             }
         } else {
             None
         };
+        app.metrics
+            .idle_deadline(id, idle_deadline.filter(|_| reason.is_none()));
         if let Some(reason) = reason {
             if let Some(worker) = app.ready.borrow().as_ref() {
                 worker.stop_accepting();

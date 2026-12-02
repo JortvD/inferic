@@ -68,7 +68,10 @@ async fn main() -> Result<()> {
     if inference {
         let reports = reports.clone();
         let client = engine_client()?;
-        tokio::spawn(async move { resources::sample(&reports, client, serving_state).await });
+        let max_num_seqs = config.capacity.max_num_seqs;
+        tokio::spawn(async move {
+            resources::sample(&reports, client, serving_state, max_num_seqs).await;
+        });
     }
     let (attached, mut attachment) = watch::channel(false);
     let runner = async {

@@ -20,6 +20,7 @@ const SCHEMA: &str = "
         id TEXT PRIMARY KEY, quote INTEGER NOT NULL, disk_gib INTEGER NOT NULL,
         disk_start INTEGER, disk_end INTEGER, gpu_start INTEGER, gpu_end INTEGER
     );
+    CREATE INDEX IF NOT EXISTS cost_worker_gpu_end ON cost_worker(gpu_end);
     CREATE TABLE IF NOT EXISTS cost_attempt (
         worker TEXT NOT NULL, turn TEXT NOT NULL, attempt INTEGER NOT NULL,
         began INTEGER NOT NULL, ended INTEGER, PRIMARY KEY(worker, turn, attempt)

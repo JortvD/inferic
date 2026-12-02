@@ -2452,8 +2452,23 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             prefill_tokens_per_second: Some(250.0),
             prompt_tokens_per_second: Some(400.0),
             kv_cache_percent: Some(62.5),
+            engine: None,
         },
     );
+    let pressure = protocol::checkpoints::Pressure {
+        buffered_bytes: 32,
+        high_water_bytes: 64,
+        batches: 2,
+        batch_age_ms: 400,
+        upload_ms: 200,
+        credit_wait_ms: 12,
+        retries: 1,
+        ..Default::default()
+    };
+    app.metrics.checkpoint_pressure(id, pressure);
+    app.metrics
+        .checkpoint_pressure(id, protocol::checkpoints::Pressure::default());
+    app.metrics.checkpoint_pressure(id, pressure);
     tokio::time::advance(Duration::from_millis(1400)).await;
     tokio::task::yield_now().await;
 
@@ -2496,6 +2511,10 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points[1]["first_model_token_p95_ms"], 300);
     assert_eq!(points[1]["first_model_token_p99_ms"], 300);
     assert_eq!(points[1]["kv_cache_percent"], 62.5);
+    assert_eq!(points[1]["checkpoint_lag_ms"], 300.0);
+    assert_eq!(points[1]["worker_checkpoint_buffer_bytes"], 32);
+    assert_eq!(points[1]["worker_checkpoint_peak_bytes"], 64);
+    assert!(points[1]["output_cost_per_million_usd"].is_null());
     assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
     assert!(points[0]["worker"].is_null());
     assert_eq!(points[1]["worker_id"], active.id.to_string());
@@ -2523,6 +2542,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(latest["live_requests"], 2);
     assert_eq!(latest["dispatched_requests"], 1);
     assert_eq!(latest["queued_requests"], 1);
+    assert_eq!(latest["oldest_queued_ms"], 2000);
     drop(queued);
     assert_eq!(latest["pending_checkpoint_bytes"], 0);
     assert_eq!(latest["confirmed_checkpoint_batches"], 1);
@@ -2556,6 +2576,21 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             .unwrap();
         let history: Value =
             serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        let within_range = minutes == 5;
+        assert_eq!(
+            history["useful_output"]["p50_ms"],
+            if within_range {
+                json!(600)
+            } else {
+                Value::Null
+            }
+        );
+        assert_eq!(
+            history["checkpoint"]["credit_wait_ms"],
+            if within_range { 12 } else { 0 }
+        );
+        assert_eq!(history["checkpoint"]["retries"], u64::from(within_range));
+        assert_eq!(history["totals"]["active_keys"], 1);
         assert_eq!(history["latency"]["p50_ms"], expected);
         assert_eq!(history["latency"]["p95_ms"], expected);
         assert_eq!(history["latency"]["p99_ms"], expected);

@@ -613,6 +613,7 @@ async fn worker_resources_survive_release_and_gateway_restart() {
                 prefill_tokens_per_second: None,
                 prompt_tokens_per_second: None,
                 kv_cache_percent: None,
+                engine: None,
             },
         };
         let path = format!("/api/workers/{id}/resources");

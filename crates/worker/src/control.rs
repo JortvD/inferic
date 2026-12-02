@@ -319,6 +319,7 @@ fn remember_startup(
                 prefill_tokens_per_second: None,
                 prompt_tokens_per_second: None,
                 kv_cache_percent: None,
+                engine: None,
                 ..sample
             })
         }

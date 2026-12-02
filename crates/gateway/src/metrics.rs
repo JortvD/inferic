@@ -1,11 +1,15 @@
+mod activity;
+
+use self::activity::{CheckpointWindow, EngineCounters, RecentTimings, TimingWindow};
 use crate::app::Shared;
+use crate::{request_timing::RequestTiming, store::dashboard::DashboardTotals};
 use axum::{
     Json,
     extract::{Query, State},
     http::header,
     response::{IntoResponse, Response},
 };
-use inferic_protocol::WorkerResources;
+use inferic_protocol::{EngineResources, WorkerResources, checkpoints::Pressure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
@@ -19,6 +23,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use uuid::Uuid;
 
 const PERIOD: Duration = Duration::from_secs(2);
+const COST_WINDOW: Duration = Duration::from_secs(300);
 const LATENCY_WINDOW: Duration = Duration::from_secs(60);
 const RETENTION: Duration = Duration::from_secs(15 * 60);
 const MAX_SAMPLES: usize = (RETENTION.as_secs() / PERIOD.as_secs()) as usize + 1;
@@ -28,12 +33,22 @@ pub struct LiveMetrics {
     tokens: AtomicU64,
     pending: AtomicU64,
     dispatched: AtomicU64,
+    reconnects: AtomicU64,
+    queued_since: Mutex<HashMap<Uuid, Instant>>,
+    idle_deadline: Mutex<Option<(Uuid, Instant)>>,
+    timings: Mutex<RecentTimings>,
     history: Mutex<VecDeque<Sample>>,
     first_output: Mutex<RecentLatencies>,
     first_model_token: Mutex<RecentLatencies>,
     checkpoint: Mutex<CheckpointActivity>,
-    pressure: Mutex<HashMap<Uuid, inferic_protocol::checkpoints::Pressure>>,
+    pressure: Mutex<CheckpointPressure>,
     resources: Mutex<HashMap<Uuid, (Instant, WorkerResources)>>,
+}
+
+#[derive(Default)]
+struct CheckpointPressure {
+    attempts: HashMap<Uuid, Pressure>,
+    interval: CheckpointWindow,
 }
 
 #[derive(Default)]
@@ -115,6 +130,20 @@ struct Sample {
     live_requests: usize,
     dispatched_requests: usize,
     queued_requests: usize,
+    oldest_queued_ms: Option<u64>,
+    stream_reconnects: u64,
+    idle_deadline_ms: Option<u64>,
+    decode_p10: Option<f64>,
+    decode_p50: Option<f64>,
+    #[serde(skip)]
+    engine_counters: EngineCounters,
+    #[serde(skip)]
+    engine_baseline: Option<EngineResources>,
+    prefix_cache_hit_percent: Option<f64>,
+    #[serde(skip)]
+    checkpoint_interval: CheckpointWindow,
+    checkpoint_lag_ms: Option<f64>,
+    output_cost_per_million_usd: Option<f64>,
     first_useful_output_p50_ms: Option<u64>,
     first_useful_output_p95_ms: Option<u64>,
     first_model_token_p50_ms: Option<u64>,
@@ -152,12 +181,34 @@ impl LiveMetrics {
         recent.record(Instant::now(), latency_ms);
     }
 
-    pub fn checkpoint_pressure(&self, id: Uuid, pressure: inferic_protocol::checkpoints::Pressure) {
-        self.pressure.lock().unwrap().insert(id, pressure);
+    pub fn checkpoint_pressure(&self, id: Uuid, report: Pressure) {
+        let mut pressure = self.pressure.lock().unwrap();
+        let CheckpointPressure { attempts, interval } = &mut *pressure;
+        interval.observe(attempts.entry(id).or_default(), report);
     }
 
     pub fn remove_checkpoint_pressure(&self, id: Uuid) {
-        self.pressure.lock().unwrap().remove(&id);
+        self.pressure.lock().unwrap().attempts.remove(&id);
+    }
+
+    pub fn request_timing(&self, timing: &RequestTiming) {
+        self.timings.lock().unwrap().record(timing);
+    }
+
+    pub fn stream_reconnected(&self) {
+        self.reconnects.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn queued(&self, id: Uuid) {
+        self.queued_since.lock().unwrap().insert(id, Instant::now());
+    }
+
+    pub fn unqueued(&self, id: Uuid) {
+        self.queued_since.lock().unwrap().remove(&id);
+    }
+
+    pub fn idle_deadline(&self, worker: Uuid, deadline: Option<Instant>) {
+        *self.idle_deadline.lock().unwrap() = deadline.map(|deadline| (worker, deadline));
     }
 
     pub fn add_pending(&self, bytes: usize) {
@@ -206,8 +257,27 @@ impl LiveMetrics {
         self.resources.lock().unwrap().remove(&worker);
     }
 
-    fn push(&self, sample: Sample) {
+    fn push(&self, mut sample: Sample) {
         let mut history = self.history.lock().unwrap();
+        if let Some(engine) = sample.engine_baseline
+            && let Some(previous) = history
+                .back()
+                .filter(|previous| previous.worker_id == sample.worker_id)
+                .and_then(|previous| previous.engine_baseline)
+        {
+            sample.engine_counters = EngineCounters::delta(previous, engine);
+        }
+        let mut checkpoint = sample.checkpoint_interval;
+        for previous in history
+            .iter()
+            .rev()
+            .take_while(|point| sample.sampled_at.duration_since(point.sampled_at) < LATENCY_WINDOW)
+        {
+            checkpoint.add(previous.checkpoint_interval);
+        }
+        sample.checkpoint_lag_ms = (checkpoint.batches > 0).then(|| {
+            (checkpoint.batch_age_ms + checkpoint.upload_ms) as f64 / checkpoint.batches as f64
+        });
         let cutoff = sample
             .timestamp_ms
             .saturating_sub(RETENTION.as_millis() as u64);
@@ -227,10 +297,16 @@ pub struct HistoryQuery {
     minutes: Option<u64>,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct WindowHistory {
     samples: Vec<Sample>,
     latency: LatencyPercentiles,
+    useful_output: LatencyPercentiles,
+    timing: TimingWindow,
+    checkpoint: CheckpointWindow,
+    engine: EngineCounters,
+    stream_reconnects: u64,
+    totals: Option<DashboardTotals>,
 }
 
 pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery>) -> Response {
@@ -251,24 +327,42 @@ pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery
     }
     let window = Duration::from_secs(minutes * 60);
     let response = {
-        // Read the observations and snapshots at the same retention boundary.
+        let useful_output = app.metrics.first_output.lock().unwrap();
         let recent = app.metrics.first_model_token.lock().unwrap();
+        let timings = app.metrics.timings.lock().unwrap();
         let history = app.metrics.history.lock().unwrap();
-        match history.back() {
-            Some(last) => WindowHistory {
-                samples: history
-                    .iter()
-                    .filter(|point| last.sampled_at.duration_since(point.sampled_at) < window)
-                    .copied()
-                    .collect(),
-                latency: recent.percentiles(last.sampled_at, window),
-            },
-            None => WindowHistory {
-                samples: Vec::new(),
-                latency: LatencyPercentiles::default(),
-            },
+        let mut response = WindowHistory::default();
+        if let Some(last) = history.back() {
+            response.latency = recent.percentiles(last.sampled_at, window);
+            response.useful_output = useful_output.percentiles(last.sampled_at, window);
+            response.timing = timings.summarize(last.sampled_at, window);
+            for point in history
+                .iter()
+                .filter(|point| last.sampled_at.duration_since(point.sampled_at) < window)
+            {
+                response.samples.push(*point);
+                response.checkpoint.add(point.checkpoint_interval);
+                response.engine.add(point.engine_counters);
+                response.stream_reconnects += point.stream_reconnects;
+            }
         }
+        response
     };
+    let mut response = response;
+    if let Some(last) = response.samples.last().copied() {
+        let store = app.clone();
+        let totals = tokio::task::spawn_blocking(move || {
+            store
+                .store
+                .dashboard_totals(last.timestamp_ms, minutes * 60_000, last.worker_id)
+        })
+        .await;
+        match totals {
+            Ok(Ok(totals)) => response.totals = Some(totals),
+            Ok(Err(error)) => tracing::warn!(%error, "could not load dashboard totals"),
+            Err(error) => tracing::warn!(%error, "dashboard totals task stopped"),
+        }
+    }
     (headers, Json(response)).into_response()
 }
 
@@ -278,7 +372,9 @@ pub async fn sample(app: Shared) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    push_snapshot(&app, start, started_at, 0.0, None);
+    push_snapshot(&app, start, started_at, 0.0, None, None);
+    let mut rolling_tokens = VecDeque::new();
+    let mut rolling_total = 0;
     let mut previous_cpu = process_cpu_seconds();
     let mut previous = start;
     let mut ticks = interval_at(start + PERIOD, PERIOD);
@@ -297,7 +393,36 @@ pub async fn sample(app: Shared) {
         let cpu_percent = current_cpu.zip(previous_cpu).map(|(current, previous)| {
             (current - previous).max(0.0) / elapsed.as_secs_f64() * 100.0
         });
-        push_snapshot(&app, now, timestamp_ms, tokens_per_second, cpu_percent);
+        rolling_tokens.push_back((now, tokens));
+        rolling_total += tokens;
+        while rolling_tokens
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= COST_WINDOW)
+        {
+            rolling_total -= rolling_tokens.pop_front().unwrap().1;
+        }
+        let output_cost = if rolling_total > 0 {
+            let from = timestamp_ms
+                .saturating_sub(COST_WINDOW.as_millis() as u64)
+                .max(started_at);
+            match app.store.dashboard_gpu_spend(from, timestamp_ms) {
+                Ok(spend) => spend.map(|microusd| microusd / rolling_total as f64),
+                Err(error) => {
+                    tracing::warn!(%error, "could not estimate dashboard GPU cost");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        push_snapshot(
+            &app,
+            now,
+            timestamp_ms,
+            tokens_per_second,
+            cpu_percent,
+            output_cost,
+        );
         previous_cpu = current_cpu;
         previous = now;
     }
@@ -309,6 +434,7 @@ fn push_snapshot(
     timestamp_ms: u64,
     tokens_per_second: f64,
     cpu_percent: Option<f64>,
+    output_cost_per_million_usd: Option<f64>,
 ) {
     let gateway = GatewayStats {
         cpu_percent,
@@ -321,7 +447,7 @@ fn push_snapshot(
     let queued_requests = live_requests - dispatched_requests;
     let first_output = {
         let mut recent = app.metrics.first_output.lock().unwrap();
-        recent.prune(sampled_at, LATENCY_WINDOW);
+        recent.prune(sampled_at, RETENTION);
         recent.percentiles(sampled_at, LATENCY_WINDOW)
     };
     let worker_id = app.current_worker_id();
@@ -338,19 +464,42 @@ fn push_snapshot(
         .as_ref()
         .is_some_and(|(_, worker)| Some(worker.id) == worker_id);
     let rates = worker.filter(|_| !reserved);
-    let (worker_checkpoint_buffer_bytes, worker_checkpoint_peak_bytes) = {
-        let pressure = app.metrics.pressure.lock().unwrap();
-        pressure.values().fold((0u64, 0), |(bytes, peak), sample| {
-            (
-                bytes.saturating_add(sample.buffered_bytes),
-                peak.max(sample.high_water_bytes),
-            )
-        })
+    let (worker_checkpoint_buffer_bytes, worker_checkpoint_peak_bytes, checkpoint_interval) = {
+        let mut pressure = app.metrics.pressure.lock().unwrap();
+        let (bytes, peak) = pressure
+            .attempts
+            .values()
+            .fold((0u64, 0), |(bytes, peak), sample| {
+                (
+                    bytes.saturating_add(sample.buffered_bytes),
+                    peak.max(sample.high_water_bytes),
+                )
+            });
+        (bytes, peak, std::mem::take(&mut pressure.interval))
     };
+    let oldest_queued_ms = if queued_requests > 0 {
+        app.metrics
+            .queued_since
+            .lock()
+            .unwrap()
+            .values()
+            .min()
+            .map(|since| crate::request_timing::ms(sampled_at.saturating_duration_since(*since)))
+    } else {
+        None
+    };
+    let idle_deadline_ms = (*app.metrics.idle_deadline.lock().unwrap())
+        .filter(|(id, _)| live_requests == 0 && Some(*id) == worker_id)
+        .map(|(_, deadline)| {
+            timestamp_ms + crate::request_timing::ms(deadline.saturating_duration_since(sampled_at))
+        });
     let mut checkpoint = app.metrics.checkpoint.lock().unwrap();
     let mut recent = app.metrics.first_model_token.lock().unwrap();
     recent.prune(sampled_at, RETENTION);
     let first_model_token = recent.percentiles(sampled_at, LATENCY_WINDOW);
+    let mut timings = app.metrics.timings.lock().unwrap();
+    timings.prune(sampled_at, RETENTION);
+    let timing = timings.summarize(sampled_at, LATENCY_WINDOW);
     app.metrics.push(Sample {
         sampled_at,
         timestamp_ms,
@@ -358,6 +507,17 @@ fn push_snapshot(
         live_requests,
         dispatched_requests,
         queued_requests,
+        oldest_queued_ms,
+        idle_deadline_ms,
+        stream_reconnects: app.metrics.reconnects.swap(0, Ordering::Relaxed),
+        decode_p10: timing.decode_p10,
+        decode_p50: timing.decode_p50,
+        engine_counters: EngineCounters::default(),
+        engine_baseline: rates.and_then(|sample| sample.engine),
+        prefix_cache_hit_percent: rates.and_then(|sample| sample.engine?.prefix_cache_hit_percent),
+        checkpoint_interval,
+        checkpoint_lag_ms: None,
+        output_cost_per_million_usd,
         first_useful_output_p50_ms: first_output.p50_ms,
         first_useful_output_p95_ms: first_output.p95_ms,
         first_model_token_p50_ms: first_model_token.p50_ms,

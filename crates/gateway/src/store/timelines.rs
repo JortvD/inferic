@@ -13,6 +13,8 @@ pub(super) const SCHEMA: &str = "
     );
     CREATE INDEX IF NOT EXISTS request_timeline_order
         ON request_timeline(request_id, sequence);
+    CREATE INDEX IF NOT EXISTS request_timeline_recovered_at
+        ON request_timeline(at_ms) WHERE json_extract(event,'$.kind')='recovered';
 ";
 
 #[derive(Clone, Copy, Deserialize, Serialize)]

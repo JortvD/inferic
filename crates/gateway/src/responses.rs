@@ -93,6 +93,7 @@ pub async fn resume(
                 "Last-Event-ID is beyond the response",
             ),
         })?;
+    app.metrics.stream_reconnected();
     Ok(sse_response(id, stream))
 }
 
@@ -333,6 +334,7 @@ impl Demand {
             .lock()
             .unwrap()
             .insert(id, Default::default());
+        app.metrics.queued(id);
         app.demand.fetch_add(1, Ordering::AcqRel);
         app.wake.notify_one();
         Self {
@@ -352,6 +354,7 @@ impl Drop for Demand {
         if self.outcome == "Cancelled" {
             tracing::info!(request = %self.id, output_tokens, "client response stream closed before completion");
         }
+        self.app.metrics.unqueued(self.id);
         crate::worker::purge_checkpoints(&self.app, self.id);
         {
             let mut reservation = self.app.benchmark.lock().unwrap();
@@ -397,6 +400,7 @@ impl Attempt {
             }
             state.worker = Some(worker.id);
         }
+        app.metrics.unqueued(id);
         app.metrics.dispatched();
         let attempt = Self {
             app: app.clone(),
@@ -448,6 +452,9 @@ impl Drop for Attempt {
         ));
         self.app.metrics.remove_checkpoint_pressure(self.id);
         self.worker.unregister(self.id);
+        if !self.finished {
+            self.app.metrics.queued(self.id);
+        }
         self.app.metrics.undispatched();
         if let Some(state) = self.app.checkpoint_keys.lock().unwrap().get_mut(&self.id)
             && state.worker == Some(self.worker.id)
@@ -492,6 +499,7 @@ async fn run(
     timing.summarize();
     demand.output_tokens = timing.output_tokens;
     let (app, outcome) = (demand.app.clone(), demand.outcome);
+    app.metrics.request_timing(&timing);
     drop(demand);
     let persistence = tokio::task::spawn_blocking(move || {
         app.store

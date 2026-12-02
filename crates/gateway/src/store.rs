@@ -2,6 +2,7 @@ pub(crate) mod accounts;
 pub(crate) mod benchmarks;
 mod checkpoints;
 pub(crate) mod costs;
+pub(crate) mod dashboard;
 mod keys;
 pub(crate) mod request_history;
 pub(crate) mod spot_penalties;

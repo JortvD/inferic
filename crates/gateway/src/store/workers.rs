@@ -22,7 +22,7 @@ const FIELDS: &str =
 #[derive(Serialize)]
 pub struct WorkerRecord {
     id: String,
-    offer: Offer,
+    pub(crate) offer: Offer,
     model: String,
     revision: String,
     state: String,
@@ -91,6 +91,8 @@ CREATE TABLE IF NOT EXISTS worker_cleanup (
         bytes INTEGER
     );
     CREATE INDEX IF NOT EXISTS spot_worker_entry_order ON spot_worker_entries(worker_id, sequence);
+    CREATE INDEX IF NOT EXISTS spot_worker_shutdown_at
+        ON spot_worker_entries(at) WHERE level='shutdown';
     CREATE TABLE IF NOT EXISTS spot_worker_phases(
         sequence INTEGER PRIMARY KEY,
         worker_id TEXT NOT NULL REFERENCES spot_workers(id),

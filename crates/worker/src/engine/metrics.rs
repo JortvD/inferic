@@ -1,3 +1,4 @@
+use inferic_protocol::EngineResources;
 use reqwest::Client;
 use std::{collections::BTreeMap, time::Duration};
 
@@ -57,23 +58,40 @@ fn samples(text: &str) -> impl Iterator<Item = (&str, f64)> {
 pub struct EngineMetrics {
     counters: [BTreeMap<String, f64>; 3],
     pub kv_cache_percent: Option<f64>,
+    pub engine: EngineResources,
+    cached: BTreeMap<String, f64>,
 }
 
 impl EngineMetrics {
     pub fn rates_since(&self, previous: &Self, seconds: f64) -> [Option<f64>; 3] {
         std::array::from_fn(|i| {
-            let (new, old) = (&self.counters[i], &previous.counters[i]);
-            if seconds <= 0.0 || new.is_empty() || new.len() != old.len() {
-                return None;
-            }
-            let delta = new.iter().try_fold(0.0, |sum, (series, &counter)| {
-                let previous = old.get(series)?;
-                (counter >= *previous).then(|| sum + (counter - previous))
-            })?;
-            let rate = delta / seconds;
-            rate.is_finite().then_some(rate)
+            let rate = counter_delta(&self.counters[i], &previous.counters[i])? / seconds;
+            (seconds > 0.0 && rate.is_finite()).then_some(rate)
         })
     }
+
+    pub fn engine_since(&self, previous: Option<&Self>) -> EngineResources {
+        let mut engine = self.engine;
+        if let Some(previous) = previous {
+            engine.prefix_cache_hit_percent = (|| {
+                let cached = counter_delta(&self.cached, &previous.cached)?;
+                let computed = counter_delta(&self.counters[2], &previous.counters[2])?;
+                let total = cached + computed;
+                (total > 0.0).then(|| cached / total * 100.0)
+            })();
+        }
+        engine
+    }
+}
+
+fn counter_delta(new: &BTreeMap<String, f64>, old: &BTreeMap<String, f64>) -> Option<f64> {
+    if new.is_empty() || new.len() != old.len() {
+        return None;
+    }
+    new.iter().try_fold(0.0, |sum, (series, &counter)| {
+        let previous = old.get(series)?;
+        (counter >= *previous).then(|| sum + (counter - previous))
+    })
 }
 
 pub async fn live_metrics(client: &Client) -> Option<EngineMetrics> {
@@ -84,27 +102,57 @@ fn parse_live_metrics(text: &str) -> EngineMetrics {
     let mut metrics = EngineMetrics::default();
     for (series, value) in samples(text).filter(|(_, counter)| *counter >= 0.0) {
         let (metric, labels) = series.split_once('{').unwrap_or((series, ""));
-        let index = match metric {
+        let label = |key| metric_label(labels, key);
+        let integer = value as u64;
+        let engine = &mut metrics.engine;
+        match metric {
             "kv_cache_usage_perc" => {
                 // Each Inferic worker runs one engine. vLLM reports a fraction of KV blocks.
                 metrics.kv_cache_percent = (value <= 1.0).then_some(value * 100.0);
-                continue;
             }
-            "generation_tokens_total" => 0,
-            "prompt_tokens_total" => 1,
-            "prompt_tokens_by_source_total"
-                if labels
-                    .trim_end_matches('}')
-                    .split(',')
-                    .any(|label| label.trim() == r#"source="local_compute""#) =>
-            {
-                2
+            "generation_tokens_total" => {
+                metrics.counters[0].insert(labels.to_owned(), value);
             }
-            _ => continue,
-        };
-        metrics.counters[index].insert(labels.to_owned(), value);
+            "prompt_tokens_total" => {
+                metrics.counters[1].insert(labels.to_owned(), value);
+            }
+            "prompt_tokens_by_source_total" => match label("source") {
+                Some("local_compute") => {
+                    metrics.counters[2].insert(labels.to_owned(), value);
+                }
+                Some("local_cache_hit" | "external_kv_transfer") => {
+                    metrics.cached.insert(labels.to_owned(), value);
+                }
+                _ => {}
+            },
+            "num_requests_running" => engine.running = Some(integer),
+            "num_requests_waiting" => engine.waiting = Some(integer),
+            "cache_config_info" => {
+                engine.kv_capacity_tokens = label("kv_cache_size_tokens")
+                    .and_then(|value| value.parse::<u64>().ok())
+                    .filter(|value| *value > 0);
+            }
+            "num_preemptions_total" => engine.preemptions = Some(integer),
+            "spec_decode_num_drafts_total" => engine.drafts = Some(integer),
+            "spec_decode_num_draft_tokens_total" => engine.draft_tokens = Some(integer),
+            "spec_decode_num_accepted_tokens_total" => engine.accepted_tokens = Some(integer),
+            "request_success_total" => match label("finished_reason") {
+                Some("stop") => engine.finish_stop = Some(integer),
+                Some("length") => engine.finish_length = Some(integer),
+                Some("abort") => engine.finish_abort = Some(integer),
+                _ => {}
+            },
+            _ => {}
+        }
     }
     metrics
+}
+
+fn metric_label<'a>(labels: &'a str, key: &str) -> Option<&'a str> {
+    labels.trim_end_matches('}').split(',').find_map(|label| {
+        let (name, value) = label.trim().split_once('=')?;
+        (name == key).then(|| value.strip_prefix('"')?.strip_suffix('"'))?
+    })
 }
 
 #[cfg(test)]
@@ -144,6 +192,47 @@ vllm:prompt_tokens_by_source_total{{source="external_kv_transfer",engine="0"}} 2
             [None; 3]
         );
         assert_eq!(sample(20, 200, 45).rates_since(&baseline, 0.0), [None; 3]);
+    }
+
+    #[test]
+    fn dashboard_metrics_distinguish_cached_sources_and_engine_counters() {
+        let scrape = |computed, local, external| {
+            parse_live_metrics(&format!(
+                r#"
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_compute"}} {computed}
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_cache_hit"}} {local}
+vllm:prompt_tokens_by_source_total{{engine="0",source="external_kv_transfer"}} {external}
+vllm:cache_config_info{{engine="0",kv_cache_size_tokens="412000"}} 1
+vllm:num_requests_running{{engine="0"}} 2
+vllm:num_requests_waiting{{engine="0"}} 0
+vllm:num_preemptions_total{{engine="0"}} 3
+vllm:spec_decode_num_drafts_total{{engine="0"}} 4
+vllm:spec_decode_num_draft_tokens_total{{engine="0"}} 8
+vllm:spec_decode_num_accepted_tokens_total{{engine="0"}} 6
+vllm:request_success_total{{engine="0",finished_reason="length"}} 1
+"#
+            ))
+        };
+        let before = scrape(100, 200, 300);
+        let after = scrape(120, 250, 330);
+        let engine = after.engine_since(Some(&before));
+        assert_eq!(engine.prefix_cache_hit_percent, Some(80.0));
+        assert_eq!(engine.kv_capacity_tokens, Some(412_000));
+        assert_eq!((engine.running, engine.waiting), (Some(2), Some(0)));
+        assert_eq!(engine.preemptions, Some(3));
+        assert_eq!(
+            (engine.drafts, engine.draft_tokens, engine.accepted_tokens),
+            (Some(4), Some(8), Some(6))
+        );
+        assert_eq!(engine.finish_length, Some(1));
+        assert_eq!(
+            after.engine_since(Some(&after)).prefix_cache_hit_percent,
+            None
+        );
+        assert_eq!(
+            before.engine_since(Some(&after)).prefix_cache_hit_percent,
+            None
+        );
     }
 
     #[test]

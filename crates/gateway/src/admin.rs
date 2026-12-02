@@ -370,11 +370,16 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         let settings = *app.inference.lock().unwrap();
         (capacity, settings, settings.limits(capacity.worker))
     };
+    let current = current_worker(&app)?;
+    let offer_penalty = current
+        .as_ref()
+        .map(|worker| penalties.for_offer(&worker.offer));
     Ok(Json(json!({
         "schedule": schedule,
         "schedule_status": schedule_status,
         "gateway": format!("{}/v1", app.origin),
-        "current_worker": current_worker(&app)?,
+        "current_worker": current,
+        "current_worker_penalty_percent": offer_penalty,
         "worker": worker,
         "gpu_scores": scores.values(),
         "spot_penalty": spot_penalty,

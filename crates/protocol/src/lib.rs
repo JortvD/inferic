@@ -290,6 +290,24 @@ pub struct WorkerResources {
     pub prompt_tokens_per_second: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kv_cache_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<EngineResources>,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize)]
+pub struct EngineResources {
+    pub prefix_cache_hit_percent: Option<f64>,
+    pub running: Option<u64>,
+    pub waiting: Option<u64>,
+    pub max_num_seqs: Option<u32>,
+    pub kv_capacity_tokens: Option<u64>,
+    pub preemptions: Option<u64>,
+    pub drafts: Option<u64>,
+    pub draft_tokens: Option<u64>,
+    pub accepted_tokens: Option<u64>,
+    pub finish_stop: Option<u64>,
+    pub finish_length: Option<u64>,
+    pub finish_abort: Option<u64>,
 }
 
 #[derive(Deserialize, Serialize)]

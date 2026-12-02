@@ -491,7 +491,9 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
     assert_eq!(page["total"], 0);
     let worker_filter = format!("/api/requests?worker={}", Uuid::new_v4());
     assert_eq!(
-        call(&router, origin, &worker_filter, Some(&users[0]), None).await.0,
+        call(&router, origin, &worker_filter, Some(&users[0]), None)
+            .await
+            .0,
         StatusCode::FORBIDDEN
     );
     app.store.end(alice_request, "Completed", 1).unwrap();
@@ -1821,7 +1823,9 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         vram_gb_per_gpu: 80,
         gpu_hour_microusd: 562_000,
     };
-    app.store.start_spot_worker(id, &record, "Nebius", &offer, None).unwrap();
+    app.store
+        .start_spot_worker(id, &record, "Nebius", &offer, None)
+        .unwrap();
     let stored_slot: SlotRecord = app.store.get("slot").unwrap().unwrap();
     assert_eq!(stored_slot.id, id);
     app.store
@@ -2011,7 +2015,9 @@ fn spot_worker_history_paginates_without_repeating_rows() {
                 project: offer.project_id.clone(),
                 staging: false,
             };
-            app.store.start_spot_worker(id, &slot, "Nebius", &offer, None).unwrap();
+            app.store
+                .start_spot_worker(id, &slot, "Nebius", &offer, None)
+                .unwrap();
             app.store
                 .worker_releasing(id, "Idle timeout", false)
                 .unwrap();
@@ -2735,10 +2741,20 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     let scores = crate::gpu_scores::Scores::load(&reopened).unwrap();
     scores.rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h200-sxm");
-    let dashboard_order = dashboard["worker"]["offers"].as_array().unwrap().iter()
+    let dashboard_order = dashboard["worker"]["offers"]
+        .as_array()
+        .unwrap()
+        .iter()
         .filter(|row| row["exclusion"].is_null())
-        .map(|row| row["platform"].as_str().unwrap()).collect::<Vec<_>>();
-    assert_eq!(dashboard_order, placements.iter().map(|placement| placement.offer.platform.as_str()).collect::<Vec<_>>());
+        .map(|row| row["platform"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        dashboard_order,
+        placements
+            .iter()
+            .map(|placement| placement.offer.platform.as_str())
+            .collect::<Vec<_>>()
+    );
     placements[0].offer.gpu_hour_microusd += 1;
     scores.rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");

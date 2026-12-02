@@ -175,7 +175,7 @@ export function ApiKeys({ admin }: { admin: boolean }) {
             <p className="text-xs">{count.format(key.output_tokens)} output tokens</p>
           </td>
           <td className="min-w-32">
-            <CostValue value={costs.report?.keys[key.id]} admin={admin} />
+            <CostValue value={costs.report?.keys[key.id]} />
             {costs.report?.keys[key.id] && <p className="mt-1 text-xs text-slate-600">
               {costs.report.keys[key.id].completed} completed · <CostValue value={costs.report.keys[key.id]} perTurn /> per turn
             </p>}

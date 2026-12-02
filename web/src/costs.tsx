@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { Button, Card, Field, Input, link, muted, Notice, Select } from "./ui";
+import { Button, Card, Field, Input, muted, Notice, Select } from "./ui";
 
 export type Cost = { microusd: number; completed: number; missing: string[] };
 type Rates = Record<(typeof rates)[number][0], number | null>;
@@ -20,14 +20,6 @@ const rates = [
   ["transfer_microusd_per_gib", "Object transfer per GiB"],
 ] as const;
 
-const missingLabels: Record<string, string> = {
-  boot_disk_rate: "boot disk rate",
-  object_storage_rate: "object storage rate",
-  object_operation_rate: "object operations rate",
-  transfer_rate: "object transfer rate",
-  gpu_lifetime: "GPU lifetime",
-  provider_storage_and_transfer_usage: "provider-side storage and transfer usage",
-};
 const usd = new Intl.NumberFormat(undefined, {
   style: "currency", currency: "USD", maximumFractionDigits: 6,
 });
@@ -72,16 +64,13 @@ export function CostPeriod({ days, choose }: { days: number; choose: (value: num
   </label>;
 }
 
-export function CostValue({ value, admin, perTurn = false }: { value?: Cost; admin?: boolean; perTurn?: boolean }) {
+export function CostValue({ value, perTurn = false }: { value?: Cost; perTurn?: boolean }) {
   if (!value || (perTurn && !value.completed)) return <>—</>;
-  const missing = value.missing.map(item => missingLabels[item] ?? item);
-  const addressable = value.missing.some(item => item.endsWith("_rate"));
-  return <span className="tabular-nums">
+  return <span className="whitespace-nowrap tabular-nums">
     {money(value.microusd / (perTurn ? value.completed : 1))}
-    {!!missing.length && <span className="block text-xs text-amber-900">
-      Partial · Missing {missing.join(", ")}{admin && addressable &&
-        <> · <a className={link} href="/settings?tab=worker#cost-rates">Set rates</a></>}
-    </span>}
+    {!!value.missing.length && <sup className="ml-0.5" title="Partial estimate">
+      <span aria-hidden="true">*</span><span className="sr-only">Partial estimate</span>
+    </sup>}
   </span>;
 }
 
@@ -94,12 +83,12 @@ export function CostSummary({ data, admin, period }: {
   return <Card title="Estimated inference costs" action={period}>
     {error && <Notice tone="error">{error}</Notice>}
     {report && <dl className="grid gap-3 sm:grid-cols-3">
-      <div><dt className={muted}>Period spend</dt><dd><CostValue value={report.inference} admin={admin} /></dd></div>
+      <div><dt className={muted}>Period spend</dt><dd><CostValue value={report.inference} /></dd></div>
       <div><dt className={muted}>Completed turns</dt><dd>{report.inference.completed.toLocaleString()}</dd></div>
-      <div><dt className={muted}>Cost per completed turn</dt><dd><CostValue value={report.inference} admin={admin} perTurn /></dd></div>
+      <div><dt className={muted}>Cost per completed turn</dt><dd><CostValue value={report.inference} perTurn /></dd></div>
       {admin && <>
-        <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} admin /></dd></div>
-        <div><dt className={muted}>Benchmark spend</dt><dd><CostValue value={report.benchmark} admin /></dd></div>
+        <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} /></dd></div>
+        <div><dt className={muted}>Benchmark spend</dt><dd><CostValue value={report.benchmark} /></dd></div>
       </>}
     </dl>}
   </Card>;

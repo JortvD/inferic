@@ -7,8 +7,8 @@ export const muted = "text-sm leading-relaxed text-slate-600";
 const surface = "min-w-0 rounded-xl border border-slate-200/90 bg-white shadow-xs";
 const control = "min-w-0 rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900 shadow-xs placeholder:text-slate-500 disabled:bg-slate-50 disabled:text-slate-600";
 
-export function Page({ children }: { children: ReactNode }) {
-  return <main className={container + " space-y-5 py-6 sm:py-8"}>{children}</main>;
+export function Page({ children, wide = false }: { children: ReactNode; wide?: boolean }) {
+  return <main className={(wide ? "mx-auto w-full max-w-[96rem] px-4 sm:px-7 lg:px-10" : container) + " space-y-5 py-6 sm:py-8"}>{children}</main>;
 }
 
 export function PageHeading({ title, description, action }: {
@@ -120,13 +120,16 @@ export function Facts({ rows }: { rows: readonly (readonly [string, ReactNode])[
   </dl>;
 }
 
-export function DataTable({ label, columns, children }: { label: string; columns: readonly string[]; children: ReactNode }) {
+export function DataTable({ label, columns, children, compact = false }: {
+  label: string; columns: readonly string[]; children: ReactNode; compact?: boolean;
+}) {
   return <div className="overflow-x-auto rounded-lg border border-slate-200" tabIndex={0} role="region" aria-label={label}>
     <table className="w-full border-collapse text-left text-sm tabular-nums">
       <thead className="bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-700">
-        <tr>{columns.map(column => <th key={column} scope="col" className="px-3.5 py-2.5 font-semibold">{column}</th>)}</tr>
+        <tr>{columns.map(column => <th key={column} scope="col" className={compact ? "px-3 py-2 font-semibold" : "px-3.5 py-2.5 font-semibold"}>{column}</th>)}</tr>
       </thead>
-      <tbody className="divide-y divide-slate-100 border-t border-slate-200 [&_td]:px-3.5 [&_td]:py-2.5 [&_tr:hover]:bg-slate-50/80">{children}</tbody>
+      <tbody className={"divide-y divide-slate-100 border-t border-slate-200 [&_tr:hover]:bg-slate-50/80 " +
+        (compact ? "[&_td]:px-3 [&_td]:py-1.5" : "[&_td]:px-3.5 [&_td]:py-2.5")}>{children}</tbody>
     </table>
   </div>;
 }

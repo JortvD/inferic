@@ -192,7 +192,7 @@ function DashboardCosts({ admin }: { admin: boolean }) {
   const costs = useCosts(days);
   return <>
     <CostSummary data={costs} admin={admin} period={<CostPeriod days={days} choose={setDays} />} />
-    <RecentRequests workerLinks={admin} turnCosts={costs.report?.turns} />
+    <RecentRequests turnCosts={costs.report?.turns} />
   </>;
 }
 

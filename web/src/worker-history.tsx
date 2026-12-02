@@ -330,7 +330,10 @@ export function WorkerDetails({ id }: { id: string }) {
   const { data, error } = useWorkerHistory<WorkerDetail>("/api/workers/" + encodeURIComponent(id));
   const worker = data?.worker;
   return <Page>
-    <a href="/workers" className={link + " inline-block text-sm"}>← All workers</a>
+    <div className="flex flex-wrap gap-4 text-sm">
+      <a href="/workers" className={link}>← All workers</a>
+      <a href={`/requests?worker=${encodeURIComponent(id)}`} className={link}>View requests</a>
+    </div>
     {error && <Notice tone="error">{error}</Notice>}
     {!worker && !error && <p className={muted}>Loading worker…</p>}
     {worker && data && <>

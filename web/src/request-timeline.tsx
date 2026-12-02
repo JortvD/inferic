@@ -1,6 +1,8 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
-import { Button, link, muted, Notice } from "./ui";
+import { Button, muted, Notice } from "./ui";
+
+import { elapsed, TimelineChart, type TimelineInterval, type TimelinePoint } from "./timeline-chart";
 
 type Event = { at_ms: number; kind: string; worker?: string; attempt?: number; code?: string };
 type Launch = { worker: string; start_ms: number; end_ms: number; outcome: string };
@@ -59,6 +61,40 @@ const launchLabels: Record<string, string> = {
   waiting: "Waited for spot launch",
 };
 
+function records(timeline: Timeline, end: number) {
+  const points = timeline.entries.map((event, index) => ({
+    ...event,
+    id: "event-" + index,
+    label: event.kind === "wait_started" && event.code ? waitLabels[event.code] ?? labels[event.kind] :
+      labels[event.kind] ?? event.kind,
+  }));
+  const intervals: TimelineInterval[] = timeline.launches.map(launch => ({
+    id: "launch-" + launch.worker + "-" + launch.start_ms,
+    label: launchLabels[launch.outcome] ?? "Spot launch",
+    worker: launch.worker, at_ms: launch.start_ms, end: launch.end_ms, code: launch.outcome, lane: "launch",
+  }));
+  const waits = new Map<string, TimelinePoint>();
+  function close(reason: string, at: number) {
+    const start = waits.get(reason);
+    if (!start) return;
+    intervals.push({ ...start, id: "wait-" + start.id, end: Math.max(start.at_ms, at), lane: "wait" });
+    waits.delete(reason);
+  }
+  for (const point of points) {
+    if (["dispatched", "retried", "replaced", "terminal"].includes(point.kind)) {
+      for (const reason of waits.keys()) close(reason, point.at_ms);
+    } else if (point.kind === "waiting_for_worker" && !waits.has("worker")) {
+      waits.set("worker", point);
+    } else if (point.kind === "wait_started" && point.code) {
+      if (!waits.has(point.code)) waits.set(point.code, point);
+    } else if (point.kind === "wait_ended" && point.code) {
+      close(point.code, point.at_ms);
+    }
+  }
+  for (const reason of waits.keys()) close(reason, end);
+  return { points, intervals };
+}
+
 export function RequestTimeline({ id, running, workerLinks }: {
   id: string;
   running: boolean;
@@ -107,24 +143,15 @@ export function RequestTimeline({ id, running, workerLinks }: {
     return () => window.clearInterval(interval);
   }, [running]);
 
-  const rows = [
-    ...(timeline?.entries ?? []).map(event => ({
-      ...event,
-      label: labels[event.kind] ?? event.kind,
-    })),
-    ...(timeline?.launches ?? []).map(launch => ({
-      at_ms: launch.start_ms,
-      worker: launch.worker,
-      label: `${launchLabels[launch.outcome] ?? "Spot launch"} (${launch.end_ms - launch.start_ms} ms)`,
-      attempt: undefined,
-      code: undefined,
-    })),
-  ].sort((a, b) => a.at_ms - b.at_ms);
+  const last = timeline?.entries.at(-1)?.at_ms ?? now;
+  const { points, intervals } = timeline ? records(timeline, running ? Math.max(last, now) : last) :
+    { points: [], intervals: [] };
 
   async function copyDiagnostics() {
-    const lines = rows.map(row => [
+    const lines = [...points, ...intervals].sort((a, b) => a.at_ms - b.at_ms).map(row => [
       new Date(row.at_ms).toISOString(),
       row.label,
+      "end" in row ? elapsed(row.end - row.at_ms) : "",
       row.attempt === undefined ? "" : `attempt ${row.attempt}`,
       row.worker ?? "",
       row.code ?? "",
@@ -171,24 +198,13 @@ export function RequestTimeline({ id, running, workerLinks }: {
     {copyStatus && <p className={muted} role="status">{copyStatus}</p>}
     {error && <Notice tone="error">{error}</Notice>}
     {!timeline && !error && <p className={muted}>Loading timeline…</p>}
-    {timeline && !rows.length && <p className={muted}>No timeline entries for this request.</p>}
+    {timeline && !(points.length || intervals.length) && <p className={muted}>No timeline entries for this request.</p>}
     {!!measurements.length && <details>
       <summary className="cursor-pointer text-sm font-medium">Checkpoint measurements</summary>
       <ul className="mt-1 space-y-1 text-xs text-slate-600">
         {measurements.map(sample => <li key={sample.attempt}>{checkpointSummary(sample)}</li>)}
       </ul>
     </details>}
-    {!!rows.length && <ol className="divide-y divide-slate-200 text-sm">
-      {rows.map((row, index) => <li key={index} className="flex flex-wrap items-baseline gap-x-3 gap-y-1 py-1.5">
-        <time className="tabular-nums text-slate-600" dateTime={new Date(row.at_ms).toISOString()}>
-          +{row.at_ms - rows[0].at_ms} ms
-        </time>
-        <span>{row.label}{row.attempt === undefined ? "" : ` · attempt ${row.attempt}`}</span>
-        {row.worker && (workerLinks ?
-          <a className={link} href={`/workers/${row.worker}`} title={row.worker}>Worker {row.worker.slice(0, 8)}</a> :
-          <span title={row.worker}>Worker {row.worker.slice(0, 8)}</span>)}
-        {row.code && <code className="text-xs text-slate-600">{row.code}</code>}
-      </li>)}
-    </ol>}
+    {!!(points.length || intervals.length) && <TimelineChart points={points} intervals={intervals} workerLinks={workerLinks} />}
   </section>;
 }

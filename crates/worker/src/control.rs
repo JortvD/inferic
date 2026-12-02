@@ -338,6 +338,22 @@ mod tests {
     use tokio::{net::TcpListener, sync::oneshot};
     use tokio_tungstenite::accept_async;
 
+    fn config(listener: &TcpListener) -> Config {
+        Config {
+            origin: format!("ws://{}", listener.local_addr().unwrap()),
+            id: uuid::Uuid::new_v4(),
+            token: "fixture".into(),
+            mode: WorkerMode::Infer,
+            release: String::new(),
+            image: String::new(),
+            model: String::new(),
+            revision: String::new(),
+            context: 65536,
+            capacity: Default::default(),
+            bootstrap: None,
+        }
+    }
+
     fn phase(status: PhaseStatus) -> Report {
         Report::WorkerPhase {
             update: WorkerPhase {
@@ -370,7 +386,7 @@ mod tests {
     async fn reconnect_replays_latest_phase_and_readiness_from_the_same_runner() {
         tokio::time::timeout(Duration::from_secs(8), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let origin = format!("ws://{}", listener.local_addr().unwrap());
+            let config = config(&listener);
             let (closed, did_close) = oneshot::channel();
             let (resume, reconnect) = oneshot::channel();
             let server = tokio::spawn(async move {
@@ -383,19 +399,6 @@ mod tests {
                 assert!(matches!(receive(&mut second).await, Report::WorkerPhase { update } if update.status == PhaseStatus::Done));
                 assert!(matches!(receive(&mut second).await, Report::Ready { context: 65536 }));
             });
-            let config = Config {
-                origin,
-                id: uuid::Uuid::new_v4(),
-                token: "fixture".into(),
-                mode: WorkerMode::Infer,
-                release: String::new(),
-                image: String::new(),
-                model: String::new(),
-                revision: String::new(),
-                context: 65536,
-                capacity: Default::default(),
-                bootstrap: None,
-            };
             let (report, mut outgoing) = mpsc::channel(16);
             let (commands, _incoming) = mpsc::channel(16);
             let (notice, _) = watch::channel(None);
@@ -418,19 +421,7 @@ mod tests {
     async fn reconnect_replays_unacknowledged_engine_restart_before_ready() {
         tokio::time::timeout(Duration::from_secs(8), async {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let config = Config {
-                origin: format!("ws://{}", listener.local_addr().unwrap()),
-                id: uuid::Uuid::new_v4(),
-                token: "fixture".into(),
-                mode: WorkerMode::Infer,
-                release: String::new(),
-                image: String::new(),
-                model: String::new(),
-                revision: String::new(),
-                context: 65536,
-                capacity: Default::default(),
-                bootstrap: None,
-            };
+            let config = config(&listener);
             let (reports, mut outgoing) = mpsc::channel(16);
             let (commands, mut incoming) = mpsc::channel(16);
             let (notice, _) = watch::channel(None);
@@ -492,5 +483,45 @@ mod tests {
         })
         .await
         .expect("worker control should finish the reconnect fixture");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn engine_restart_while_detached_is_preserved_before_first_assignment() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = config(&listener);
+            let (reports, mut outgoing) = mpsc::channel(1);
+            let (commands, _incoming) = mpsc::channel(16);
+            let (notice, _) = watch::channel(None);
+            let (attached, mut attachment) = watch::channel(false);
+            let transport = tokio::spawn(async move {
+                run(&config, &commands, &mut outgoing, &notice, &attached).await
+            });
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::Ready { .. }));
+            socket.close(None).await.unwrap();
+            attachment.wait_for(|attached| !*attached).await.unwrap();
+
+            reports.send(Report::EngineRecovering).await.unwrap();
+            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            // The one-slot channel must be drained before the handshake completes.
+            drop(reports.reserve().await.unwrap());
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(matches!(
+                receive(&mut socket).await,
+                Report::Reliable { sequence: 1, message } if matches!(*message, Report::EngineRecovering)
+            ));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            drop(reports);
+            transport.await.unwrap().unwrap();
+        })
+        .await
+        .expect("startup transport should preserve the restart before reconnecting");
     }
 }

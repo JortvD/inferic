@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { Button, Card, Field, Input, muted, Notice, Select } from "./ui";
+import { Button, Card, Field, Input, MetricTiles, muted, Notice, Select } from "./ui";
 
 export type Cost = { microusd: number; completed: number; missing: string[] };
 type TokenCost = { microusd: number; tokens: number; missing: string[] };
@@ -31,8 +31,7 @@ export function money(microusd: number) {
 }
 
 export function useCosts(days: number) {
-  const [report, setReport] = useState<Report | null>(null);
-  const [error, setError] = useState("");
+  const [result, setResult] = useState<{ days: number; report: Report | null; error: string }>();
   useEffect(() => {
     const controller = new AbortController();
     let loading = false;
@@ -43,16 +42,18 @@ export function useCosts(days: number) {
         const response = await apiFetch(`/api/costs?days=${days}`, { signal: controller.signal });
         if (!response.ok) throw new Error(`Could not load estimated costs (HTTP ${response.status}).`);
         const next: Report = await response.json();
-        if (!controller.signal.aborted) { setReport(next); setError(""); }
+        if (!controller.signal.aborted) setResult({ days, report: next, error: "" });
       } catch (problem) {
-        if (!controller.signal.aborted) setError(errorMessage(problem));
+        if (!controller.signal.aborted) setResult(old => ({
+          days, report: old?.days === days ? old.report : null, error: errorMessage(problem),
+        }));
       } finally { loading = false; }
     }
     void refresh();
     const timer = window.setInterval(refresh, 30_000);
     return () => { controller.abort(); window.clearInterval(timer); };
   }, [days]);
-  return { report, error };
+  return result?.days === days ? result : { report: null, error: "" };
 }
 
 export function CostPeriod({ days, choose }: { days: number; choose: (value: number) => void }) {
@@ -94,14 +95,14 @@ export function CostSummary({ data, admin, period }: {
   const { report, error } = data;
   return <Card title="Estimated inference costs" action={period}>
     {error && <Notice tone="error">{error}</Notice>}
-    {report && <dl className="grid gap-3 sm:grid-cols-3">
-      <div><dt className={muted}>Period spend</dt><dd><CostValue value={report.inference} /></dd></div>
-      <div><dt className={muted}>Completed turns</dt><dd>{report.inference.completed.toLocaleString()}</dd></div>
-      <div><dt className={muted}>Cost per completed turn</dt><dd><CostValue value={report.inference} perTurn /></dd></div>
-      <div><dt className={muted}>Cost per 1M input tokens</dt><dd><TokenCostValue value={report.input_tokens} /></dd></div>
-      <div><dt className={muted}>Cost per 1M output tokens</dt><dd><TokenCostValue value={report.output_tokens} /></dd></div>
-      {admin && <div><dt className={muted}>Unallocated spend</dt><dd><CostValue value={report.unallocated} /></dd></div>}
-    </dl>}
+    {report && <MetricTiles stats={[
+      ["Period spend", <CostValue value={report.inference} />],
+      ["Completed turns", report.inference.completed.toLocaleString()],
+      ["Cost per completed turn", <CostValue value={report.inference} perTurn />],
+      ["Cost per 1M input tokens", <TokenCostValue value={report.input_tokens} />],
+      ["Cost per 1M output tokens", <TokenCostValue value={report.output_tokens} />],
+      ...(admin ? [["Unallocated spend", <CostValue value={report.unallocated} />] as const] : []),
+    ]} />}
   </Card>;
 }
 

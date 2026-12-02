@@ -401,21 +401,22 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
     </div>}>
       {visibleOffers.length === 0 ? <p className={muted}>{offers.length ? "No eligible offers." :
         worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
-        <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / $", "Eligibility"]} compact>
+        <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "Penalty", "Score", "GPU / hour", "Score / $", "Eligibility"]} compact>
           {visibleOffers.map((offer, index) => {
             const name = offerNames[offer.platform] ?? (offer.gpu || offer.platform).replace(/^Preemptible\s+/i, "").replace(/^NVIDIA®?\s+/i, "");
             const eligibility = offer.exclusion && exclusionLabels[offer.exclusion];
             const score = (status.gpu_scores[offer.platform] ?? 1) * (100 - offer.penalty_percent) / 100;
-            return <tr key={[offer.provider, offer.region, offer.project, offer.platform, offer.preset].join("/")}>
+            return <tr key={[offer.provider, offer.region, offer.project, offer.platform, offer.preset].join("/")} className="whitespace-nowrap">
               <td className="text-slate-600">{offer.exclusion ? "—" : index + 1}</td>
               <td>{offer.provider}</td>
               <td className="whitespace-nowrap"><span className="font-medium" title={offer.gpu || offer.platform}>{name}</span>
-                {offer.vram_gb_per_gpu != null && <span className="block text-xs text-slate-600">{offer.vram_gb_per_gpu} GB</span>}
+                {offer.vram_gb_per_gpu != null && <> <span className="text-xs text-slate-600">{offer.vram_gb_per_gpu} GB</span></>}
               </td>
               <td className="whitespace-nowrap">{offer.region}</td>
               <td>{offer.preset ? <code className="block max-w-36 truncate" title={[offer.preset, offer.project].filter(Boolean).join(" · ")}>{offer.preset}</code> : "—"}</td>
-              <td className="whitespace-nowrap font-medium">{formatPrice(offer.gpu_hour_microusd)}</td>
+              <td>{offer.exclusion ? "—" : `${offer.penalty_percent}%`}</td>
               <td>{offer.exclusion ? "—" : formatScore(score)}</td>
+              <td className="font-medium">{formatPrice(offer.gpu_hour_microusd)}</td>
               <td>{offer.exclusion ? "—" : formatScore(score * 1_000_000 / offer.gpu_hour_microusd)}</td>
               <td className="whitespace-nowrap">{eligibility ? <OfferNote label={eligibility[1]}><Badge tone="neutral">{eligibility[0]}</Badge></OfferNote> :
                 <Badge tone="success">Eligible</Badge>}</td>

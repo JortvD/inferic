@@ -33,6 +33,12 @@ use uuid::Uuid;
 mod loopback_gateway;
 
 const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+const CONTEXT_REJECTION: &str = concat!(
+    "vLLM returned HTTP 400 Bad Request: This model's maximum context length is 65536 tokens. ",
+    "However, your prompt contains at least 65537 input tokens, which exceeds this limit ",
+    "even without any output tokens. Please reduce the length of the input prompt. ",
+    "(parameter=input_tokens, value=65537)"
+);
 
 pub(super) struct TestDir(pub(super) std::path::PathBuf);
 
@@ -235,6 +241,52 @@ async fn context_exhaustion_is_distinct_from_an_output_limit() {
         assert!(matches!(
             receive(&mut commands).await,
             Command::Completed { .. }
+        ));
+    }
+}
+
+#[tokio::test]
+async fn vllm_context_rejection_is_a_terminal_context_error() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let router = public_router(app);
+    for (message, code) in [
+        (CONTEXT_REJECTION, "context_length_exceeded"),
+        (
+            "vLLM returned HTTP 400 Bad Request: Invalid image URL",
+            "inferic_inference_failed",
+        ),
+    ] {
+        let response = router.clone().oneshot(request()).await.unwrap();
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected inference");
+        };
+        deliver(
+            &worker,
+            id,
+            WorkerEvent::Failed {
+                message: message.into(),
+                retryable: false,
+            },
+        )
+        .await;
+
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert_eq!(
+            sse_data(&body),
+            vec![json!({
+                "type": "response.failed",
+                "response": {
+                    "id": store::timelines::response_id(id),
+                    "status": "failed",
+                    "error": {"code": code, "message": message}
+                }
+            })]
+        );
+        assert!(matches!(
+            receive(&mut commands).await,
+            Command::Cancel { id: cancelled } if cancelled == id
         ));
     }
 }
@@ -1960,33 +2012,44 @@ async fn real_codex_exec_displays_the_worker_rejection() {
     let router = public_router(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (mut worker, _events) = LoopbackWorker::attach(&app, address).await;
-    let mut codex = codex_command(&dir, address).await;
-    codex.args([
-        "-c",
-        "model_providers.inferic.stream_max_retries=0",
-        "--",
-        "Reply with OK.",
-    ]);
-    let child = codex.spawn().unwrap();
-    let Command::Infer { id, .. } = worker.receive().await else {
-        panic!("expected Codex request");
-    };
-    let message = "vLLM rejected the request: diagnostic fixture";
-    worker
-        .send(Report::Failed {
-            id: Some(id),
-            message: message.into(),
-            retryable: false,
-            checkpoint: false,
-        })
-        .await;
-    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!output.status.success());
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains(message), "{stderr}");
+    let generic = "vLLM rejected the request: diagnostic fixture";
+    for (message, expected) in [
+        (generic, generic),
+        (
+            CONTEXT_REJECTION,
+            "ran out of room in the model's context window",
+        ),
+    ] {
+        let mut codex = codex_command(&dir, address).await;
+        codex.args([
+            "-c",
+            "model_providers.inferic.stream_max_retries=0",
+            "--",
+            "Reply with OK.",
+        ]);
+        let child = codex.spawn().unwrap();
+        let Command::Infer { id, .. } = worker.receive().await else {
+            panic!("expected Codex request");
+        };
+        worker
+            .send(Report::Failed {
+                id: Some(id),
+                message: message.into(),
+                retryable: false,
+                checkpoint: false,
+            })
+            .await;
+        let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!output.status.success());
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains(expected), "{stderr}");
+        assert!(
+            matches!(worker.receive().await, Command::Cancel { id: cancelled } if cancelled == id)
+        );
+    }
     server.abort();
 }
 

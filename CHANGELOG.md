@@ -5,6 +5,7 @@
 - Added a public homepage for signed-out visitors with an interactive explanation of spot GPUs and request recovery and a link to sign in.
 - Redesigned the admin homepage with nine charts for user experience, GPU work, and operational risk, including first useful output, per-request decode speed, prefix cache hits, checkpoint lag, and rolling GPU cost per million output tokens. Worker, vLLM, Checkpointing, and Gateway cards summarize live state and activity across the selected range.
 - Added **Settings → Inference** for the context window and Codex auto-compaction. Automatic KV cache sizing defaults to a 262,144-token window and compaction at 229,376 tokens.
+- Report prompts that exceed vLLM’s context window as `context_length_exceeded` so Codex can recognize the limit and handle compaction.
 
 ## v0.1.1
 

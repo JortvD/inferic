@@ -45,6 +45,7 @@ impl Events {
     }
 }
 const DEADLINE: Duration = Duration::from_secs(600);
+const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 pub async fn models(
     State(app): State<Shared>,
@@ -482,12 +483,21 @@ async fn run(
         Err(_) => "Failed",
     };
     if let Err(message) = result {
+        // The worker forwards vLLM validation errors as text on the control
+        // connection, including workers running v0.1.1.
+        let code = if message.starts_with(
+            "vLLM returned HTTP 400 Bad Request: This model's maximum context length is ",
+        ) {
+            CONTEXT_LENGTH_EXCEEDED
+        } else {
+            "inferic_inference_failed"
+        };
         let error = json!({
             "type": "response.failed",
             "response": {
                 "id": response_id(id),
                 "status": "failed",
-                "error": { "code": "inferic_inference_failed", "message": message }
+                "error": { "code": code, "message": message }
             }
         });
         if let Ok(Some(queued)) =
@@ -841,7 +851,7 @@ fn label_context_exhaustion(event: &mut Value, output_limit: Option<u64>, contex
     response.insert(
         "error".into(),
         json!({
-            "code": "context_length_exceeded",
+            "code": CONTEXT_LENGTH_EXCEEDED,
             "message": "Inferic exhausted the model context window. Compact the conversation or reduce the input before continuing."
         }),
     );

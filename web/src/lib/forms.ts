@@ -1,0 +1,13 @@
+export function formText(form: FormData, name: string) {
+  const value = form.get(name);
+  return typeof value === "string" ? value : "";
+}
+
+export function formQuery(form: FormData, names: readonly string[]) {
+  const query = new URLSearchParams();
+  for (const name of names) {
+    const value = formText(form, name).trim();
+    if (value) query.set(name, value);
+  }
+  return query;
+}

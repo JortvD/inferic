@@ -1,0 +1,53 @@
+import { Card } from "@/components/Card";
+import { Field } from "@/components/Field";
+import { Input } from "@/components/Input";
+import { Notice } from "@/components/Notice";
+import { SettingsForm } from "@/components/SettingsForm";
+import { muted } from "@/components/styles";
+import { rates } from "@/features/costs/types";
+import { useCosts } from "@/features/costs/useCosts";
+import { formText } from "@/lib/forms";
+
+export default function CostRates() {
+  const { report, error } = useCosts(1);
+  const configured = report?.rates;
+  if (!configured)
+    return (
+      <Card id="cost-rates" title="Cloud cost rates" titleId="cost-rates-title">
+        {error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Loading cloud cost rates…</p>}
+      </Card>
+    );
+  return (
+    <SettingsForm
+      id="cost-rates"
+      title="Cloud cost rates"
+      endpoint="/api/costs/rates"
+      warning={error}
+      version={JSON.stringify(configured)}
+      description="Enter rates in USD per unit. Leave unknown rates blank and enter zero for free usage."
+      payload={(values) =>
+        Object.fromEntries(
+          rates.map(([id]) => {
+            const value = formText(values, id);
+            return [id, value === "" ? null : Math.round(Number(value) * 1_000_000)];
+          }),
+        )
+      }
+    >
+      <div className="grid gap-4 sm:grid-cols-2">
+        {rates.map(([id, label]) => (
+          <Field label={label} key={id}>
+            <Input
+              name={id}
+              type="number"
+              step="0.000001"
+              min="0"
+              max="4294.967295"
+              defaultValue={configured[id] == null ? "" : configured[id] / 1_000_000}
+            />
+          </Field>
+        ))}
+      </div>
+    </SettingsForm>
+  );
+}

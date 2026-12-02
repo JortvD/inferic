@@ -719,9 +719,8 @@ async fn run_gpu(
     let mut allocated = false;
     let mut reconnect_deadline = None;
     let mut reconnect_attempt = 0;
-    let mut ready = false;
     let mut boot_completed = false;
-    let mut idle_since = Instant::now();
+    let mut idle_since = None;
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let id = request.id;
@@ -740,10 +739,9 @@ async fn run_gpu(
                         return Err(anyhow!("worker did not become ready"));
                     }
                     allocated = true;
-                    ready = true;
                     boot_completed = true;
                     reconnect_deadline = None;
-                    idle_since = Instant::now();
+                    idle_since = Some(Instant::now());
                     record_spot(app.store.worker_ready(request.id, began.elapsed().as_millis() as u64));
                     app.ready.send_replace(Some(worker));
                     state(app, "ready", None);
@@ -759,7 +757,7 @@ async fn run_gpu(
                 }
                 Some(SlotEvent::Failed(error)) => return Err(anyhow!(error)),
                 Some(SlotEvent::EngineRecovering) => {
-                    ready = false;
+                    idle_since = None;
                     reconnect_deadline = None;
                     state(app, "engine_recovering", Some("Restarting the inference engine on the current VM".into()));
                 }
@@ -770,12 +768,12 @@ async fn run_gpu(
                             true
                         } else { false }
                     });
-                    ready = false;
+                    idle_since = None;
                     reconnect_deadline = Some(Instant::now() + Duration::from_secs(inferic_protocol::control::ACTIVE_GRACE_SECS));
                     state(app, "reconnecting", Some(reason));
                 }
                 Some(SlotEvent::StartupDetached(reason)) => {
-                    ready = false;
+                    idle_since = None;
                     reconnect_deadline = Some(Instant::now() + STARTUP_RECONNECT_GRACE);
                     reconnect_attempt += 1;
                     record_spot(app.store.worker_phase(request.id, WorkerPhase {
@@ -849,21 +847,22 @@ async fn run_gpu(
             })));
         }
         let reservation = app.benchmark.lock().unwrap();
-        if let Some(released) = reservation.idle_since {
-            idle_since = idle_since.max(released);
-        }
         let demand = app.demand.load(Ordering::Acquire);
         let reason = if demand == 0 && app.paused.load(Ordering::Acquire) {
             Some("Worker released after gateway pause")
-        } else if demand > 0 || reservation.current.is_some() || app.scheduled_worker() {
-            idle_since = Instant::now();
-            None
+        } else if let Some(since) = &mut idle_since {
+            if demand > 0 || reservation.current.is_some() || app.scheduled_worker() {
+                *since = Instant::now();
+                None
+            } else {
+                let last_active = reservation
+                    .idle_since
+                    .map_or(*since, |released| (*since).max(released));
+                let limit = Duration::from_secs(*app.idle_secs.lock().unwrap());
+                (last_active.elapsed() >= limit).then_some("Worker reached the idle timeout")
+            }
         } else {
-            idle_stop_reason(
-                ready,
-                idle_since.elapsed(),
-                Duration::from_secs(*app.idle_secs.lock().unwrap()),
-            )
+            None
         };
         if let Some(reason) = reason {
             if let Some(worker) = app.ready.borrow().as_ref() {
@@ -871,16 +870,6 @@ async fn run_gpu(
             }
             return Ok(reason);
         }
-    }
-}
-
-fn idle_stop_reason(ready: bool, idle: Duration, limit: Duration) -> Option<&'static str> {
-    if !ready && idle >= STARTUP_RECONNECT_GRACE {
-        Some("No inference requests arrived during the 60-second startup reconnect window")
-    } else if ready && idle >= limit {
-        Some("Worker reached the idle timeout")
-    } else {
-        None
     }
 }
 
@@ -1430,17 +1419,45 @@ pub(crate) mod tests {
         assert!(!worker.register(Uuid::new_v4(), frames));
     }
 
-    #[test]
-    fn starting_worker_survives_a_short_client_disconnect() {
-        let idle_limit = Duration::from_secs(10);
-        assert_eq!(
-            idle_stop_reason(false, Duration::from_secs(18), idle_limit),
-            None
+    #[tokio::test(start_paused = true)]
+    async fn worker_idle_timeout_starts_when_the_worker_is_ready() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        *app.idle_secs.lock().unwrap() = 35;
+        app.demand.store(1, Ordering::Release);
+        let request = instance_request();
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let (reports, mut events) = mpsc::unbounded_channel();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(request.id, commands));
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        tokio::pin!(run);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), &mut run)
+                .await
+                .is_err()
         );
-        assert!(idle_stop_reason(false, STARTUP_RECONNECT_GRACE, idle_limit).is_some());
+        app.demand.store(0, Ordering::Release);
+        app.wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(90), &mut run)
+                .await
+                .is_err()
+        );
+
+        reports.send(SlotEvent::Connected(worker)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(34), &mut run)
+                .await
+                .is_err()
+        );
         assert_eq!(
-            idle_stop_reason(true, idle_limit, idle_limit),
-            Some("Worker reached the idle timeout")
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .unwrap()
+                .unwrap(),
+            "Worker reached the idle timeout"
         );
     }
 }

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Made the spot GPU allocation timeout configurable under **Settings → Worker**, with a default of 120 seconds.
+- Started the configured worker idle timeout once the worker is ready to serve inference. The default is 15 minutes.
 - Added Qwen compatibility for more Codex reasoning effort values. Inferic maps `minimal` to `low` and both `high` and `max` to `xhigh`.
 - Sent inference failures as `response.failed` events so Codex can display the underlying error. Included validation details from vLLM client errors when available.
 - Distinguished context exhaustion from an explicit output limit and moved Codex auto-compaction earlier to leave more room for generation.

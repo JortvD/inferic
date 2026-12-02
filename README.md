@@ -82,6 +82,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
 | Set price and placement rules | **Settings → Worker** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
+| Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
 | Improve cost estimates | **Settings → Worker → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a named key, see its usage and estimated cost, or revoke it |
 

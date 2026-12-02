@@ -15,7 +15,7 @@ export function codexCommand(gateway: string, key: string) {
     '    -c \'model_provider="inferic"\' \\',
     `    -c ${shellQuote(provider)} \\`,
     '    -c "model_catalog_json=\\"$inferic_catalog\\"" \\',
-    '    -c model_context_window=65536 -c model_auto_compact_token_limit=49152 \\',
+    '    -c model_context_window=65536 -c model_auto_compact_token_limit=32768 \\',
     '    -c \'web_search="disabled"\' -c features.apps=false \\',
     '    -c features.image_generation=false -c features.in_app_browser=false',
     ")",

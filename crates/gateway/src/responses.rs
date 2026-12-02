@@ -534,6 +534,7 @@ async fn stream(
     let mut local_retry_used = false;
     let mut engine_recovery = false;
     let mut journal = Journal::new(id, &app.metrics);
+    let output_limit = request["max_output_tokens"].as_u64();
     let mut request = Some(Arc::new(request));
     loop {
         app.store
@@ -646,6 +647,9 @@ async fn stream(
                         }
                         false
                     });
+                    for event in &mut events {
+                        label_context_exhaustion(event, output_limit);
+                    }
                     journal.normalize(&mut events);
                     (events, tokens, received)
                 }
@@ -797,6 +801,39 @@ async fn stream(
             });
         }
     }
+}
+
+fn label_context_exhaustion(event: &mut Value, output_limit: Option<u64>) {
+    if event["type"] != "response.incomplete"
+        || event["response"]["incomplete_details"]["reason"] != "max_output_tokens"
+    {
+        return;
+    }
+
+    let usage = &event["response"]["usage"];
+    let (Some(input), Some(output)) = (
+        usage["input_tokens"].as_u64(),
+        usage["output_tokens"].as_u64(),
+    ) else {
+        return;
+    };
+    if input.saturating_add(output) < u64::from(CONTEXT_LIMIT)
+        || output_limit.is_some_and(|limit| output >= limit)
+    {
+        return;
+    }
+
+    event["type"] = json!("response.failed");
+    let response = event["response"].as_object_mut().unwrap();
+    response.remove("incomplete_details");
+    response.insert("status".into(), json!("failed"));
+    response.insert(
+        "error".into(),
+        json!({
+            "code": "context_length_exceeded",
+            "message": "Inferic exhausted the model context window. Compact the conversation or reduce the input before continuing."
+        }),
+    );
 }
 
 fn terminal_kind(event: &Value) -> Option<&'static str> {

@@ -5,6 +5,7 @@
 - Made the spot GPU allocation timeout configurable under **Settings → Worker**, with a default of 120 seconds.
 - Added Qwen compatibility for more Codex reasoning effort values. Inferic maps `minimal` to `low` and both `high` and `max` to `xhigh`.
 - Sent inference failures as `response.failed` events so Codex can display the underlying error. Included validation details from vLLM client errors when available.
+- Distinguished context exhaustion from an explicit output limit and moved Codex auto-compaction earlier to leave more room for generation.
 - Documented how to update an existing Docker Compose installation and how to configure HTTPS forwarding with a reverse proxy.
 
 ## v0.1.0

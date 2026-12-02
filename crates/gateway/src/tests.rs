@@ -174,6 +174,70 @@ async fn responses_translate_codex_effort_for_qwen() {
 }
 
 #[tokio::test]
+async fn context_exhaustion_is_distinct_from_an_output_limit() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let router = public_router(app);
+    for (limit, input, expected) in [
+        (None, 65_000, "response.failed"),
+        (Some(1_000), 65_000, "response.failed"),
+        (Some(536), 65_000, "response.incomplete"),
+        (None, 1_000, "response.incomplete"),
+    ] {
+        let body = json!({
+            "model": "inferic",
+            "stream": true,
+            "input": "say hello",
+            "max_output_tokens": limit
+        });
+        let (parts, _) = request().into_parts();
+        let response = router
+            .clone()
+            .oneshot(Request::from_parts(parts, Body::from(body.to_string())))
+            .await
+            .unwrap();
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected inference");
+        };
+        frame(
+            &worker,
+            id,
+            0,
+            None,
+            vec![json!({
+                "type": "response.incomplete",
+                "response": {
+                    "id": "fixture",
+                    "status": "incomplete",
+                    "incomplete_details": {"reason": "max_output_tokens"},
+                    "usage": {"input_tokens": input, "output_tokens": 536}
+                }
+            })],
+        )
+        .await;
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        let events = sse_data(&body);
+        assert_eq!(events[0]["type"], expected);
+        assert_eq!(
+            events[0]["response"]["id"],
+            store::timelines::response_id(id)
+        );
+        if expected == "response.failed" {
+            assert_eq!(events[0]["response"]["status"], "failed");
+            assert_eq!(
+                events[0]["response"]["error"]["code"],
+                "context_length_exceeded"
+            );
+        }
+        assert!(matches!(
+            receive(&mut commands).await,
+            Command::Completed { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn request_retries_same_worker_when_transport_detaches_before_dispatch() {
     let dir = TestDir::new();
     let app = app(&dir);

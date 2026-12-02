@@ -1,7 +1,7 @@
 model = "inferic"
 model_provider = "inferic"
 model_context_window = 65536
-model_auto_compact_token_limit = 49152
+model_auto_compact_token_limit = 32768
 # Change this to the absolute path of the installed catalog.
 model_catalog_json = "/absolute/path/to/inferic.models.json"
 web_search = "disabled"

@@ -122,12 +122,11 @@ impl Schedule {
         let mut date = today.yesterday().unwrap_or(today);
         let mut next = None;
         for _ in 0..=8 {
-            if let Some((start, end)) = self.window(date)
-                && end > now
-            {
-                if start <= now {
+            if let Some((start, end)) = self.window(date).filter(|(_, end)| *end > now) {
+                // A timezone change can make consecutive overnight windows overlap.
+                if start <= now || next.is_some_and(|close| start <= close) {
                     status.active = true;
-                    next = Some(end);
+                    next = Some(next.map_or(end, |close| end.max(close)));
                 } else {
                     next.get_or_insert(start);
                     break;
@@ -188,5 +187,29 @@ mod tests {
                 .status("2026-04-04T02:00:00Z".parse().unwrap())
                 .active
         );
+    }
+
+    #[test]
+    fn overlapping_overnight_windows_have_one_close_across_the_repeated_hour() {
+        let schedule = ScheduleSettings {
+            enabled: true,
+            weekdays: vec![6, 7],
+            start: "02:45".into(),
+            end: "02:30".into(),
+            ..Default::default()
+        }
+        .build()
+        .unwrap();
+        let close: Timestamp = "2026-10-26T01:30:00Z".parse().unwrap();
+        for now in [
+            "2026-10-25T00:30:00Z",
+            "2026-10-25T00:45:00Z",
+            "2026-10-25T01:30:00Z",
+        ] {
+            let status = schedule.status(now.parse().unwrap());
+            assert!(status.active, "{now}");
+            assert_eq!(status.next_change_ms, Some(close.as_millisecond()), "{now}");
+        }
+        assert!(!schedule.status(close).active);
     }
 }

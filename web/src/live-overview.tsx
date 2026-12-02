@@ -35,8 +35,9 @@ interface Sample {
   worker: WorkerResources | null;
 }
 
-type ChartPoint = Pick<Sample, "timestamp_ms" | "output_tokens_per_second" | "prefill_tokens_per_second" | "live_requests" | "dispatched_requests">
-  & Partial<WorkerResources>;
+type ChartPoint = { timestamp_ms: number } &
+  Partial<Pick<Sample, "output_tokens_per_second" | "prefill_tokens_per_second" | "live_requests" | "dispatched_requests"> & WorkerResources>;
+type ResourcePoint = { timestamp_ms: number } & WorkerResources;
 type Series = { key: Exclude<keyof ChartPoint, "timestamp_ms">; label: string; color: string };
 
 const throughput: Series = { key: "output_tokens_per_second", label: "Output", color: "#274ecc" };
@@ -50,6 +51,8 @@ const gpu: Series = { key: "gpu_percent", label: "GPU", color: "#087552" };
 const ram: Series = { key: "ram_used_bytes", label: "RAM used", color: "#0369a1" };
 const vram: Series = { key: "vram_used_bytes", label: "VRAM used", color: "#7e22ce" };
 const ranges = [1, 5, 15] as const;
+const historyDate = new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+const historyTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
 const secondsTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const minuteTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
 const rate = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
@@ -100,7 +103,7 @@ function useMetrics() {
   return { samples, error };
 }
 
-function MetricChart({ title, unit, description, samples, series, format, formatAxis, maximum, capacity, empty = "Collecting samples…", discrete = false, step = false }: {
+function MetricChart({ title, unit, description, samples, series, format, formatAxis, maximum, capacity, empty = "Collecting samples…", discrete = false, step = false, historical = false }: {
   title: string;
   unit?: string;
   description: string;
@@ -113,14 +116,18 @@ function MetricChart({ title, unit, description, samples, series, format, format
   empty?: string;
   discrete?: boolean;
   step?: boolean;
+  historical?: boolean;
 }) {
   const id = useId();
   const latest = samples.at(-1);
   const value = latest?.[series[0].key];
-  const hasGraph = samples.filter(sample => typeof sample[series[0].key] === "number").length >= 2;
-  const first = samples[0]?.timestamp_ms ?? 0;
-  const last = latest?.timestamp_ms ?? first;
-  const time = last - first < 120_000 ? secondsTime : minuteTime;
+  const count = samples.filter(sample => typeof sample[series[0].key] === "number").length;
+  const hasGraph = count >= (historical ? 1 : 2);
+  const started = samples[0]?.timestamp_ms ?? 0;
+  const ended = latest?.timestamp_ms ?? started;
+  const first = started === ended ? started - 1000 : started;
+  const last = started === ended ? ended + 1000 : ended;
+  const time = last - first < 120_000 ? secondsTime : last - first < 86_400_000 ? minuteTime : historyDate;
   const ticks = last - first < 8_000 ? [first, last] : [first, Math.round((first + last) / 2), last];
 
   return <Card title={title} titleId={id}>
@@ -148,11 +155,11 @@ function MetricChart({ title, unit, description, samples, series, format, format
               tick={{ fill: "#475569", fontSize: 10 }} tickMargin={8} minTickGap={9} />
             <YAxis width={56} tickCount={4} allowDecimals={!discrete} domain={[0, maximum ?? (max => Math.max(1, max))]}
               tickFormatter={formatAxis} tick={{ fill: "#475569", fontSize: 10 }} tickLine={false} axisLine={false} />
-            <Tooltip labelFormatter={value => secondsTime.format(Number(value))}
+            <Tooltip labelFormatter={value => (historical ? historyTime : secondsTime).format(Number(value))}
               formatter={(value, name) => [format(Number(value)) + (unit === "%" ? "%" : unit ? " " + unit : ""), name]}
               contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: "#e2e8f0" }} />
             {series.map(({ key, label, color }, index) => <Area key={key} dataKey={key} name={label} type={step ? "stepAfter" : "linear"}
-              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={false} connectNulls={false}
+              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={historical && count === 1 ? { r: 3 } : false} connectNulls={false}
               strokeDasharray={index === 0 ? undefined : "4 3"} isAnimationActive={false} />)}
           </AreaChart>
         </ResponsiveContainer>}
@@ -168,11 +175,13 @@ function useRange() {
   return { visible, error, last, minutes, setMinutes };
 }
 
-function TimeRange({ minutes, setMinutes }: Pick<ReturnType<typeof useRange>, "minutes" | "setMinutes">) {
+function TimeRange<T extends number | "all">({ minutes, setMinutes, options }: {
+  minutes: T; setMinutes: (range: T) => void; options: readonly T[];
+}) {
   return <div role="group" aria-label="Chart time range" className="flex gap-1 rounded-lg border border-slate-200 bg-white p-1">
-    {ranges.map(range => <Button key={range} variant="plain" aria-pressed={minutes === range}
+    {options.map(range => <Button key={range} variant="plain" aria-pressed={minutes === range}
       className="min-h-7 px-2 py-0.5 text-xs aria-pressed:bg-blue-100" onClick={() => setMinutes(range)}>
-      {range}m
+      {range === "all" ? "All" : range + "m"}
     </Button>)}
   </div>;
 }
@@ -241,7 +250,7 @@ export default function LiveOverview({ summary, state }: { summary: ReactNode; s
   return <>
     <section aria-labelledby="live-overview" className="space-y-4">
       <Card title="Live overview" titleId="live-overview" action={<div className="flex flex-wrap items-center gap-2">
-        {state}<TimeRange minutes={minutes} setMinutes={setMinutes} />
+        {state}<TimeRange minutes={minutes} setMinutes={setMinutes} options={ranges} />
       </div>}>
         {summary}
         {last !== undefined && <p className="mt-3 text-xs text-slate-600">Last sample at {secondsTime.format(last)}</p>}
@@ -262,36 +271,82 @@ export default function LiveOverview({ summary, state }: { summary: ReactNode; s
   </>;
 }
 
-export function WorkerResourcesCharts({ workerId }: { workerId: string }) {
-  const { visible, error, minutes, setMinutes } = useRange();
-  const hardware = visible.map(sample => ({
-    ...sample, ...(sample.worker_id === workerId ? sample.worker : null),
-  }));
-  const latest = visible.at(-1);
-  const latestWorker = latest?.worker_id === workerId ? latest.worker : null;
+const workerRanges = [...ranges, "all"] as const;
+
+export function WorkerResourcesCharts({ workerId, active }: { workerId: string; active: boolean }) {
+  const [pickedRange, setRange] = useState<(typeof workerRanges)[number]>();
+  const minutes = pickedRange ?? (active ? 5 : "all");
+  const [result, setResult] = useState<{ worker: string; minutes: typeof minutes; samples: ResourcePoint[]; error: string }>();
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const range = minutes === "all" ? "" : "?minutes=" + minutes;
+    let pending = false;
+    async function refresh() {
+      if (pending) return;
+      pending = true;
+      try {
+        const response = await apiFetch("/api/workers/" + encodeURIComponent(workerId) + "/resources" + range,
+          { signal: controller.signal });
+        if (!response.ok) throw new Error("Could not load worker telemetry (HTTP " + response.status + ").");
+        const samples: ResourcePoint[] = await response.json();
+        if (!controller.signal.aborted) setResult({ worker: workerId, minutes, samples, error: "" });
+      } catch (error) {
+        if (!controller.signal.aborted) setResult(previous => ({
+          worker: workerId, minutes, error: errorMessage(error),
+          samples: previous?.worker === workerId && previous.minutes === minutes ? previous.samples : [],
+        }));
+      } finally {
+        pending = false;
+      }
+    }
+    void refresh();
+    const interval = active ? window.setInterval(refresh, 5_000) : undefined;
+    return () => { controller.abort(); window.clearInterval(interval); };
+  }, [workerId, active, minutes]);
+
+  const current = result?.worker === workerId && result.minutes === minutes ? result : undefined;
+  const samples = current?.samples ?? [];
+  const latest = samples.at(-1);
+  const span = (latest?.timestamp_ms ?? 0) - (samples[0]?.timestamp_ms ?? 0);
+  const gap = Math.max(12_000, span / 200);
+  const hardware: ChartPoint[] = [];
+  for (const sample of samples) {
+    const previous = hardware.at(-1);
+    if (previous && sample.timestamp_ms - previous.timestamp_ms > gap) {
+      hardware.push({ timestamp_ms: Math.round((sample.timestamp_ms + previous.timestamp_ms) / 2) });
+    }
+    hardware.push(sample);
+  }
+
   const memoryAxis = (key: "ram_total_bytes" | "vram_total_bytes") => {
     const unit = byteUnit(hardware.reduce((max, point) => Math.max(max, point[key] ?? 0), 0));
     return (value: number) => formatBytes(value, unit, " ");
   };
   const percentAxis = (value: number) => rate.format(value) + "%";
-  const empty = latestWorker ? "Waiting for more worker samples…" : "Worker telemetry is unavailable.";
+  const empty = !current ? "Loading worker telemetry…" :
+    current.error && !samples.length ? "Worker telemetry could not be loaded." :
+    samples.length ? "No samples for this metric." : active ? "Waiting for worker telemetry…" : "No telemetry was saved for this worker.";
   return <section aria-labelledby="worker-resources" className="space-y-3">
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 id="worker-resources" className="text-lg font-semibold tracking-tight text-slate-950">Worker resources</h2>
-      <TimeRange minutes={minutes} setMinutes={setMinutes} />
+      <div>
+        <h2 id="worker-resources" className="text-lg font-semibold tracking-tight text-slate-950">Worker resources</h2>
+        {latest && <p className="text-xs text-slate-600">Last sample {historyTime.format(latest.timestamp_ms)}</p>}
+      </div>
+      <TimeRange minutes={minutes} setMinutes={setRange} options={workerRanges} />
     </div>
-    {error && <Notice tone="warning">{error}{visible.length > 0 && " Showing the last available samples."}</Notice>}
+    {current?.error && <Notice tone="warning">{current.error}{samples.length > 0 && " Showing the last available samples."}</Notice>}
     <div className="grid items-stretch gap-4 sm:grid-cols-2">
       <MetricChart title="CPU utilization" unit="%" description="Busy CPU time across the worker VM."
-        samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} />
+        samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} historical />
       <MetricChart title="GPU utilization" unit="%" description="Time the GPU spends executing work."
-        samples={hardware} series={[gpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} />
+        samples={hardware} series={[gpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} historical />
       <MetricChart title="RAM usage" description="Memory in use on the worker VM."
         samples={hardware} series={[ram]} format={formatBytes} formatAxis={memoryAxis("ram_total_bytes")}
-        capacity={latestWorker?.ram_total_bytes} empty={empty} />
+        capacity={latest?.ram_total_bytes} empty={empty} historical />
       <MetricChart title="VRAM usage" description="Device memory used by the GPU."
         samples={hardware} series={[vram]} format={formatBytes} formatAxis={memoryAxis("vram_total_bytes")}
-        capacity={latestWorker?.vram_total_bytes} empty={empty} />
+        capacity={latest?.vram_total_bytes} empty={empty} historical />
     </div>
   </section>;
 }

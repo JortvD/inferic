@@ -157,20 +157,15 @@ export function WorkerHistory() {
 
   return <Page>
     <PageHeading title="Workers" />
-    {current && <>
-      <Card title="Current worker" titleId="current-worker-title" action={<WorkerStatus state={current.state} />}>
-        <Facts rows={[
-          ["Worker", <a className={link} href={`/workers/${current.id}`}>{current.id.slice(0, 8)}</a>],
-          ["GPU", current.offer.gpu || current.offer.platform],
-          ["Region", current.offer.region],
-          ["Launch quote", formatPrice(current.offer.gpu_hour_microusd) + " / GPU hr"],
-          ["Started", timestamp(current.started_at)],
-        ]} />
-      </Card>
-      <Suspense fallback={<p className={muted}>Loading worker resources…</p>}>
-        <WorkerResourcesCharts workerId={current.id} />
-      </Suspense>
-    </>}
+    {current && <Card title="Current worker" titleId="current-worker-title" action={<WorkerStatus state={current.state} />}>
+      <Facts rows={[
+        ["Worker", <a className={link} href={`/workers/${current.id}`}>{current.id.slice(0, 8)}</a>],
+        ["GPU", current.offer.gpu || current.offer.platform],
+        ["Region", current.offer.region],
+        ["Launch quote", formatPrice(current.offer.gpu_hour_microusd) + " / GPU hr"],
+        ["Started", timestamp(current.started_at)],
+      ]} />
+    </Card>}
     {data && !current && <Card title="Current worker"><p className={muted}>No inference worker is active.</p></Card>}
     <Card title="Worker history" titleId="worker-history-title">
       {history}
@@ -341,10 +336,10 @@ export function WorkerDetails({ id }: { id: string }) {
         description={<>{worker.offer.region} · <code>{worker.id.slice(0, 8)}</code></>}
         action={<WorkerStatus state={worker.state} />} />
       {worker.outcome && <WorkerOutcome data={data} />}
-      {["allocating", "booting", "ready", "draining"].includes(worker.state) &&
-        <Suspense fallback={<p className={muted}>Loading worker resources…</p>}>
-          <WorkerResourcesCharts workerId={worker.id} />
-        </Suspense>}
+      <Suspense fallback={<p className={muted}>Loading worker resources…</p>}>
+        <WorkerResourcesCharts workerId={worker.id}
+          active={["allocating", "booting", "ready", "draining", "releasing"].includes(worker.state)} />
+      </Suspense>
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-5">
         <div className="min-w-0 space-y-4">
           <WorkerTimeline phases={data.phases ?? []} />

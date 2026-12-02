@@ -353,6 +353,7 @@ mod tests {
             revision: String::new(),
             context: 65536,
             capacity: Default::default(),
+            handoff: Default::default(),
             bootstrap: None,
         }
     }

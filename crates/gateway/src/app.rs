@@ -6,7 +6,7 @@ use crate::{
 };
 use inferic_artifacts::Manifest;
 use inferic_installer::Installation;
-use inferic_protocol::{StageStep, StageTransfer};
+use inferic_protocol::{HandoffSettings, StageStep, StageTransfer};
 use inferic_provider::{Inventory, OfferExclusion};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -45,6 +45,7 @@ pub(crate) struct App {
     pub(crate) staging_requested: AtomicBool,
     pub(crate) idle_secs: Mutex<u64>,
     pub(crate) allocation_timeout_secs: Mutex<u64>,
+    pub(crate) handoff: Mutex<HandoffSettings>,
     pub(crate) warm_schedule: Mutex<crate::warm_schedule::Schedule>,
     pub(crate) status: Mutex<Dashboard>,
 }

@@ -6,6 +6,8 @@
 - Redesigned the admin homepage with nine charts for user experience, GPU work, and operational risk, including first useful output, per-request decode speed, prefix cache hits, checkpoint lag, and rolling GPU cost per million output tokens. Worker, vLLM, Checkpointing, and Gateway cards summarize live state and activity across the selected range.
 - Added **Settings → Inference** for the context window and Codex auto-compaction. Automatic KV cache sizing defaults to a 262,144-token window and compaction at 229,376 tokens.
 - Report prompts that exceed vLLM’s context window as `context_length_exceeded` so Codex can recognize the limit and handle compaction.
+- Added **Settings → Worker → Shutdown handoff** for drain time, GPU export time, upload concurrency, and checkpoint staging cache size. New workers default to 25 seconds to drain and 30 seconds to export.
+- Preserve recurrent cache state near the end of prefill, stage cache blocks in RAM when available, and upload newly discovered blocks concurrently while export continues.
 
 ## v0.1.1
 

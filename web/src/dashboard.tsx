@@ -94,6 +94,13 @@ export interface SpotPenaltySettings {
   hours: number;
 }
 
+export interface HandoffSettings {
+  drain_seconds: number;
+  export_seconds: number;
+  upload_concurrency: number;
+  staging_cache_gib: number;
+}
+
 export interface Status {
   schedule: WarmSchedule;
   schedule_status: { active: boolean; next_change_ms: number | null };
@@ -117,6 +124,7 @@ export interface Status {
   requests: number;
   idle_seconds: number;
   allocation_timeout_seconds: number;
+  handoff: HandoffSettings;
   inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };
   inference_limits: InferenceLimits;
   capacity: CapacitySettings;

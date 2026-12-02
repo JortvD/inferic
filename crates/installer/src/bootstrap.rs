@@ -1,7 +1,7 @@
 use anyhow::Result;
 use inferic_artifacts::{IMAGE, MODEL, RELEASE, REVISION};
 use inferic_protocol::{
-    BootstrapObject, WORKER_CONFIG_PATH, WorkerCapacity, WorkerConfig, WorkerMode,
+    BootstrapObject, HandoffSettings, WORKER_CONFIG_PATH, WorkerCapacity, WorkerConfig, WorkerMode,
 };
 use uuid::Uuid;
 
@@ -10,6 +10,10 @@ pub struct Bootstrap {
     pub(crate) artifacts: BootstrapObject,
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The bootstrap captures the worker's launch settings."
+)]
 pub fn user_data(
     origin: &str,
     id: Uuid,
@@ -17,6 +21,7 @@ pub fn user_data(
     mode: WorkerMode,
     capacity: WorkerCapacity,
     context: u32,
+    handoff: HandoffSettings,
     early: Option<Bootstrap>,
 ) -> Result<String> {
     let (binary, artifacts) = match early {
@@ -34,8 +39,10 @@ pub fn user_data(
         revision: REVISION.into(),
         context,
         capacity,
+        handoff,
         bootstrap: artifacts,
     };
+    let stop_timeout = HandoffSettings::SERVICE_TIMEOUT_SECONDS;
     let header = shell_quote(&format!("Authorization: Bearer {token}"));
     let binary_url = shell_quote(&format!("{origin}/worker/{id}/files/inferic"));
     let fallback = format!(
@@ -83,7 +90,7 @@ Type=exec
 ExecStart=/opt/inferic/inferic
 ExecStopPost=/opt/inferic/worker-stopped
 KillMode=mixed
-TimeoutStopSec=55
+TimeoutStopSec={stop_timeout}
 INFERIC_SERVICE
 systemctl daemon-reload
 systemctl start --no-block inferic-worker.service
@@ -114,6 +121,7 @@ mod tests {
             WorkerMode::Stage,
             WorkerCapacity::default(),
             MAX_CONTEXT_WINDOW,
+            HandoffSettings::default(),
             None,
         )
         .unwrap();
@@ -135,6 +143,12 @@ mod tests {
         let decoded: WorkerConfig = serde_json::from_str(config).unwrap();
         assert!(decoded.mode == WorkerMode::Stage);
         assert_eq!(decoded.context, MAX_CONTEXT_WINDOW);
+        assert_eq!(decoded.handoff, HandoffSettings::default());
+        assert!(script.contains("TimeoutStopSec=59"));
+        let mut legacy: serde_json::Value = serde_json::from_str(config).unwrap();
+        legacy.as_object_mut().unwrap().remove("handoff");
+        let legacy: WorkerConfig = serde_json::from_value(legacy).unwrap();
+        assert_eq!(legacy.handoff, HandoffSettings::default());
         assert_eq!(decoded.release, RELEASE);
     }
 }

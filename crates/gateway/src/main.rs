@@ -79,6 +79,9 @@ async fn main() -> Result<()> {
     let allocation_timeout_secs = store
         .get(runtime::ALLOCATION_TIMEOUT_SETTING)?
         .unwrap_or(runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS);
+    let handoff: inferic_protocol::HandoffSettings =
+        store.get(runtime::HANDOFF_SETTING)?.unwrap_or_default();
+    handoff.validate().map_err(anyhow::Error::msg)?;
     let paused = store.get("paused")?.unwrap_or(false);
     let manifest = store::cached_manifest(&store)?;
     let staging = if manifest.is_some() {
@@ -113,6 +116,7 @@ async fn main() -> Result<()> {
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
         allocation_timeout_secs: Mutex::new(allocation_timeout_secs),
+        handoff: Mutex::new(handoff),
         warm_schedule: Mutex::new(warm_schedule),
         status: Mutex::new(Dashboard {
             staging,

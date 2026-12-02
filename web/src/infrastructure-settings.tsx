@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
-import { useStatus, type CapacitySettings, type SpotPenaltySettings, type WarmSchedule } from "./dashboard";
+import { useStatus, type CapacitySettings, type HandoffSettings, type SpotPenaltySettings, type WarmSchedule } from "./dashboard";
 import { CostRates } from "./costs";
 import { NebiusSetup } from "./nebius";
 import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
@@ -153,12 +153,49 @@ export function WorkerSettings() {
         <Button type="submit" disabled={working}>Save GPU scores</Button>
       </form>
     </Card>
+    <HandoffForm settings={status.handoff} working={working} save={settings => void act("/api/worker/handoff", settings)} />
     <WarmScheduleForm schedule={status.schedule} working={working} save={settings => void act("/api/worker/schedule", settings)} />
     <CapacityForm capacity={status.capacity} working={working} save={settings => void act("/api/worker/capacity", settings)} />
     <PlacementSettings configured={status.configured} />
     <SpotPenaltyForm settings={status.spot_penalty} working={working} save={settings => void act("/api/worker/spot-penalty", settings)} />
     <CostRates />
   </>;
+}
+
+function HandoffForm({ settings, working, save }: {
+  settings: HandoffSettings;
+  working: boolean;
+  save: (settings: HandoffSettings) => void;
+}) {
+  return <Card title="Shutdown handoff">
+    <form className="space-y-4" key={JSON.stringify(settings)} onSubmit={event => {
+      event.preventDefault();
+      const fields = new FormData(event.currentTarget);
+      save({
+        drain_seconds: Number(fields.get("drain_seconds")),
+        export_seconds: Number(fields.get("export_seconds")),
+        upload_concurrency: Number(fields.get("upload_concurrency")),
+        staging_cache_gib: Number(fields.get("staging_cache_gib")),
+      });
+    }}>
+      <p className={muted}>Applies to newly launched workers. Drain and export can use up to 55 seconds combined.</p>
+      <div className="grid gap-3 sm:grid-cols-2">
+        <label className="grid gap-1 text-sm text-slate-700">Drain before export (seconds)
+          <Input name="drain_seconds" type="number" min={0} max={54} defaultValue={settings.drain_seconds} required />
+        </label>
+        <label className="grid gap-1 text-sm text-slate-700">GPU export window (seconds)
+          <Input name="export_seconds" type="number" min={1} max={55} defaultValue={settings.export_seconds} required />
+        </label>
+        <label className="grid gap-1 text-sm text-slate-700">Concurrent checkpoint uploads
+          <Input name="upload_concurrency" type="number" min={1} max={64} defaultValue={settings.upload_concurrency} required />
+        </label>
+        <label className="grid gap-1 text-sm text-slate-700">GPU checkpoint staging cache (GiB)
+          <Input name="staging_cache_gib" type="number" min={2} max={16} defaultValue={settings.staging_cache_gib} required />
+        </label>
+      </div>
+      <Button type="submit" disabled={working}>Save handoff settings</Button>
+    </form>
+  </Card>;
 }
 
 function SpotPenaltyForm({ settings, working, save }: {

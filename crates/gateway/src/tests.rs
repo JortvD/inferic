@@ -112,6 +112,7 @@ fn app_with_store(store: store::Store) -> Shared {
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(900),
         allocation_timeout_secs: Mutex::new(crate::runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS),
+        handoff: Mutex::default(),
         warm_schedule: Mutex::new(
             crate::warm_schedule::ScheduleSettings::default()
                 .build()
@@ -3424,6 +3425,79 @@ async fn allocation_timeout_setting_validates_and_persists() {
             .get::<u64>(crate::runtime::ALLOCATION_TIMEOUT_SETTING)
             .unwrap(),
         Some(180)
+    );
+}
+
+#[tokio::test]
+async fn handoff_settings_validate_and_persist() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = admin_router(app.clone());
+    let status = router
+        .clone()
+        .oneshot(Request::get("/api/status").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let data: Value =
+        serde_json::from_slice(&to_bytes(status.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(
+        data["handoff"],
+        json!({"drain_seconds": 25, "export_seconds": 30, "upload_concurrency": 32, "staging_cache_gib": 8})
+    );
+    let updated = protocol::HandoffSettings {
+        drain_seconds: 18,
+        export_seconds: 35,
+        upload_concurrency: 40,
+        staging_cache_gib: 6,
+    };
+    for (settings, status) in [
+        (
+            protocol::HandoffSettings {
+                export_seconds: 0,
+                ..updated
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            protocol::HandoffSettings {
+                drain_seconds: 21,
+                ..updated
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            protocol::HandoffSettings {
+                upload_concurrency: 65,
+                ..updated
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            protocol::HandoffSettings {
+                staging_cache_gib: 1,
+                ..updated
+            },
+            StatusCode::BAD_REQUEST,
+        ),
+        (updated, StatusCode::NO_CONTENT),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/api/worker/handoff")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_string(&settings).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+    }
+    assert_eq!(*app.handoff.lock().unwrap(), updated);
+    let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    assert_eq!(
+        reopened.get(crate::runtime::HANDOFF_SETTING).unwrap(),
+        Some(updated)
     );
 }
 

@@ -82,6 +82,48 @@ impl WorkerCapacity {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HandoffSettings {
+    pub drain_seconds: u64,
+    pub export_seconds: u64,
+    pub upload_concurrency: usize,
+    pub staging_cache_gib: u64,
+}
+
+impl Default for HandoffSettings {
+    fn default() -> Self {
+        Self {
+            drain_seconds: 25,
+            export_seconds: 30,
+            upload_concurrency: 32,
+            staging_cache_gib: 8,
+        }
+    }
+}
+
+impl HandoffSettings {
+    pub const MAX_WORK_SECONDS: u64 = 55;
+    // Leave three seconds to deliver the report and one more before systemd kills the worker.
+    pub const GATEWAY_TIMEOUT_SECONDS: u64 = Self::MAX_WORK_SECONDS + 3;
+    pub const SERVICE_TIMEOUT_SECONDS: u64 = Self::GATEWAY_TIMEOUT_SECONDS + 1;
+
+    pub fn validate(self) -> Result<(), &'static str> {
+        if self.export_seconds == 0
+            || self.drain_seconds.saturating_add(self.export_seconds) > Self::MAX_WORK_SECONDS
+        {
+            return Err("Use at least one second for GPU export and at most 55 seconds total.");
+        }
+        if !(1..=64).contains(&self.upload_concurrency) {
+            return Err("Use between 1 and 64 concurrent GPU checkpoint uploads.");
+        }
+        if !(2..=16).contains(&self.staging_cache_gib) {
+            return Err("Use between 2 and 16 GiB for the GPU checkpoint staging cache.");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 pub struct WorkerConfig {
     pub origin: String,
@@ -95,6 +137,8 @@ pub struct WorkerConfig {
     pub context: u32,
     #[serde(default)]
     pub capacity: WorkerCapacity,
+    #[serde(default)]
+    pub handoff: HandoffSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapObject>,
 }

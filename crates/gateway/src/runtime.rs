@@ -7,7 +7,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, stream};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
-use inferic_protocol::{PhaseStatus, StageStep, WorkerMode, WorkerPhase};
+use inferic_protocol::{HandoffSettings, PhaseStatus, StageStep, WorkerMode, WorkerPhase};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
 use serde_json::json;
 use std::{
@@ -22,6 +22,7 @@ use uuid::Uuid;
 
 const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(60);
 pub(crate) const ALLOCATION_TIMEOUT_SETTING: &str = "allocation_timeout_secs";
+pub(crate) const HANDOFF_SETTING: &str = "worker_handoff";
 pub(crate) const DEFAULT_ALLOCATION_TIMEOUT_SECS: u64 = 120;
 pub(crate) const WORKER_STARTUP_TIMEOUT_SECS: u64 = 540;
 
@@ -406,6 +407,7 @@ async fn open_slot(
         WorkerMode::Infer,
         capacity,
         context,
+        *app.handoff.lock().unwrap(),
         bootstrap,
     )?;
     let trigger = if scheduled {
@@ -530,6 +532,8 @@ async fn begin_handoff(
     record: SlotRecord,
     mut events: mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<()> {
+    let timeout = HandoffSettings::GATEWAY_TIMEOUT_SECONDS;
+    let deadline = Instant::now() + Duration::from_secs(timeout);
     app.ready.send_replace(None);
     app.store.worker_draining(record.id)?;
     // The previous draining worker must be gone before allocating a third VM.
@@ -543,7 +547,7 @@ async fn begin_handoff(
     }
     let app = app.clone();
     tokio::spawn(async move {
-        let handoff = tokio::time::timeout(Duration::from_secs(50), async {
+        let handoff = tokio::time::timeout_at(deadline, async {
             loop {
                 match events.recv().await {
                     Some(SlotEvent::Handoff(true)) => break Ok("GPU checkpoint published"),
@@ -567,7 +571,7 @@ async fn begin_handoff(
                 WorkerEnd::Failed,
             ),
             Err(_) => (
-                "Shutdown handoff timed out after 50 seconds".into(),
+                format!("Shutdown handoff timed out after {timeout} seconds"),
                 WorkerEnd::Failed,
             ),
         };

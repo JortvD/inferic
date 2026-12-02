@@ -59,6 +59,7 @@ async fn main() -> Result<()> {
     }
     tracing::info!(worker_id = %config.id, model = %config.model, "connecting worker to gateway");
     config.capacity.validate().map_err(anyhow::Error::msg)?;
+    config.handoff.validate().map_err(anyhow::Error::msg)?;
     let sequences = config.capacity.max_num_seqs as usize;
     let (reports, mut outgoing) = mpsc::channel::<Report>((sequences * 4).max(128));
     let (commands, incoming) = mpsc::channel::<Command>(sequences.max(16));
@@ -161,7 +162,7 @@ async fn service(
             (manifest, owner)
         }
     };
-    let cache = gpu_checkpoint::prepare(root).await?;
+    let cache = gpu_checkpoint::prepare(root, config.handoff.staging_cache_gib).await?;
     let client = engine_client()?;
     let (engine, weights_to_reclaim) =
         engine::start(config, reports, root, manifest, &client).await?;
@@ -176,7 +177,7 @@ async fn service(
         storage: checkpoint::Storage::new(config, owner, reports.clone())?,
         reports: reports.clone(),
         client,
-        cache: engine.baseline.gpu_checkpoint.then_some(cache),
+        cache: engine.baseline.gpu_checkpoint.then(|| cache.clone()),
         importing: Arc::default(),
         finished: Arc::default(),
     };
@@ -185,7 +186,9 @@ async fn service(
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
     let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
+    let cache_maintenance = gpu_checkpoint::maintain(&cache, config.handoff.staging_cache_gib);
     tokio::pin!(reclaim);
+    tokio::pin!(cache_maintenance);
     let mut reclaim_pending = true;
     let mut restart_used = false;
     loop {
@@ -231,6 +234,7 @@ async fn service(
                 None => return Ok(()),
             },
             _ = inference.finished.notified(), if outgoing.is_some() => continue,
+            _ = &mut cache_maintenance, if outgoing.is_none() && inference.cache.is_some() => unreachable!(),
             Ok(()) = notice.changed(), if outgoing.is_none() => {
                 outgoing = *notice.borrow_and_update();
                 continue;
@@ -248,7 +252,8 @@ async fn service(
             _ = async {
                 if let Some(noticed) = outgoing {
                     if !tasks.0.is_empty() {
-                        tokio::time::sleep_until(noticed + Duration::from_secs(30)).await;
+                        tokio::time::sleep_until(noticed + Duration::from_secs(config.handoff.drain_seconds))
+                            .await;
                     }
                 } else {
                     std::future::pending::<()>().await;
@@ -266,8 +271,12 @@ async fn service(
                     return Ok(());
                 }
                 let inference = inference.clone();
-                let deadline = outgoing.unwrap() + Duration::from_secs(48);
-                export_task = Some(tokio::spawn(async move { inference.export_gpu(deadline).await }));
+                let deadline = outgoing.unwrap()
+                    + Duration::from_secs(config.handoff.drain_seconds + config.handoff.export_seconds);
+                let concurrency = config.handoff.upload_concurrency;
+                export_task = Some(tokio::spawn(async move {
+                    inference.export_gpu(deadline, concurrency).await
+                }));
                 continue;
             }
         };
@@ -696,7 +705,7 @@ impl Inference {
         Ok((prefix, ordinal))
     }
 
-    async fn export_gpu(&self, deadline: Instant) -> Option<GpuCheckpoint> {
+    async fn export_gpu(&self, deadline: Instant, concurrency: usize) -> Option<GpuCheckpoint> {
         let cache = self.cache.as_ref()?;
         let detail =
             "Export available attention and recurrent state to Object Storage before shutdown.";
@@ -708,12 +717,19 @@ impl Inference {
             None,
         )
         .await;
-        match gpu_checkpoint::export(cache, &self.storage, deadline, |progress| {
+        match gpu_checkpoint::export(cache, &self.storage, deadline, concurrency, |progress| {
             phase.progress(Some(detail.into()), Some(progress));
         })
         .await
         {
-            Ok(Some(gpu)) => {
+            Ok(export) => {
+                let Some(gpu) = export.checkpoint else {
+                    phase.skipped(format!(
+                        "The export did not cover both cache groups. Discovered {} blocks, uploaded {} across {} groups, and recorded {} upload failures. The replacement can replay the token prefix.",
+                        export.discovered, export.uploaded, export.groups, export.failed,
+                    )).await;
+                    return None;
+                };
                 let bytes = gpu.files.iter().map(|file| file.object.bytes as u64).sum();
                 phase
                     .done(
@@ -722,10 +738,6 @@ impl Inference {
                     )
                     .await;
                 Some(gpu)
-            }
-            Ok(None) => {
-                phase.skipped("The save window closed before usable blocks from both cache groups were available. The replacement can replay the token prefix.".into()).await;
-                None
             }
             Err(error) => {
                 phase

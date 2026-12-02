@@ -20,6 +20,7 @@ use axum::{
     routing::{get, post},
 };
 use inferic_installer as installer;
+use inferic_protocol::HandoffSettings;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -117,6 +118,7 @@ fn dashboard_routes(app: Shared) -> Router {
         )
         .route("/api/worker/schedule", post(save_warm_schedule))
         .route("/api/worker/capacity", post(save_capacity))
+        .route("/api/worker/handoff", post(save_handoff))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
@@ -391,6 +393,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
         "allocation_timeout_seconds": *app.allocation_timeout_secs.lock().unwrap(),
+        "handoff": *app.handoff.lock().unwrap(),
         "capacity": capacity,
         "inference_settings": inference_settings,
         "inference_limits": inference_limits,
@@ -920,6 +923,23 @@ async fn save_allocation_timeout(
         .put(runtime::ALLOCATION_TIMEOUT_SETTING, &seconds)
         .map_err(internal)?;
     *timeout = seconds;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_handoff(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<HandoffSettings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    settings
+        .validate()
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    let mut handoff = app.handoff.lock().unwrap();
+    app.store
+        .put(runtime::HANDOFF_SETTING, &settings)
+        .map_err(internal)?;
+    *handoff = settings;
     Ok(StatusCode::NO_CONTENT)
 }
 

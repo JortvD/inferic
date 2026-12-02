@@ -5,6 +5,7 @@
 - Show estimated inference costs in dashboard metric tiles and display GPU memory, spot penalties, scores, and hourly prices in compact Offers rows.
 - Add owner filtering, pagination, creation and expiration dates, estimated cost, and single or bulk revocation to Keys. Codex quick-start keys show their creation timestamp in the displayed name.
 - Add filterable, paginated worker history with controls for status, GPU, region, preemption, and start date.
+- Reorganize Settings by operator task, with dedicated GPU placement and Costs pages and save feedback on each editable card.
 - Added a public homepage for signed-out visitors with an interactive explanation of spot GPUs and request recovery and a link to sign in.
 - Redesigned the admin homepage with nine charts for user experience, GPU work, and operational risk, including first useful output, per-request decode speed, prefix cache hits, checkpoint lag, and rolling GPU cost per million output tokens. Worker, vLLM, Checkpointing, and Gateway cards summarize live state and activity across the selected range.
 - Added **Settings → Inference** for the context window and Codex auto-compaction. Automatic KV cache sizing defaults to a 262,144-token window and compaction at 229,376 tokens.

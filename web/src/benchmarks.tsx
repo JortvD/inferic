@@ -3,7 +3,7 @@ import { useEffect, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { apiFetch, errorMessage, post } from "./api";
 import { elapsed, formatPrice } from "./format";
-import { Actions, Badge, Button, Card, DataTable, Facts, Field, link, muted, Notice, PageHeading, Select } from "./ui";
+import { Actions, Badge, Button, Card, DataTable, Facts, Field, link, MetricTiles, muted, Notice, PageHeading, Select } from "./ui";
 
 type Mode = "simple" | "deep";
 type Group = "solo" | "concurrent" | "long_context";
@@ -116,32 +116,34 @@ export function Benchmarks() {
   const minutes = mode === "simple" ? 30 : 120;
   const cost = data?.offer ? data.offer.count * data.offer.gpu_hour_microusd * minutes / 60 : null;
   return <>
-    <PageHeading title="Benchmarks" description="Compare inference profiles using the same GPU and pinned Qwen model." />
     <Card title="Start a benchmark" titleId="start-benchmark">
-      <div className="grid gap-5 sm:grid-cols-[1fr_auto] sm:items-end">
-        <div className="space-y-3">
-          <p className={muted}>A benchmark reserves the current idle worker and restarts its engine, clearing the warm prefix cache. New Responses requests receive a retryable 503 until restoration completes.</p>
-          <div className="flex flex-wrap items-end gap-4">
-            <Field label="Workload"><Select value={mode} onChange={event => setMode(event.target.value as Mode)}>
-              <option value="simple">Simple · about 30 min</option><option value="deep">Deep · about 120 min</option>
-            </Select></Field>
-            <div className="text-sm"><p className="text-slate-600">Estimated GPU cost</p>
-              <p className="mt-1 font-semibold">{cost == null ? "Quote unavailable" : `About ${formatPrice(cost)}`}</p></div>
-            <p className="text-sm text-slate-600">{data?.offer ? `${data.offer.gpu} · ${data.offer.region}` : ""}</p>
-          </div>
+      <div className="space-y-4">
+        <p className={muted}>A benchmark reserves the current idle worker and clears its warm prefix cache by restarting the engine. New Responses requests receive a retryable 503 until restoration completes.</p>
+        <div className="max-w-sm">
+          <Field label="Workload"><Select value={mode} onChange={event => setMode(event.target.value as Mode)}>
+            <option value="simple">Simple · about 30 min</option><option value="deep">Deep · about 120 min</option>
+          </Select></Field>
         </div>
-        <Button variant="primary" disabled={starting || !data?.eligible} onClick={async () => {
-          setStarting(true); setError("");
-          try {
-            const response = await post("/api/benchmarks", { mode });
-            const run = await response.json() as { id: string };
-            navigate(`/settings/benchmarks/${run.id}`);
-          } catch (error) { setError(errorMessage(error)); setStarting(false); }
-        }}>{starting ? "Reserving worker…" : "Start benchmark"}</Button>
+        <MetricTiles stats={[
+          ["Estimated GPU cost", cost == null ? "Quote unavailable" : `About ${formatPrice(cost)}`],
+          ["Worker GPU", data?.offer?.gpu ?? "—"],
+          ["Region", data?.offer?.region ?? "—"],
+        ]} />
+        {error && <Notice tone="error">{error}</Notice>}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+          <p className={muted} role="status">{data?.eligible ? "The current worker is eligible." : data?.eligibility_reason ?? "Checking worker eligibility…"}</p>
+          <Button variant="primary" disabled={starting || !data?.eligible} onClick={async () => {
+            setStarting(true); setError("");
+            try {
+              const response = await post("/api/benchmarks", { mode });
+              const run = await response.json() as { id: string };
+              navigate(`/settings/benchmarks/${run.id}`);
+            } catch (error) { setError(errorMessage(error)); setStarting(false); }
+          }}>{starting ? "Reserving worker…" : "Start benchmark"}</Button>
+        </div>
       </div>
-      <p className="mt-4 text-sm text-slate-600" role="status">{data?.eligible ? "The current worker is eligible." : data?.eligibility_reason ?? "Checking worker eligibility…"}</p>
     </Card>
-    {(error || listing.error) && <Notice tone="error">{error || listing.error}</Notice>}
+    {listing.error && <Notice tone="error">{listing.error}</Notice>}
     <Card title="Benchmark runs" titleId="benchmark-runs">
       {data?.runs.length ? <DataTable label="Benchmark runs" columns={["Run", "Observed GPU", "Region", "Model", "Elapsed", "Coverage", "Status", "Actions"]}>
         {data.runs.map(run => {
@@ -304,7 +306,7 @@ export function BenchmarkDetail({ id }: { id: string }) {
   const [logLimit, setLogLimit] = useState(30);
   const [show, setShow] = useState<string | null>(null);
   const document = summary.data;
-  if (!document || document.run.id !== id) return <><PageHeading title="Benchmark" />
+  if (!document || document.run.id !== id) return <><PageHeading level={2} title="Benchmark" />
     {summary.error ? <Notice tone="error">{summary.error}</Notice> : <p className={muted}>Loading benchmark…</p>}
   </>;
   const { run, completeness } = document;
@@ -332,8 +334,8 @@ export function BenchmarkDetail({ id }: { id: string }) {
   const gpuField = (event: Evidence, field: string) => number((event.data.gpu as Fields | null | undefined)?.[field]);
   const end = Math.max(60_000, events.at(-1)?.offset_ms ?? 0);
   return <>
-    <a href="/settings?tab=benchmarks" className={link}>← Benchmark runs</a>
-    <PageHeading title={`${label(run.mode)} benchmark`} description={`Started ${date(run.started_ms)} · Worker-local measurements`}
+    <a href="/settings?tab=benchmarks" className={`text-sm ${link}`}>← Benchmark runs</a>
+    <PageHeading level={2} title={`${label(run.mode)} benchmark`} description={`Started ${date(run.started_ms)} · Worker-local measurements`}
       action={<Cancel run={run} onError={setError} />} />
     {(error || summary.error || feedError) && <Notice tone="error">{error || summary.error || feedError}</Notice>}
     {run.reason && <Notice tone={run.status === "failed" ? "error" : "warning"}>{run.reason}</Notice>}
@@ -342,16 +344,12 @@ export function BenchmarkDetail({ id }: { id: string }) {
       {([["json", "Summary JSON"], ["csv", "Comparison CSV"], ["evidence", "Evidence JSONL.gz"]] as const).map(([format, name]) =>
         <a key={format} className={"text-sm " + link} href={`/api/benchmarks/${id}/export?format=${format}`}>{name}</a>)}
     </Actions>}>
-      <div className="grid gap-2 sm:grid-cols-4">
-        {([
+      <MetricTiles stats={[
           ["Balanced", recommendation.final ? recommendation.balanced === "baseline" ? "Baseline retained" : label(recommendation.balanced) : "Provisional"],
           ["Best first useful output", recommendation.best_first_useful ? label(recommendation.best_first_useful) : "—"],
           ["Highest throughput", recommendation.highest_throughput ? label(recommendation.highest_throughput) : "—"],
           ["Best long context", recommendation.best_long_context ? label(recommendation.best_long_context) : "—"],
-        ] as const).map(([name, value]) => <div key={name} className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-          <p className="text-xs text-slate-600">{name}</p><p className="mt-1 text-sm font-semibold">{value}</p>
-        </div>)}
-      </div>
+      ]} />
       <p className={"mt-3 " + muted}>{recommendation.reason}</p>
       <p className={"mt-2 " + muted}>{run.coverage?.planned?.length ?? 0} planned · {run.coverage?.attempted?.length ?? 0} attempts ·
         {" "}{Object.keys(run.coverage?.skipped ?? {}).length} skipped · {run.coverage?.confirmed?.length ?? 0} confirmed · {run.rejected} rejected Responses requests</p>

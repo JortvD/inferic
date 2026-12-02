@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
-import { apiFetch, errorMessage, post } from "./api";
-import { Button, Card, Field, Input, MetricTiles, muted, Notice, Select } from "./ui";
+import { apiFetch, errorMessage } from "./api";
+import { SettingsForm } from "./settings-form";
+import { Card, Field, Input, MetricTiles, muted, Notice, Select } from "./ui";
 
 export type Cost = { microusd: number; completed: number; missing: string[] };
 type TokenCost = { microusd: number; tokens: number; missing: string[] };
@@ -108,36 +109,22 @@ export function CostSummary({ data, admin, period }: {
 
 export function CostRates() {
   const { report, error } = useCosts(1);
-  const [busy, setBusy] = useState(false);
-  const [problem, setProblem] = useState("");
-  const [saved, setSaved] = useState(false);
   const configured = report?.rates;
-  return <Card id="cost-rates" title="Cloud cost rates">
-    {error && <Notice tone="error">{error}</Notice>}
-    {problem && <Notice tone="error">{problem}</Notice>}
-    {saved && <Notice tone="success">Cloud cost rates saved.</Notice>}
-    {configured && <form className="space-y-3" onSubmit={async event => {
-      event.preventDefault();
-      const values = new FormData(event.currentTarget);
-      const payload = Object.fromEntries(rates.map(([id]) => {
-        const value = String(values.get(id) ?? "");
-        return [id, value === "" ? null : Math.round(Number(value) * 1_000_000)];
-      }));
-      setBusy(true);
-      setProblem("");
-      setSaved(false);
-      try { await post("/api/costs/rates", payload); setSaved(true); }
-      catch (error) { setProblem(errorMessage(error)); }
-      finally { setBusy(false); }
-    }}>
-      <p className={muted}>Enter USD per unit. Leave unknown rates blank and enter zero for free usage.</p>
-      <div className="grid gap-3 sm:grid-cols-2">
-        {rates.map(([id, label]) => <Field label={label} key={id}>
-          <Input name={id} type="number" step="0.000001" min="0" max="4294.967295"
-            defaultValue={configured[id] == null ? "" : configured[id] / 1_000_000} />
-        </Field>)}
-      </div>
-      <Button type="submit" disabled={busy}>Save cost rates</Button>
-    </form>}
+  if (!configured) return <Card id="cost-rates" title="Cloud cost rates" titleId="cost-rates-title">
+    {error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Loading cloud cost rates…</p>}
   </Card>;
+  return <SettingsForm id="cost-rates" title="Cloud cost rates" endpoint="/api/costs/rates"
+    warning={error} version={JSON.stringify(configured)}
+    description="Enter rates in USD per unit. Leave unknown rates blank and enter zero for free usage."
+    payload={values => Object.fromEntries(rates.map(([id]) => {
+      const value = String(values.get(id) ?? "");
+      return [id, value === "" ? null : Math.round(Number(value) * 1_000_000)];
+    }))}>
+    <div className="grid gap-4 sm:grid-cols-2">
+      {rates.map(([id, label]) => <Field label={label} key={id}>
+        <Input name={id} type="number" step="0.000001" min="0" max="4294.967295"
+          defaultValue={configured[id] == null ? "" : configured[id] / 1_000_000} />
+      </Field>)}
+    </div>
+  </SettingsForm>;
 }

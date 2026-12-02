@@ -53,7 +53,7 @@ To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DA
 ### If setup gets stuck
 
 - If **Check gateway** fails, verify DNS and HTTPS, check that `INFERIC_ORIGIN` matches the public URL, and confirm the proxy reaches the gateway. An unauthenticated request to `https://inferic.example.com/v1/models` should return HTTP 401. Use `docker compose logs gateway` to see gateway startup errors.
-- If the dashboard shows **No eligible spot offers**, check **Offers** for the reason and review your GPU hourly cap and allowed regions under **Settings → Worker**.
+- If the dashboard shows **No eligible spot offers**, check **Offers** for the reason and review your GPU hourly cap and allowed regions under **Settings → GPU placement**.
 
 ## Update Inferic
 
@@ -82,14 +82,14 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 25 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. Drain and export can total up to 55 seconds. |
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
-| Set price and placement rules | **Settings → Worker** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
+| Set price and placement rules | **Settings → GPU placement** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
 | Set the model context window and when Codex compacts | **Settings → Inference**. Automatic values use the worker KV cache budget. |
-| Improve cost estimates | **Settings → Worker → Cloud cost rates** for disk, object storage, and transfer rates |
+| Improve cost estimates | **Settings → Costs → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a key, check its usage and estimated cost, or select keys and choose **Revoke selected**. Administrators can filter by owner. |
 
-Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Gateway admission and worker capacity limits are configurable from the same **Worker** settings.
+Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**.
 
 Before a planned restart, select **Settings → Worker → Drain for restart** and wait for **Paused**. Use **Drain and pause** to keep requests paused across restarts until you select **Allow launches**.
 

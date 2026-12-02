@@ -31,14 +31,15 @@ export function Users() {
   const [url, setUrl] = useState("");
   const [copyStatus, setCopyStatus] = useState("");
   const [working, setWorking] = useState(false);
-  const [error, setError] = useState("");
+  const [readError, setReadError] = useState("");
+  const [actionError, setActionError] = useState<{ section: "invites" | "users"; message: string }>();
   const input = useRef<HTMLInputElement>(null);
 
   const refresh = useCallback(async (signal?: AbortSignal) => {
     const response = await apiFetch("/api/users", { signal });
     if (!response.ok) throw new Error(`Could not load users (HTTP ${response.status}).`);
     const directory: Directory = await response.json();
-    if (!signal?.aborted) setData(directory);
+    if (!signal?.aborted) { setData(directory); setReadError(""); }
   }, []);
 
   useEffect(() => {
@@ -47,7 +48,7 @@ export function Users() {
       try {
         await refresh(controller.signal);
       } catch (error) {
-        if (!controller.signal.aborted) setError(errorMessage(error));
+        if (!controller.signal.aborted) setReadError(errorMessage(error));
       }
     }
     void poll();
@@ -57,7 +58,7 @@ export function Users() {
 
   async function act(path: string, created = false) {
     setWorking(true);
-    setError("");
+    setActionError(undefined);
     try {
       const response = await post(path, {});
       if (created) {
@@ -67,16 +68,17 @@ export function Users() {
       }
       await refresh();
     } catch (error) {
-      setError(errorMessage(error));
+      setActionError({ section: path.startsWith("/api/invites") ? "invites" : "users", message: errorMessage(error) });
     } finally {
       setWorking(false);
     }
   }
 
   return <>
-    {error && <Notice tone="error">{error}</Notice>}
+    {readError && <Notice tone="error">{readError}</Notice>}
     <Card title="Invitations" titleId="invitations-title"
       action={<Button compact variant="primary" disabled={working || !!url} onClick={() => void act("/api/invites", true)}>Create invite link</Button>}>
+      {actionError?.section === "invites" && <div className="mb-3"><Notice tone="error">{actionError.message}</Notice></div>}
       {url && <div className="mb-4 space-y-3 rounded-lg bg-blue-50 p-4">
         <Field label="Signup link" hint="Send this link to one person. It expires in seven days and can be used once.">
           <Input ref={input} value={url} readOnly onFocus={event => event.currentTarget.select()} className="w-full font-mono" />
@@ -104,7 +106,7 @@ export function Users() {
             <td className="whitespace-nowrap">{date.format(invite.expires_at * 1000)}</td>
             <td><Badge tone={status === "Pending" ? "active" : status === "Redeemed" ? "success" : "neutral"}>{status}</Badge></td>
             <td>{invite.redeemed_by ?? "—"}</td>
-            <td>{status === "Pending" && <Button disabled={working} onClick={() => {
+            <td>{status === "Pending" && <Button compact variant="plain" className="text-rose-700 hover:bg-rose-50" disabled={working} onClick={() => {
               if (window.confirm("Revoke this signup link?")) void act(`/api/invites/${invite.id}/revoke`);
             }}>Revoke link</Button>}</td>
           </tr>;
@@ -112,12 +114,13 @@ export function Users() {
       </DataTable> : <p className={muted}>{data ? "No invitations yet." : "Loading invitations…"}</p>}
     </Card>
     <Card title="User accounts" titleId="users-title">
+      {actionError?.section === "users" && <div className="mb-3"><Notice tone="error">{actionError.message}</Notice></div>}
       {data?.users.length ? <DataTable label="User accounts" columns={["Username", "Created", "Status", "Actions"]}>
         {data.users.map(user => <tr key={user.username}>
           <td className="font-medium">{user.username}</td>
           <td className="whitespace-nowrap">{date.format(user.created_at * 1000)}</td>
           <td><Badge tone={user.disabled_at ? "neutral" : "success"}>{user.disabled_at ? "Disabled" : "Active"}</Badge></td>
-          <td>{!user.disabled_at && <Button disabled={working} onClick={() => {
+          <td>{!user.disabled_at && <Button compact variant="plain" className="text-rose-700 hover:bg-rose-50" disabled={working} onClick={() => {
             if (window.confirm(`Disable ${user.username} and revoke their API keys?`)) {
               void act(`/api/users/${encodeURIComponent(user.username)}/disable`);
             }

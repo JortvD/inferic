@@ -344,6 +344,51 @@ pub(crate) struct CheckpointAccessState {
     snapshots: HashSet<Uuid>,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct RuntimeCacheAccess {
+    digest: String,
+    checksum: Option<String>,
+}
+
+pub(crate) async fn sign_runtime_cache(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    headers: HeaderMap,
+    Json(access): Json<RuntimeCacheAccess>,
+) -> Result<Response, ApiError> {
+    if authorize_worker(&app, id, &headers)? {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "inference worker required",
+        ));
+    }
+    let cloud = app
+        .installed
+        .lock()
+        .await
+        .clone()
+        .ok_or_else(|| api_error(StatusCode::SERVICE_UNAVAILABLE, "Nebius is unavailable"))?;
+    let method = if access.checksum.is_some() {
+        "PUT"
+    } else {
+        "GET"
+    };
+    let url = cloud
+        .artifacts
+        .sign_runtime_cache(
+            app.owner,
+            method,
+            &access.digest,
+            access.checksum.as_deref(),
+        )
+        .map_err(|error| api_error(StatusCode::FORBIDDEN, error))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(json!({"url": url})),
+    )
+        .into_response())
+}
+
 pub(crate) fn prepare_handoff(app: &App, id: Uuid) {
     app.checkpoint_keys
         .lock()

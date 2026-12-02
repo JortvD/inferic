@@ -382,7 +382,7 @@ impl Session<'_> {
                 .await?;
                 continue;
             }
-            let must_run_control = id == "decode_compiled";
+            let must_run_control = id == "decode_quick" || id == "decode_compiled";
             if !must_run_control
                 && (selected == baseline || screened.iter().any(|(_, p, _, _)| *p == selected))
             {

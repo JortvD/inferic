@@ -19,6 +19,18 @@ const PATCHES: &[(&str, &str)] = &[
     ),
     ("vllm-startup.patch", include_str!("../vllm-startup.patch")),
 ];
+
+pub(crate) fn patch_fingerprint() -> String {
+    use sha2::{Digest, Sha256};
+    let mut hash = Sha256::new();
+    for (name, contents) in PATCHES {
+        hash.update(name);
+        hash.update(contents);
+    }
+    hash.update(include_str!("../inferic_startup.py"));
+    hash.update(include_str!("../inferic_kv.py"));
+    hex::encode(hash.finalize())
+}
 const ORIGINALS: &[&str] = &[
     "entrypoints/openai/chat_completion/protocol.py",
     "entrypoints/openai/chat_completion/serving.py",

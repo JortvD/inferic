@@ -66,6 +66,7 @@ pub struct EngineProfile {
 impl EngineProfile {
     pub fn tuned(model_in_ram: bool, fastokens: bool) -> Self {
         Self {
+            graphs: Graphs::CompiledDecode,
             fastokens,
             speculation: Speculation::Fixed(2),
             ..Self::serving(true, model_in_ram, true)
@@ -90,7 +91,7 @@ impl EngineProfile {
             attention: AttentionBackend::Auto,
             gdn_prefill: GdnPrefill::Triton,
             linear: Linear::Auto,
-            fp8_kv: false,
+            fp8_kv: true,
             kv_bytes: BASE_KV_BYTES,
         }
     }
@@ -121,7 +122,7 @@ impl EngineProfile {
         });
         match self.graphs {
             Graphs::QuickDecode => config["mode"] = json!("NONE"),
-            Graphs::CompiledDecode => {}
+            Graphs::CompiledDecode => config["mode"] = json!("VLLM_COMPILE"),
             Graphs::Mixed(max) => {
                 config["prefill_cudagraph_capture_token_sizes"] = json!(
                     [128, 256, 512, 1024, 2048, 4096]
@@ -153,9 +154,7 @@ impl EngineProfile {
         add("--max-num-batched-tokens", self.prefill_budget.to_string());
         add("--gdn-prefill-backend", self.gdn_prefill.flag().into());
         let mut kernel = json!({"enable_jit_warmup": false});
-        if self.skip_mm_profiling {
-            kernel["enable_flashinfer_autotune"] = json!(false);
-        }
+        kernel["enable_flashinfer_autotune"] = json!(self.graphs != Graphs::QuickDecode);
         if self.linear != Linear::Auto {
             kernel["linear_backend"] = json!(self.linear);
         }
@@ -200,7 +199,7 @@ impl GdnPrefill {
 }
 
 pub const SIMPLE: &[&str] = &[
-    "decode_compiled",
+    "decode_quick",
     "mixed_1024",
     "mixed_fastokens",
     "mtp_1",
@@ -227,6 +226,7 @@ pub const DEEP: &[&str] = &[
     "linear_marlin",
     "linear_triton",
     "fp8_kv",
+    "bf16_kv",
     "larger_kv",
 ];
 
@@ -238,6 +238,7 @@ pub fn resolve(
     match id {
         "baseline" => {}
         "decode_compiled" => baseline.graphs = Graphs::CompiledDecode,
+        "decode_quick" => baseline.graphs = Graphs::QuickDecode,
         "mixed_128" => baseline.graphs = Graphs::Mixed(128),
         "mixed_256" => baseline.graphs = Graphs::Mixed(256),
         "mixed_512" => baseline.graphs = Graphs::Mixed(512),
@@ -270,6 +271,7 @@ pub fn resolve(
         "linear_marlin" => baseline.linear = Linear::Marlin,
         "linear_triton" => baseline.linear = Linear::Triton,
         "fp8_kv" => baseline.fp8_kv = true,
+        "bf16_kv" => baseline.fp8_kv = false,
         "larger_kv" => baseline.kv_bytes += 4 << 30,
         _ => return None,
     }
@@ -320,8 +322,25 @@ mod tests {
         let profile = EngineProfile::tuned(true, true);
         assert!(profile.fastokens);
         assert!(profile.gpu_checkpoint);
+        assert!(profile.fp8_kv);
         assert_eq!(profile.speculation, Speculation::Fixed(2));
         assert_eq!(profile.graph_mode(), "FULL_DECODE_ONLY");
+        assert_eq!(profile.compilation()["mode"], "VLLM_COMPILE");
+        let flags = profile.flags();
+        assert!(
+            flags
+                .windows(2)
+                .any(|pair| pair == ["--kv-cache-dtype", "fp8_e4m3"])
+        );
+        assert!(
+            flags
+                .iter()
+                .any(|flag| flag.contains(r#""enable_flashinfer_autotune":true"#))
+        );
+        let quick = resolve("decode_quick", profile, None).unwrap();
+        assert_eq!(quick.compilation()["mode"], "NONE");
+        assert!(quick.fp8_kv);
+        assert!(!resolve("bf16_kv", profile, None).unwrap().fp8_kv);
         let untokenized = resolve("fastokens_off", profile, None).unwrap();
         assert_eq!(untokenized, EngineProfile::tuned(true, false));
         let no_mtp = resolve("mtp_off", profile, None).unwrap();

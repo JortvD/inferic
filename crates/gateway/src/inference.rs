@@ -6,8 +6,8 @@ pub(crate) const SETTING: &str = "inference_settings";
 const MIN_CONTEXT_WINDOW: u32 = 4096;
 const GENERATION_HEADROOM: u32 = 32_768;
 // 16 full-attention layers plus one MTP layer, K and V, 4 heads, 256
-// elements per head, and 2 bytes per element.
-const ATTENTION_BYTES_PER_TOKEN: u64 = 17 * 2 * 4 * 256 * 2;
+// elements per head, and one byte per FP8 element.
+const ATTENTION_BYTES_PER_TOKEN: u64 = 17 * 2 * 4 * 256;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -57,5 +57,35 @@ impl Settings {
             ));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fp8_attention_sizing_retains_the_model_cap_and_respects_explicit_limits() {
+        let capacity = WorkerCapacity {
+            kv_cache_gib: 8,
+            ..Default::default()
+        };
+        let automatic = Settings::default().limits(capacity);
+        assert_eq!(
+            automatic.context_window,
+            ((8_u64 << 30) / 2 / 34_816) as u32
+        );
+        let operator = Settings {
+            context_window: Some(50_000),
+            auto_compact_token_limit: Some(20_000),
+        };
+        assert!(operator.validate(capacity).is_ok());
+        assert_eq!(operator.limits(capacity).auto_compact_token_limit, 20_000);
+        assert_eq!(
+            Settings::default()
+                .limits(WorkerCapacity::default())
+                .context_window,
+            MAX_CONTEXT_WINDOW
+        );
     }
 }

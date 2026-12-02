@@ -1,6 +1,7 @@
 pub(crate) mod fastokens;
 pub(crate) mod metrics;
 pub(crate) mod profile;
+mod runtime_cache;
 mod startup;
 mod weights;
 
@@ -17,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
-use profile::{EngineProfile, Speculation};
+use profile::{EngineProfile, Graphs, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
@@ -38,6 +39,25 @@ pub fn chat_url() -> String {
 
 pub fn responses_url() -> String {
     format!("http://127.0.0.1:{PORT}/v1/responses")
+}
+
+pub async fn gpu_platform() -> Option<String> {
+    let output = tokio::time::timeout(
+        Duration::from_secs(3),
+        tokio::process::Command::new("nvidia-smi")
+            .args([
+                "--query-gpu=name,compute_cap,driver_version",
+                "--format=csv,noheader",
+            ])
+            .kill_on_drop(true)
+            .output(),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    let gpu = String::from_utf8(output.stdout).ok()?;
+    let gpu = gpu.trim();
+    (output.status.success() && !gpu.is_empty()).then(|| gpu.to_owned())
 }
 
 async fn restore_runtime(
@@ -220,6 +240,7 @@ pub struct Engine {
     pub root: PathBuf,
     pub patch_mounts: Vec<String>,
     pub tokenizer_probe: Option<Value>,
+    runtime_cache: Option<PathBuf>,
     files: Vec<Artifact>,
 }
 
@@ -332,6 +353,11 @@ impl Engine {
                 client,
                 deadline,
                 profile,
+                if profile == self.baseline {
+                    self.runtime_cache.as_deref()
+                } else {
+                    None
+                },
                 &mut startup,
             )
             .await?;
@@ -468,7 +494,7 @@ pub async fn start(
     } else {
         tokio::try_join!(&mut model, inference).map(|((), checkpoint)| checkpoint)
     };
-    let (baseline, tokenizer_probe) = match started {
+    let (baseline, tokenizer_probe, runtime_cache) = match started {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
             let _ = tokio::time::timeout(
@@ -496,6 +522,7 @@ pub async fn start(
             root: root.to_path_buf(),
             patch_mounts,
             tokenizer_probe,
+            runtime_cache,
         },
         reclaim,
     ))
@@ -509,7 +536,7 @@ async fn start_profiles(
     patch_mounts: &[String],
     model_in_ram: bool,
     client: &Client,
-) -> Result<(EngineProfile, Option<Value>)> {
+) -> Result<(EngineProfile, Option<Value>, Option<PathBuf>)> {
     let tokenizer_phase = Phase::start(
         reports,
         "tokenizer_parity",
@@ -549,26 +576,51 @@ async fn start_profiles(
             None
         }
     };
-    let started = Instant::now();
-    let deadline = started + Duration::from_secs(300);
     let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
     let tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
+    let quick = EngineProfile {
+        graphs: Graphs::QuickDecode,
+        ..tuned
+    };
+    let compiled = tuned.with_capacity(config.capacity, gpu_memory);
+    let cache = runtime_cache::RuntimeCache::new(config, compiled, root, client).await;
+    let restored = if let Some(cache) = &cache {
+        cache.restore(reports).await
+    } else {
+        false
+    };
+    let deadline = Instant::now() + Duration::from_secs(300);
     let mut profiles = [
-        ("engine_mtp", "Start vLLM with fixed MTP depth 2", tuned),
+        (
+            "engine_mtp",
+            "Start compiled vLLM with fixed MTP depth 2",
+            tuned,
+        ),
+        (
+            "engine_quick",
+            "Start QuickDecode with fixed MTP depth 2",
+            quick,
+        ),
         (
             "engine_fast",
             "Start vLLM with the fast profile",
             EngineProfile::serving(true, model_in_ram, true),
         ),
         (
-            "engine_compiled",
-            "Start vLLM with the compiled profile",
-            EngineProfile::serving(false, model_in_ram, true),
+            "engine_full_profile",
+            "Start QuickDecode with full multimodal profiling",
+            EngineProfile {
+                graphs: Graphs::QuickDecode,
+                ..EngineProfile::serving(false, model_in_ram, true)
+            },
         ),
         (
             "engine_recompute",
             "Start vLLM with token replay only",
-            EngineProfile::serving(false, model_in_ram, false),
+            EngineProfile {
+                graphs: Graphs::QuickDecode,
+                ..EngineProfile::serving(false, model_in_ram, false)
+            },
         ),
     ]
     .into_iter()
@@ -596,18 +648,30 @@ async fn start_profiles(
         )
         .await;
             let mut milestones = startup::Startup::new(reports, key, &phase);
-            let result = start_engine(
-                docker,
-                config.context,
-                root,
-                patch_mounts,
-                &config.image,
-                client,
-                deadline,
-                profile,
-                &mut milestones,
+            let attempt_cache = cache.as_ref().filter(|_| profile == compiled);
+            let attempt_deadline = if profile == compiled {
+                deadline - Duration::from_secs(90)
+            } else {
+                deadline
+            };
+            let result = tokio::time::timeout_at(
+                attempt_deadline.into(),
+                start_engine(
+                    docker,
+                    config.context,
+                    root,
+                    patch_mounts,
+                    &config.image,
+                    client,
+                    attempt_deadline,
+                    profile,
+                    attempt_cache.map(runtime_cache::RuntimeCache::directory),
+                    &mut milestones,
+                ),
             )
-            .await;
+            .await
+            .context("vLLM startup attempt timed out")
+            .and_then(|result| result);
             milestones
                 .finish(
                     result
@@ -617,12 +681,14 @@ async fn start_profiles(
                     result.is_ok(),
                 )
                 .await;
-            let result = async {
+            let result = tokio::time::timeout_at(attempt_deadline.into(), async {
                 result?;
                 verify_serving_profile(root, profile).await?;
                 readiness_checks(reports, key, client).await
-            }
-            .await;
+            })
+            .await
+            .context("vLLM readiness checks timed out")
+            .and_then(|result| result);
             match result {
                 Ok(()) => {
                     phase
@@ -648,10 +714,18 @@ Trying the next startup profile."
                         return Err(error);
                     }
                     let _ = docker.output(["rm", "-f", ENGINE_NAME]).await;
+                    if let Some(cache) = attempt_cache {
+                        let _ = cache.clear().await;
+                    }
                 }
             }
         };
-    Ok((selected, tokenizer_probe))
+    let cache = cache.filter(|_| selected == compiled);
+    let directory = cache.as_ref().map(|cache| cache.directory().to_path_buf());
+    if let Some(cache) = cache.filter(|_| !restored) {
+        cache.publish(reports.clone());
+    }
+    Ok((selected, tokenizer_probe, directory))
 }
 
 async fn verify_serving_profile(root: &Path, profile: EngineProfile) -> Result<()> {
@@ -815,6 +889,7 @@ async fn start_engine(
     client: &Client,
     deadline: Instant,
     profile: EngineProfile,
+    runtime_cache: Option<&Path>,
     startup: &mut startup::Startup<'_>,
 ) -> Result<u64> {
     let fast = profile.skip_mm_profiling;
@@ -881,6 +956,19 @@ async fn start_engine(
     ];
     if profile.fastokens {
         args.extend(["-e", "VLLM_USE_FASTOKENS=1", "-v", &fastokens_mount]);
+    }
+    let runtime_mount;
+    if let Some(directory) = runtime_cache {
+        tokio::fs::create_dir_all(directory).await?;
+        runtime_mount = format!("{}:/inferic-runtime-cache", path(directory)?);
+        args.extend([
+            "-v",
+            &runtime_mount,
+            "-e",
+            "VLLM_CACHE_ROOT=/inferic-runtime-cache",
+            "-e",
+            "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/inferic-runtime-cache/flashinfer_autotune_cache",
+        ]);
     }
     for mount in patch_mounts {
         args.extend(["-v", mount]);

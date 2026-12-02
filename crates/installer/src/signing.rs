@@ -195,6 +195,32 @@ impl ArtifactStore {
         self.presign(request, 900)
     }
 
+    pub fn sign_runtime_cache(
+        &self,
+        installation: uuid::Uuid,
+        method: &str,
+        digest: &str,
+        checksum: Option<&str>,
+    ) -> Result<String> {
+        ensure!(valid_digest(digest), "invalid runtime cache key");
+        let headers = match (method, checksum) {
+            ("GET", None) => Vec::new(),
+            ("PUT", Some(checksum)) if valid_digest(checksum) => {
+                vec![("x-amz-meta-sha256", checksum)]
+            }
+            _ => anyhow::bail!("invalid runtime cache request"),
+        };
+        self.presign_with_headers(
+            &SignRequest {
+                method: method.into(),
+                key: format!("runtime-cache/{installation}/{digest}.tar.gz"),
+                query: BTreeMap::new(),
+            },
+            300,
+            &headers,
+        )
+    }
+
     pub fn sign_checkpoint(
         &self,
         installation: uuid::Uuid,

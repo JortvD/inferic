@@ -21,6 +21,10 @@ pub(crate) fn public_router(app: Shared) -> Router {
         .route("/worker/{id}/exit", post(worker::guest_exit))
         .route("/worker/{id}/files/{name}", get(worker::worker_file))
         .route("/worker/{id}/sign", post(worker::sign_artifact))
+        .route(
+            "/worker/{id}/runtime-cache",
+            post(worker::sign_runtime_cache),
+        )
         .route("/worker/{id}/checkpoint", post(worker::sign_checkpoint))
         .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
         .with_state(app)

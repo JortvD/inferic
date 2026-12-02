@@ -35,9 +35,10 @@ pub(crate) struct RequestTiming {
 }
 
 impl RequestTiming {
-    pub fn tokens(&mut self, ingress: Instant, received: Instant, count: u64) {
-        if self.first_token.is_none() {
-            self.first_model_token_ms = Some(ms(received - ingress));
+    pub fn tokens(&mut self, ingress: Instant, received: Instant, count: u64) -> Option<u64> {
+        let first_model_token_ms = self.first_token.is_none().then(|| ms(received - ingress));
+        if first_model_token_ms.is_some() {
+            self.first_model_token_ms = first_model_token_ms;
             self.first_token = Some(received);
             self.first_event_tokens = count;
         }
@@ -46,6 +47,7 @@ impl RequestTiming {
         }
         self.last_token = Some(received);
         self.output_tokens += count;
+        first_model_token_ms
     }
 
     pub fn complete(&mut self, ingress: Instant, queued: Instant, event: &Value) {

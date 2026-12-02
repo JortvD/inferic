@@ -20,8 +20,10 @@ interface Sample {
   live_requests: number;
   dispatched_requests: number;
   queued_requests: number;
-  first_useful_output_p50_ms: number | null;
-  first_useful_output_p95_ms: number | null;
+  first_model_token_p50_ms: number | null;
+  first_model_token_p95_ms: number | null;
+  first_model_token_p99_ms: number | null;
+  kv_cache_percent: number | null;
   gateway?: {
     cpu_percent: number | null;
     resident_memory_bytes: number | null;
@@ -41,9 +43,18 @@ interface Sample {
 
 type ChartPoint = { timestamp_ms: number } &
   Partial<Pick<Sample, "output_tokens_per_second" | "prefill_tokens_per_second" | "prompt_tokens_per_second" | "live_requests" | "dispatched_requests" |
-    "queued_requests" | "first_useful_output_p50_ms" | "first_useful_output_p95_ms"> & WorkerResources>;
+    "queued_requests" | "first_model_token_p50_ms" | "first_model_token_p95_ms" | "first_model_token_p99_ms" | "kv_cache_percent"> & WorkerResources>;
 type ResourcePoint = { timestamp_ms: number } & WorkerResources;
 type Series = { key: Exclude<keyof ChartPoint, "timestamp_ms">; label: string; color: string };
+type ChartSummary = Partial<Record<Series["key"], number | null>>;
+interface LiveHistory {
+  samples: Sample[];
+  latency: { p50_ms: number | null; p95_ms: number | null; p99_ms: number | null };
+}
+interface ResourceHistory {
+  samples: ResourcePoint[];
+  means: Pick<WorkerResources, "cpu_percent" | "gpu_percent" | "ram_used_bytes" | "vram_used_bytes">;
+}
 
 const throughput: Series = { key: "output_tokens_per_second", label: "Output", color: "#274ecc" };
 const prefill: Series = { key: "prompt_tokens_per_second", label: "Prefill", color: "#0f766e" };
@@ -51,12 +62,14 @@ const uncached: Series = { key: "prefill_tokens_per_second", label: "Uncached in
 const requests = [
   { key: "live_requests", label: "Live", color: "#6d28d9" },
   { key: "dispatched_requests", label: "On worker", color: "#0369a1" },
-] satisfies [Series, Series];
+  { key: "queued_requests", label: "Queued", color: "#b45309" },
+] as const satisfies readonly Series[];
 const latency = [
-  { key: "first_useful_output_p50_ms", label: "p50", color: "#a21caf" },
-  { key: "first_useful_output_p95_ms", label: "p95", color: "#7e22ce" },
-] satisfies [Series, Series];
-const queued: Series = { key: "queued_requests", label: "Queued", color: "#b45309" };
+  { key: "first_model_token_p50_ms", label: "p50", color: "#a21caf" },
+  { key: "first_model_token_p95_ms", label: "p95", color: "#7e22ce" },
+  { key: "first_model_token_p99_ms", label: "p99", color: "#be123c" },
+] as const satisfies readonly Series[];
+const kvCache: Series = { key: "kv_cache_percent", label: "KV cache", color: "#0f766e" };
 const cpu: Series = { key: "cpu_percent", label: "CPU", color: "#4f46e5" };
 const gpu: Series = { key: "gpu_percent", label: "GPU", color: "#087552" };
 const ram: Series = { key: "ram_used_bytes", label: "RAM used", color: "#0369a1" };
@@ -67,6 +80,7 @@ const historyTime = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", ti
 const secondsTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false });
 const minuteTime = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit", hour12: false });
 const rate = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+const percentAxis = (value: number) => rate.format(value) + "%";
 const wholeNumber = new Intl.NumberFormat();
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
 const byteUnits = ["B", "KiB", "MiB", "GiB", "TiB"];
@@ -79,9 +93,9 @@ function formatBytes(bytes: number, unit = byteUnit(bytes), separator = " ") {
   return rate.format(bytes / 1024 ** unit) + separator + byteUnits[unit];
 }
 
-function useMetrics() {
-  const [samples, setSamples] = useState<Sample[]>([]);
-  const [error, setError] = useState("");
+function useRange() {
+  const [minutes, setMinutes] = useState<typeof ranges[number]>(5);
+  const [result, setResult] = useState<{ minutes: number; history?: LiveHistory; error: string }>();
 
   useEffect(() => {
     const controller = new AbortController();
@@ -90,15 +104,17 @@ function useMetrics() {
       if (pending) return;
       pending = true;
       try {
-        const response = await apiFetch("/api/metrics", { cache: "no-store", signal: controller.signal });
+        const response = await apiFetch("/api/metrics?minutes=" + minutes, { cache: "no-store", signal: controller.signal });
         if (!response.ok) throw new Error("Could not load live metrics (HTTP " + response.status + ").");
-        const points: Sample[] = await response.json();
+        const history: LiveHistory = await response.json();
         if (!controller.signal.aborted) {
-          setSamples(points);
-          setError("");
+          setResult({ minutes, history, error: "" });
         }
       } catch (error) {
-        if (!controller.signal.aborted) setError(errorMessage(error));
+        if (!controller.signal.aborted) setResult(previous => ({
+          minutes, error: errorMessage(error),
+          history: previous?.minutes === minutes ? previous.history : undefined,
+        }));
       } finally {
         pending = false;
       }
@@ -109,12 +125,14 @@ function useMetrics() {
       controller.abort();
       window.clearInterval(interval);
     };
-  }, []);
+  }, [minutes]);
 
-  return { samples, error };
+  const current = result?.minutes === minutes ? result : undefined;
+  return { visible: current?.history?.samples ?? [], latencyWindow: current?.history?.latency,
+    error: current?.error, minutes, setMinutes };
 }
 
-function MetricChart({ title, unit, description, samples, series, format, formatAxis, maximum, capacity, empty = "Collecting samples…", discrete = false, step = false, historical = false }: {
+function MetricChart({ title, unit, description, samples, series, format, formatAxis, summary, summaryLabel = "Window mean", maximum, capacity, empty = "Collecting samples…", discrete = false, step = false, historical = false }: {
   title: string;
   unit?: string;
   description: string;
@@ -122,6 +140,8 @@ function MetricChart({ title, unit, description, samples, series, format, format
   series: readonly [Series, ...Series[]];
   format: (value: number) => string;
   formatAxis: (value: number) => string;
+  summary?: ChartSummary;
+  summaryLabel?: string;
   maximum?: number;
   capacity?: number | null;
   empty?: string;
@@ -131,9 +151,22 @@ function MetricChart({ title, unit, description, samples, series, format, format
 }) {
   const id = useId();
   const latest = samples.at(-1);
-  const value = latest?.[series[0].key];
+  const summarize = (key: Series["key"]) => {
+    if (summary) return summary[key];
+    let sum = 0;
+    let count = 0;
+    for (const sample of samples) {
+      const value = sample[key];
+      if (typeof value === "number") {
+        sum += value;
+        count += 1;
+      }
+    }
+    return count ? sum / count : null;
+  };
+  const value = summarize(series[0].key);
   const count = samples.filter(sample => typeof sample[series[0].key] === "number").length;
-  const hasGraph = count >= (historical ? 1 : 2);
+  const hasGraph = count > 0;
   const started = samples[0]?.timestamp_ms ?? 0;
   const ended = latest?.timestamp_ms ?? started;
   const first = started === ended ? started - 1000 : started;
@@ -150,12 +183,15 @@ function MetricChart({ title, unit, description, samples, series, format, format
         {[unit, series.length > 1 ? series[0].label : undefined].filter(Boolean).join(" ")}
       </span>}
       {capacity != null && <span className="text-xs text-slate-600">of {formatBytes(capacity)}</span>}
-      {series.slice(1).map(({ key, label, color }) => <span key={key} className="flex items-center gap-1.5 text-xs text-slate-700">
-        <span aria-hidden="true" className="w-2.5 border-t-2 border-dashed" style={{ borderColor: color }} />
-        {typeof latest?.[key] === "number" ? format(latest[key]) : "—"} {label.toLowerCase()}
-      </span>)}
+      {series.slice(1).map(({ key, label, color }) => {
+        const value = summarize(key);
+        return <span key={key} className="flex items-center gap-1.5 text-xs text-slate-700">
+          <span aria-hidden="true" className="w-2.5 border-t-2 border-dashed" style={{ borderColor: color }} />
+          {typeof value === "number" ? format(value) : "—"} {label.toLowerCase()}
+        </span>;
+      })}
     </div>
-    <p className="mt-1 text-xs leading-relaxed text-slate-600">{description}</p>
+    <p className="mt-1 text-xs leading-relaxed text-slate-600">{summaryLabel} · {description}</p>
 
     <div className="mt-2 h-36 min-w-0">
       {!hasGraph
@@ -172,20 +208,12 @@ function MetricChart({ title, unit, description, samples, series, format, format
               formatter={(value, name) => [format(Number(value)) + (unit === "%" ? "%" : unit ? " " + unit : ""), name]}
               contentStyle={{ fontSize: 12, borderRadius: 8, borderColor: "#e2e8f0" }} />
             {series.map(({ key, label, color }, index) => <Area key={key} dataKey={key} name={label} type={step ? "stepAfter" : "linear"}
-              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={historical && count === 1 ? { r: 3 } : false} connectNulls={false}
+              stroke={color} strokeWidth={2} fill={color} fillOpacity={index === 0 ? 0.12 : 0} dot={count === 1 ? { r: 3 } : false} connectNulls={false}
               strokeDasharray={index === 0 ? undefined : "4 3"} isAnimationActive={false} />)}
           </AreaChart>
         </ResponsiveContainer>}
     </div>
   </Card>;
-}
-
-function useRange() {
-  const { samples, error } = useMetrics();
-  const [minutes, setMinutes] = useState<typeof ranges[number]>(5);
-  const last = samples.at(-1)?.timestamp_ms;
-  const visible = last === undefined ? [] : samples.filter(({ timestamp_ms }) => timestamp_ms > last - minutes * 60_000);
-  return { visible, error, minutes, setMinutes };
 }
 
 function TimeRange<T extends number | "all">({ minutes, setMinutes, options }: {
@@ -250,15 +278,14 @@ function Checkpointing({ samples, minutes }: { samples: Sample[]; minutes: numbe
 }
 
 export default function LiveOverview({ summary, state }: { summary: ReactNode; state: ReactNode }) {
-  const { visible, error, minutes, setMinutes } = useRange();
-  const throughputSamples: ChartPoint[] = [];
+  const { visible, latencyWindow, error, minutes, setMinutes } = useRange();
+  const workerSamples: ChartPoint[] = [];
   let previous: Sample | undefined;
   for (const sample of visible) {
     if (previous?.worker_id && sample.worker_id && previous.worker_id !== sample.worker_id) {
-      throughputSamples.push({ ...sample, timestamp_ms: (previous.timestamp_ms + sample.timestamp_ms) / 2,
-        output_tokens_per_second: null, prefill_tokens_per_second: null, prompt_tokens_per_second: null });
+      workerSamples.push({ timestamp_ms: (previous.timestamp_ms + sample.timestamp_ms) / 2 });
     }
-    throughputSamples.push(sample);
+    workerSamples.push(sample);
     previous = sample;
   }
   return <>
@@ -272,20 +299,24 @@ export default function LiveOverview({ summary, state }: { summary: ReactNode; s
       {error && <Notice tone="warning">{error}{visible.length > 0 && " Showing the last available samples."}</Notice>}
       <div className="grid items-stretch gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <MetricChart title="Prefill throughput" unit="tokens/s" description="All prompt tokens, including cache hits."
-          samples={throughputSamples} series={[prefill]} format={rate.format} formatAxis={compact.format} empty="Waiting for total prompt telemetry…" />
+          samples={workerSamples} series={[prefill]} format={rate.format} formatAxis={compact.format} empty="Waiting for total prompt telemetry…" />
         <MetricChart title="Uncached input" unit="tokens/s" description="Prompt tokens computed on the worker."
-          samples={throughputSamples} series={[uncached]} format={rate.format} formatAxis={compact.format} empty="Waiting for uncached input telemetry…" />
+          samples={workerSamples} series={[uncached]} format={rate.format} formatAxis={compact.format} empty="Waiting for uncached input telemetry…" />
         <MetricChart title="Output throughput" unit="tokens/s" description="Output tokens generated by the worker."
-          samples={throughputSamples} series={[throughput]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker output telemetry…" />
-        <MetricChart title="Time to first useful output" unit="ms" description="p50 and p95 over the preceding minute."
+          samples={workerSamples} series={[throughput]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker output telemetry…" />
+        <MetricChart title="Time to first model token" unit="ms" description="Each point covers the preceding minute."
           samples={visible} series={latency} format={wholeNumber.format} formatAxis={compact.format}
-          empty="Waiting for first useful output…" step />
-        <MetricChart title="Live requests" description="Admitted requests and requests on a worker."
-          samples={visible} series={requests} format={wholeNumber.format}
+          summaryLabel="Window percentiles" summary={{
+            first_model_token_p50_ms: latencyWindow?.p50_ms,
+            first_model_token_p95_ms: latencyWindow?.p95_ms,
+            first_model_token_p99_ms: latencyWindow?.p99_ms,
+          }} empty="Waiting for first model tokens…" step />
+        <MetricChart title="Requests" description="All admitted requests, split by dispatch status."
+          samples={visible} series={requests} format={rate.format}
           formatAxis={wholeNumber.format} discrete step />
-        <MetricChart title="Queued requests" description="Admitted requests waiting for dispatch."
-          samples={visible} series={[queued]} format={wholeNumber.format}
-          formatAxis={wholeNumber.format} discrete step />
+        <MetricChart title="KV cache utilization" unit="%" description="Share of vLLM KV cache blocks in use."
+          samples={workerSamples} series={[kvCache]} format={rate.format} formatAxis={percentAxis}
+          maximum={100} empty="Waiting for vLLM KV cache telemetry…" step />
       </div>
     </section>
     <Checkpointing samples={visible} minutes={minutes} />
@@ -298,25 +329,25 @@ const workerRanges = [...ranges, "all"] as const;
 export function WorkerResourcesCharts({ workerId, active }: { workerId: string; active: boolean }) {
   const [pickedRange, setRange] = useState<(typeof workerRanges)[number]>();
   const minutes = pickedRange ?? (active ? 5 : "all");
-  const [result, setResult] = useState<{ worker: string; minutes: typeof minutes; samples: ResourcePoint[]; error: string }>();
+  const [result, setResult] = useState<{ worker: string; minutes: typeof minutes; history?: ResourceHistory; error: string }>();
 
   useEffect(() => {
     const controller = new AbortController();
-    const range = minutes === "all" ? "" : "?minutes=" + minutes;
+    const range = minutes === "all" ? "" : "&minutes=" + minutes;
     let pending = false;
     async function refresh() {
       if (pending) return;
       pending = true;
       try {
-        const response = await apiFetch("/api/workers/" + encodeURIComponent(workerId) + "/resources" + range,
+        const response = await apiFetch("/api/workers/" + encodeURIComponent(workerId) + "/resources?summary=true" + range,
           { signal: controller.signal });
         if (!response.ok) throw new Error("Could not load worker telemetry (HTTP " + response.status + ").");
-        const samples: ResourcePoint[] = await response.json();
-        if (!controller.signal.aborted) setResult({ worker: workerId, minutes, samples, error: "" });
+        const history: ResourceHistory = await response.json();
+        if (!controller.signal.aborted) setResult({ worker: workerId, minutes, history, error: "" });
       } catch (error) {
         if (!controller.signal.aborted) setResult(previous => ({
           worker: workerId, minutes, error: errorMessage(error),
-          samples: previous?.worker === workerId && previous.minutes === minutes ? previous.samples : [],
+          history: previous?.worker === workerId && previous.minutes === minutes ? previous.history : undefined,
         }));
       } finally {
         pending = false;
@@ -328,7 +359,8 @@ export function WorkerResourcesCharts({ workerId, active }: { workerId: string; 
   }, [workerId, active, minutes]);
 
   const current = result?.worker === workerId && result.minutes === minutes ? result : undefined;
-  const samples = current?.samples ?? [];
+  const samples = current?.history?.samples ?? [];
+  const means = current?.history?.means;
   const latest = samples.at(-1);
   const span = (latest?.timestamp_ms ?? 0) - (samples[0]?.timestamp_ms ?? 0);
   const gap = Math.max(12_000, span / 200);
@@ -345,7 +377,6 @@ export function WorkerResourcesCharts({ workerId, active }: { workerId: string; 
     const unit = byteUnit(hardware.reduce((max, point) => Math.max(max, point[key] ?? 0), 0));
     return (value: number) => formatBytes(value, unit, " ");
   };
-  const percentAxis = (value: number) => rate.format(value) + "%";
   const empty = !current ? "Loading worker telemetry…" :
     current.error && !samples.length ? "Worker telemetry could not be loaded." :
     samples.length ? "No samples for this metric." : active ? "Waiting for worker telemetry…" : "No telemetry was saved for this worker.";
@@ -360,15 +391,15 @@ export function WorkerResourcesCharts({ workerId, active }: { workerId: string; 
     {current?.error && <Notice tone="warning">{current.error}{samples.length > 0 && " Showing the last available samples."}</Notice>}
     <div className="grid items-stretch gap-3 sm:grid-cols-2">
       <MetricChart title="CPU utilization" unit="%" description="Busy CPU time across the worker VM."
-        samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} historical />
+        samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} summary={means} maximum={100} empty={empty} historical />
       <MetricChart title="GPU utilization" unit="%" description="Time the GPU spends executing work."
-        samples={hardware} series={[gpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} historical />
+        samples={hardware} series={[gpu]} format={rate.format} formatAxis={percentAxis} summary={means} maximum={100} empty={empty} historical />
       <MetricChart title="RAM usage" description="Memory in use on the worker VM."
         samples={hardware} series={[ram]} format={formatBytes} formatAxis={memoryAxis("ram_total_bytes")}
-        capacity={latest?.ram_total_bytes} empty={empty} historical />
+        summary={means} capacity={latest?.ram_total_bytes} empty={empty} historical />
       <MetricChart title="VRAM usage" description="Device memory used by the GPU."
         samples={hardware} series={[vram]} format={formatBytes} formatAxis={memoryAxis("vram_total_bytes")}
-        capacity={latest?.vram_total_bytes} empty={empty} historical />
+        summary={means} capacity={latest?.vram_total_bytes} empty={empty} historical />
     </div>
   </section>;
 }

@@ -1,7 +1,12 @@
 use crate::app::Shared;
-use axum::{Json, extract::State, http::header, response::IntoResponse};
+use axum::{
+    Json,
+    extract::{Query, State},
+    http::header,
+    response::{IntoResponse, Response},
+};
 use inferic_protocol::WorkerResources;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, VecDeque},
     sync::{
@@ -25,6 +30,7 @@ pub struct LiveMetrics {
     dispatched: AtomicU64,
     history: Mutex<VecDeque<Sample>>,
     first_output: Mutex<RecentLatencies>,
+    first_model_token: Mutex<RecentLatencies>,
     checkpoint: Mutex<CheckpointActivity>,
     pressure: Mutex<HashMap<Uuid, inferic_protocol::checkpoints::Pressure>>,
     resources: Mutex<HashMap<Uuid, (Instant, WorkerResources)>>,
@@ -34,31 +40,47 @@ pub struct LiveMetrics {
 struct RecentLatencies(VecDeque<(Instant, u64)>);
 
 impl RecentLatencies {
-    fn prune(&mut self, now: Instant) {
+    fn prune(&mut self, now: Instant, retention: Duration) {
         while self
             .0
             .front()
-            .is_some_and(|(at, _)| now.duration_since(*at) >= LATENCY_WINDOW)
+            .is_some_and(|(at, _)| now.duration_since(*at) >= retention)
         {
             self.0.pop_front();
         }
     }
 
     fn record(&mut self, now: Instant, latency_ms: u64) {
-        self.prune(now);
         self.0.push_back((now, latency_ms));
     }
 
-    fn percentiles(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
-        self.prune(now);
-        if self.0.is_empty() {
-            return (None, None);
+    fn percentiles(&self, end: Instant, window: Duration) -> LatencyPercentiles {
+        let mut sorted: Vec<_> = self
+            .0
+            .iter()
+            .rev()
+            .skip_while(|(at, _)| *at > end)
+            .take_while(|(at, _)| end.duration_since(*at) < window)
+            .map(|(_, latency)| *latency)
+            .collect();
+        if sorted.is_empty() {
+            return LatencyPercentiles::default();
         }
-        let mut sorted: Vec<_> = self.0.iter().map(|(_, latency)| *latency).collect();
         sorted.sort_unstable();
-        let rank = |percent: usize| sorted[(sorted.len() * percent).div_ceil(100) - 1];
-        (Some(rank(50)), Some(rank(95)))
+        let rank = |percent: usize| Some(sorted[(sorted.len() * percent).div_ceil(100) - 1]);
+        LatencyPercentiles {
+            p50_ms: rank(50),
+            p95_ms: rank(95),
+            p99_ms: rank(99),
+        }
     }
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct LatencyPercentiles {
+    p50_ms: Option<u64>,
+    p95_ms: Option<u64>,
+    p99_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -86,6 +108,8 @@ struct GatewayStats {
 
 #[derive(Clone, Copy, Serialize)]
 struct Sample {
+    #[serde(skip)]
+    sampled_at: Instant,
     timestamp_ms: u64,
     tokens_per_second: f64,
     live_requests: usize,
@@ -93,6 +117,9 @@ struct Sample {
     queued_requests: usize,
     first_useful_output_p50_ms: Option<u64>,
     first_useful_output_p95_ms: Option<u64>,
+    first_model_token_p50_ms: Option<u64>,
+    first_model_token_p95_ms: Option<u64>,
+    first_model_token_p99_ms: Option<u64>,
     gateway: GatewayStats,
     pending_checkpoint_bytes: u64,
     worker_checkpoint_buffer_bytes: u64,
@@ -105,6 +132,7 @@ struct Sample {
     output_tokens_per_second: Option<f64>,
     prefill_tokens_per_second: Option<f64>,
     prompt_tokens_per_second: Option<f64>,
+    kv_cache_percent: Option<f64>,
     worker_id: Option<Uuid>,
     worker: Option<WorkerResources>,
 }
@@ -116,6 +144,11 @@ impl LiveMetrics {
 
     pub fn record_first_output(&self, latency_ms: u64) {
         let mut recent = self.first_output.lock().unwrap();
+        recent.record(Instant::now(), latency_ms);
+    }
+
+    pub fn record_first_model_token(&self, latency_ms: u64) {
+        let mut recent = self.first_model_token.lock().unwrap();
         recent.record(Instant::now(), latency_ms);
     }
 
@@ -189,16 +222,54 @@ impl LiveMetrics {
     }
 }
 
-pub async fn history(State(app): State<Shared>) -> impl IntoResponse {
-    let points: Vec<_> = app
-        .metrics
-        .history
-        .lock()
-        .unwrap()
-        .iter()
-        .copied()
-        .collect();
-    ([(header::CACHE_CONTROL, "no-store")], Json(points))
+#[derive(Deserialize)]
+pub struct HistoryQuery {
+    minutes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct WindowHistory {
+    samples: Vec<Sample>,
+    latency: LatencyPercentiles,
+}
+
+pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery>) -> Response {
+    let headers = [(header::CACHE_CONTROL, "no-store")];
+    let Some(minutes) = query.minutes else {
+        let points: Vec<_> = app
+            .metrics
+            .history
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .collect();
+        return (headers, Json(points)).into_response();
+    };
+    if !(1..=RETENTION.as_secs() / 60).contains(&minutes) {
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    }
+    let window = Duration::from_secs(minutes * 60);
+    let response = {
+        // Read the observations and snapshots at the same retention boundary.
+        let recent = app.metrics.first_model_token.lock().unwrap();
+        let history = app.metrics.history.lock().unwrap();
+        match history.back() {
+            Some(last) => WindowHistory {
+                samples: history
+                    .iter()
+                    .filter(|point| last.sampled_at.duration_since(point.sampled_at) < window)
+                    .copied()
+                    .collect(),
+                latency: recent.percentiles(last.sampled_at, window),
+            },
+            None => WindowHistory {
+                samples: Vec::new(),
+                latency: LatencyPercentiles::default(),
+            },
+        }
+    };
+    (headers, Json(response)).into_response()
 }
 
 pub async fn sample(app: Shared) {
@@ -207,7 +278,7 @@ pub async fn sample(app: Shared) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    push_snapshot(&app, started_at, 0.0, None);
+    push_snapshot(&app, start, started_at, 0.0, None);
     let mut previous_cpu = process_cpu_seconds();
     let mut previous = start;
     let mut ticks = interval_at(start + PERIOD, PERIOD);
@@ -226,7 +297,7 @@ pub async fn sample(app: Shared) {
         let cpu_percent = current_cpu.zip(previous_cpu).map(|(current, previous)| {
             (current - previous).max(0.0) / elapsed.as_secs_f64() * 100.0
         });
-        push_snapshot(&app, timestamp_ms, tokens_per_second, cpu_percent);
+        push_snapshot(&app, now, timestamp_ms, tokens_per_second, cpu_percent);
         previous_cpu = current_cpu;
         previous = now;
     }
@@ -234,6 +305,7 @@ pub async fn sample(app: Shared) {
 
 fn push_snapshot(
     app: &Shared,
+    sampled_at: Instant,
     timestamp_ms: u64,
     tokens_per_second: f64,
     cpu_percent: Option<f64>,
@@ -247,9 +319,10 @@ fn push_snapshot(
     let dispatched_requests =
         (app.metrics.dispatched.load(Ordering::Relaxed) as usize).min(live_requests);
     let queued_requests = live_requests - dispatched_requests;
-    let (first_useful_output_p50_ms, first_useful_output_p95_ms) = {
+    let first_output = {
         let mut recent = app.metrics.first_output.lock().unwrap();
-        recent.percentiles(Instant::now())
+        recent.prune(sampled_at, LATENCY_WINDOW);
+        recent.percentiles(sampled_at, LATENCY_WINDOW)
     };
     let worker_id = app.current_worker_id();
     let worker = worker_id.and_then(|id| {
@@ -275,14 +348,21 @@ fn push_snapshot(
         })
     };
     let mut checkpoint = app.metrics.checkpoint.lock().unwrap();
+    let mut recent = app.metrics.first_model_token.lock().unwrap();
+    recent.prune(sampled_at, RETENTION);
+    let first_model_token = recent.percentiles(sampled_at, LATENCY_WINDOW);
     app.metrics.push(Sample {
+        sampled_at,
         timestamp_ms,
         tokens_per_second,
         live_requests,
         dispatched_requests,
         queued_requests,
-        first_useful_output_p50_ms,
-        first_useful_output_p95_ms,
+        first_useful_output_p50_ms: first_output.p50_ms,
+        first_useful_output_p95_ms: first_output.p95_ms,
+        first_model_token_p50_ms: first_model_token.p50_ms,
+        first_model_token_p95_ms: first_model_token.p95_ms,
+        first_model_token_p99_ms: first_model_token.p99_ms,
         gateway,
         pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
         worker_checkpoint_buffer_bytes,
@@ -295,6 +375,7 @@ fn push_snapshot(
         output_tokens_per_second: rates.and_then(|sample| sample.output_tokens_per_second),
         prefill_tokens_per_second: rates.and_then(|sample| sample.prefill_tokens_per_second),
         prompt_tokens_per_second: rates.and_then(|sample| sample.prompt_tokens_per_second),
+        kv_cache_percent: worker.and_then(|sample| sample.kv_cache_percent),
         worker_id,
         worker,
     });
@@ -358,25 +439,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_output_percentiles_use_only_the_trailing_minute() {
+    fn percentiles_use_raw_observations_within_the_requested_window() {
         let start = Instant::now();
         let mut recent = RecentLatencies::default();
-        assert_eq!(recent.percentiles(start), (None, None));
+        assert!(recent.percentiles(start, LATENCY_WINDOW).p50_ms.is_none());
         recent.record(start, 5_000);
-        for latency in (1..=20).rev() {
-            recent.record(start + Duration::from_secs(1), latency * 100);
+        for latency in (1..=100).rev() {
+            recent.record(start + Duration::from_secs(1), latency);
         }
+        recent.record(start + Duration::from_secs(61), 6_000);
+        let end = start + LATENCY_WINDOW;
+        let minute = recent.percentiles(end, LATENCY_WINDOW);
         assert_eq!(
-            recent.percentiles(start + LATENCY_WINDOW - Duration::from_millis(1)),
-            (Some(1_100), Some(2_000))
+            (minute.p50_ms, minute.p95_ms, minute.p99_ms),
+            (Some(50), Some(95), Some(99))
         );
+        let five = recent.percentiles(end, Duration::from_secs(300));
         assert_eq!(
-            recent.percentiles(start + LATENCY_WINDOW),
-            (Some(1_000), Some(1_900))
+            (five.p50_ms, five.p95_ms, five.p99_ms),
+            (Some(51), Some(96), Some(100))
         );
-        assert_eq!(
-            recent.percentiles(start + LATENCY_WINDOW + Duration::from_secs(1)),
-            (None, None)
-        );
+        let expired = recent.percentiles(end + RETENTION, RETENTION);
+        assert_eq!(expired.p50_ms, Some(6_000));
     }
 }

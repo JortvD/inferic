@@ -32,6 +32,20 @@ pub(crate) struct ResourceSample {
     vram_total_bytes: Option<i64>,
 }
 
+#[derive(Debug, Default, Serialize)]
+pub(crate) struct ResourceMeans {
+    cpu_percent: Option<f64>,
+    gpu_percent: Option<f64>,
+    ram_used_bytes: Option<f64>,
+    vram_used_bytes: Option<f64>,
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct ResourceHistory {
+    pub(crate) samples: Vec<ResourceSample>,
+    means: ResourceMeans,
+}
+
 impl Store {
     pub(crate) fn record_worker_resources(
         &self,
@@ -61,7 +75,8 @@ impl Store {
         &self,
         id: Uuid,
         minutes: Option<u16>,
-    ) -> Result<Option<Vec<ResourceSample>>> {
+        summarize: bool,
+    ) -> Result<Option<ResourceHistory>> {
         let id = id.to_string();
         let db = self.0.lock().unwrap();
         let exists: bool = db.query_row(
@@ -78,7 +93,7 @@ impl Store {
             |row| row.get(0),
         )?;
         let Some(last) = last else {
-            return Ok(Some(Vec::new()));
+            return Ok(Some(ResourceHistory::default()));
         };
         let cutoff = minutes.map_or(i64::MIN, |minutes| last - i64::from(minutes) * 60_000);
         let first: i64 = db.query_row(
@@ -88,7 +103,7 @@ impl Store {
             |row| row.get(0),
         )?;
         // Use the time index to select the latest real sample per bucket.
-        // Include the first point and keep the last point exact for the summary.
+        // Keep both ends of the selected range in the plotted samples.
         let step = (last - first) / (MAX_POINTS - 1) + 1;
         let mut query = db.prepare(
             "WITH RECURSIVE buckets(start) AS (
@@ -108,7 +123,7 @@ impl Store {
              WHERE s.worker_id=:id AND s.timestamp_ms=selected.timestamp_ms
              ORDER BY s.timestamp_ms",
         )?;
-        let points = query
+        let samples = query
             .query_map(
                 named_params! { ":id": id, ":first": first, ":last": last, ":step": step },
                 |row| {
@@ -124,7 +139,24 @@ impl Store {
                 },
             )?
             .collect::<rusqlite::Result<_>>()?;
-        Ok(Some(points))
+        let means = if summarize {
+            db.query_row(
+                "SELECT avg(cpu_percent), avg(gpu_percent), avg(ram_used_bytes), avg(vram_used_bytes)
+                 FROM worker_resource_samples WHERE worker_id=?1 AND timestamp_ms>=?2",
+                params![id, cutoff],
+                |row| {
+                    Ok(ResourceMeans {
+                        cpu_percent: row.get(0)?,
+                        gpu_percent: row.get(1)?,
+                        ram_used_bytes: row.get(2)?,
+                        vram_used_bytes: row.get(3)?,
+                    })
+                },
+            )?
+        } else {
+            ResourceMeans::default()
+        };
+        Ok(Some(ResourceHistory { samples, means }))
     }
 }
 
@@ -164,16 +196,25 @@ mod tests {
             .unwrap();
             tx.commit().unwrap();
         }
-        let full = db.worker_resources(worker, None).unwrap().unwrap();
+        let full = db.worker_resources(worker, None, true).unwrap().unwrap();
+        assert_eq!(full.means.cpu_percent, Some(49.5));
+        assert!(full.means.gpu_percent.is_none());
+        let full = full.samples;
         assert!(full.len() <= MAX_POINTS as usize);
         assert!(full.len() > 400);
         assert_eq!(full.first().unwrap().timestamp_ms, 0);
         assert_eq!(full.last().unwrap().timestamp_ms, 1499 * 5000);
         assert_eq!(full.last().unwrap().cpu_percent, Some(99.0));
-        let recent = db.worker_resources(worker, Some(1)).unwrap().unwrap();
+        let recent = db.worker_resources(worker, Some(1), true).unwrap().unwrap();
+        assert_eq!(recent.means.cpu_percent, Some(93.0));
+        let recent = recent.samples;
         assert_eq!(recent.len(), 13);
         assert_eq!(recent[0].timestamp_ms, (1499 - 12) * 5000);
         assert!(recent.iter().all(|point| point.gpu_percent.is_none()));
-        assert!(db.worker_resources(Uuid::new_v4(), None).unwrap().is_none());
+        assert!(
+            db.worker_resources(Uuid::new_v4(), None, false)
+                .unwrap()
+                .is_none()
+        );
     }
 }

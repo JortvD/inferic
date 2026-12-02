@@ -301,6 +301,8 @@ async fn stop_worker(
 #[derive(Deserialize)]
 struct WorkerResourcesQuery {
     minutes: Option<u16>,
+    #[serde(default)]
+    summary: bool,
 }
 
 async fn worker_resources(
@@ -317,16 +319,19 @@ async fn worker_resources(
             "Choose a range from 1 to 1440 minutes.",
         ));
     }
-    let samples =
-        tokio::task::spawn_blocking(move || app.store.worker_resources(id, query.minutes))
-            .await
-            .map_err(|error| internal(error.into()))?
-            .map_err(internal)?
-            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))?;
-    Ok((
-        [(axum::http::header::CACHE_CONTROL, "no-store")],
-        Json(samples),
-    ))
+    let history = tokio::task::spawn_blocking(move || {
+        app.store.worker_resources(id, query.minutes, query.summary)
+    })
+    .await
+    .map_err(|error| internal(error.into()))?
+    .map_err(internal)?
+    .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))?;
+    let headers = [(axum::http::header::CACHE_CONTROL, "no-store")];
+    Ok(if query.summary {
+        (headers, Json(history)).into_response()
+    } else {
+        (headers, Json(history.samples)).into_response()
+    })
 }
 
 async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {

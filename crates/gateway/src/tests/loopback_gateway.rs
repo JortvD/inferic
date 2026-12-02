@@ -612,6 +612,7 @@ async fn worker_resources_survive_release_and_gateway_restart() {
                 output_tokens_per_second: Some(51.0),
                 prefill_tokens_per_second: None,
                 prompt_tokens_per_second: None,
+                kv_cache_percent: None,
             },
         };
         let path = format!("/api/workers/{id}/resources");
@@ -646,6 +647,10 @@ async fn worker_resources_survive_release_and_gateway_restart() {
         let gateway = LoopbackGateway::start(&restarted).await;
         assert_eq!(gateway.get(&path).await, saved);
         assert_eq!(gateway.get(&format!("{path}?minutes=1")).await, saved);
+        let history = gateway.get(&format!("{path}?minutes=1&summary=true")).await;
+        assert_eq!(history["samples"], saved);
+        assert_eq!(history["means"]["cpu_percent"], 29.0);
+        assert_eq!(history["means"]["gpu_percent"], 84.0);
     })
     .await
     .expect("LoopbackWorker telemetry should survive release and restart");

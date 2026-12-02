@@ -54,12 +54,15 @@ fn samples(text: &str) -> impl Iterator<Item = (&str, f64)> {
 }
 
 #[derive(Default)]
-pub struct TokenCounters([BTreeMap<String, f64>; 3]);
+pub struct EngineMetrics {
+    counters: [BTreeMap<String, f64>; 3],
+    pub kv_cache_percent: Option<f64>,
+}
 
-impl TokenCounters {
+impl EngineMetrics {
     pub fn rates_since(&self, previous: &Self, seconds: f64) -> [Option<f64>; 3] {
         std::array::from_fn(|i| {
-            let (new, old) = (&self.0[i], &previous.0[i]);
+            let (new, old) = (&self.counters[i], &previous.counters[i]);
             if seconds <= 0.0 || new.is_empty() || new.len() != old.len() {
                 return None;
             }
@@ -73,15 +76,20 @@ impl TokenCounters {
     }
 }
 
-pub async fn throughput_counters(client: &Client) -> Option<TokenCounters> {
-    Some(parse_throughput(&scrape(client).await?))
+pub async fn live_metrics(client: &Client) -> Option<EngineMetrics> {
+    Some(parse_live_metrics(&scrape(client).await?))
 }
 
-fn parse_throughput(text: &str) -> TokenCounters {
-    let mut totals = TokenCounters::default();
+fn parse_live_metrics(text: &str) -> EngineMetrics {
+    let mut metrics = EngineMetrics::default();
     for (series, value) in samples(text).filter(|(_, counter)| *counter >= 0.0) {
         let (metric, labels) = series.split_once('{').unwrap_or((series, ""));
         let index = match metric {
+            "kv_cache_usage_perc" => {
+                // Each Inferic worker runs one engine. vLLM reports a fraction of KV blocks.
+                metrics.kv_cache_percent = (value <= 1.0).then_some(value * 100.0);
+                continue;
+            }
             "generation_tokens_total" => 0,
             "prompt_tokens_total" => 1,
             "prompt_tokens_by_source_total"
@@ -94,9 +102,9 @@ fn parse_throughput(text: &str) -> TokenCounters {
             }
             _ => continue,
         };
-        totals.0[index].insert(labels.to_owned(), value);
+        metrics.counters[index].insert(labels.to_owned(), value);
     }
-    totals
+    metrics
 }
 
 #[cfg(test)]
@@ -106,7 +114,7 @@ mod tests {
     #[test]
     fn throughput_distinguishes_total_prefill_from_uncached_local_work() {
         let sample = |out, prompt, uncached| {
-            parse_throughput(&format!(
+            parse_live_metrics(&format!(
                 r#"
 vllm:generation_tokens_total{{engine="0"}} {out}
 vllm:generation_tokens_total{{engine="1"}} 3
@@ -131,7 +139,7 @@ vllm:prompt_tokens_by_source_total{{source="external_kv_transfer",engine="0"}} 2
             [None, Some(20.0), Some(4.0)]
         );
         assert_eq!(
-            parse_throughput(r#"vllm:generation_tokens_total{engine="0"} 20"#)
+            parse_live_metrics(r#"vllm:generation_tokens_total{engine="0"} 20"#)
                 .rates_since(&baseline, 5.0),
             [None; 3]
         );
@@ -140,15 +148,31 @@ vllm:prompt_tokens_by_source_total{{source="external_kv_transfer",engine="0"}} 2
 
     #[test]
     fn missing_or_invalid_counters_leave_a_gap_without_erasing_other_metrics() {
-        let valid = parse_throughput(
+        let valid = parse_live_metrics(
             "vllm:prompt_tokens_total 50
 vllm:generation_tokens_total 20",
         );
-        let bad = parse_throughput(
+        let bad = parse_live_metrics(
             "vllm:prompt_tokens_total -1
 vllm:generation_tokens_total 25",
         );
         assert_eq!(bad.rates_since(&valid, 5.0), [Some(1.0), None, None]);
         assert_eq!(valid.rates_since(&bad, 5.0), [None; 3]);
+    }
+
+    #[test]
+    fn converts_the_kv_cache_gauge_to_a_percentage_even_without_counters() {
+        let gauge = |value| {
+            parse_live_metrics(&format!(
+                r#"vllm:kv_cache_usage_perc{{engine="0"}} {value}"#
+            ))
+            .kv_cache_percent
+        };
+        assert_eq!(gauge("0.625"), Some(62.5));
+        assert_eq!(gauge("0"), Some(0.0));
+        for invalid in ["NaN", "-0.1", "1.1"] {
+            assert_eq!(gauge(invalid), None);
+        }
+        assert_eq!(parse_live_metrics("").kv_cache_percent, None);
     }
 }

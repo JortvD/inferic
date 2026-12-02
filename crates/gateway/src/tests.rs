@@ -2424,7 +2424,17 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
         &active,
         id,
         0,
-        Some(chunk(vec![1, 2, 3, 4], "Hi")),
+        Some(chunk(vec![1, 2], "Think")),
+        vec![json!({"type":"response.reasoning_text.delta","delta":"Think"})],
+    )
+    .await;
+    body.next().await.unwrap().unwrap();
+    tokio::time::advance(Duration::from_millis(300)).await;
+    frame(
+        &active,
+        id,
+        1,
+        Some(chunk(vec![3, 4], "Hi")),
         vec![text_delta("Hi")],
     )
     .await;
@@ -2441,9 +2451,10 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             output_tokens_per_second: Some(125.0),
             prefill_tokens_per_second: Some(250.0),
             prompt_tokens_per_second: Some(400.0),
+            kv_cache_percent: Some(62.5),
         },
     );
-    tokio::time::advance(Duration::from_millis(1700)).await;
+    tokio::time::advance(Duration::from_millis(1400)).await;
     tokio::task::yield_now().await;
 
     let endpoint = || {
@@ -2478,8 +2489,13 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points[1]["dispatched_requests"], 1);
     assert_eq!(points[1]["queued_requests"], 0);
     assert!(points[0]["first_useful_output_p50_ms"].is_null());
-    assert_eq!(points[1]["first_useful_output_p50_ms"], 300);
-    assert_eq!(points[1]["first_useful_output_p95_ms"], 300);
+    assert_eq!(points[1]["first_useful_output_p50_ms"], 600);
+    assert_eq!(points[1]["first_useful_output_p95_ms"], 600);
+    assert!(points[0]["first_model_token_p50_ms"].is_null());
+    assert_eq!(points[1]["first_model_token_p50_ms"], 300);
+    assert_eq!(points[1]["first_model_token_p95_ms"], 300);
+    assert_eq!(points[1]["first_model_token_p99_ms"], 300);
+    assert_eq!(points[1]["kv_cache_percent"], 62.5);
     assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
     assert!(points[0]["worker"].is_null());
     assert_eq!(points[1]["worker_id"], active.id.to_string());
@@ -2489,7 +2505,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(queued.status(), StatusCode::OK);
     let batch = protocol::CheckpointBatch {
         first: 0,
-        end: 1,
+        end: 2,
         object: protocol::CheckpointObject {
             key: "test-checkpoint".into(),
             bytes: 42,
@@ -2516,14 +2532,38 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(12)).await;
     tokio::task::yield_now().await;
-    let response = admin.oneshot(endpoint()).await.unwrap();
+    let response = admin.clone().oneshot(endpoint()).await.unwrap();
     let points: Vec<Value> =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert!(points.last().unwrap()["worker"].is_null());
     let latest = points.last().unwrap();
     assert!(latest["output_tokens_per_second"].is_null());
+    assert!(latest["kv_cache_percent"].is_null());
     assert_eq!(latest["confirmed_checkpoint_batches"], 0);
     assert!(latest["checkpoint_failed_at"].is_number());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    tokio::task::yield_now().await;
+    for (minutes, expected) in [(1, Value::Null), (5, json!(300))] {
+        let response = admin
+            .clone()
+            .oneshot(
+                Request::get(format!("/api/metrics?minutes={minutes}"))
+                    .header("host", "127.0.0.1:8781")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let history: Value =
+            serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        assert_eq!(history["latency"]["p50_ms"], expected);
+        assert_eq!(history["latency"]["p95_ms"], expected);
+        assert_eq!(history["latency"]["p99_ms"], expected);
+        assert!(
+            history["samples"].as_array().unwrap().last().unwrap()["first_model_token_p50_ms"]
+                .is_null()
+        );
+    }
     sampler.abort();
 }
 

@@ -757,7 +757,9 @@ async fn stream(
             };
             if tokens > 0 {
                 app.metrics.record_tokens(tokens);
-                timing.tokens(ingress, received, tokens as u64);
+                if let Some(latency_ms) = timing.tokens(ingress, received, tokens as u64) {
+                    app.metrics.record_first_model_token(latency_ms);
+                }
                 deadline = Instant::now() + DEADLINE;
             }
             for event in &events {

@@ -1,4 +1,4 @@
-use crate::engine::metrics::TokenCounters;
+use crate::engine::metrics::EngineMetrics;
 use inferic_protocol::{Report, WorkerResources};
 use std::time::Duration;
 use tokio::{
@@ -30,7 +30,7 @@ pub async fn sample(
                 if !serving_now {
                     None
                 } else {
-                    crate::engine::metrics::throughput_counters(&client)
+                    crate::engine::metrics::live_metrics(&client)
                         .await
                         .map(|counters| (Instant::now(), counters))
                 }
@@ -55,6 +55,9 @@ pub async fn sample(
             prompt_tokens_per_second,
             prefill_tokens_per_second,
         ] = token_rates(last_counters.as_ref(), counters.as_ref());
+        let kv_cache_percent = counters
+            .as_ref()
+            .and_then(|(_, metrics)| metrics.kv_cache_percent);
         last_counters = counters;
         let sample = WorkerResources {
             cpu_percent,
@@ -66,6 +69,7 @@ pub async fn sample(
             output_tokens_per_second,
             prefill_tokens_per_second,
             prompt_tokens_per_second,
+            kv_cache_percent,
         };
         if matches!(
             reports.try_send(Report::Resources { sample }),
@@ -76,7 +80,7 @@ pub async fn sample(
     }
 }
 
-type Counters = (Instant, TokenCounters);
+type Counters = (Instant, EngineMetrics);
 
 fn token_rates(previous: Option<&Counters>, current: Option<&Counters>) -> [Option<f64>; 3] {
     let Some(((before, old), (now, new))) = previous.zip(current) else {

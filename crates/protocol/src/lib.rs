@@ -288,6 +288,8 @@ pub struct WorkerResources {
     /// Locally computed prompt tokens. Keep this field for compatibility with older workers.
     pub prefill_tokens_per_second: Option<f64>,
     pub prompt_tokens_per_second: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kv_cache_percent: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]

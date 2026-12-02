@@ -708,7 +708,7 @@ mod tests {
         let path = dir.0.join("costs.sqlite3");
         let store = Store::open(&path).unwrap();
         let key = store
-            .create_api_key("costs", None, None)
+            .create_api_key("costs", None, false, None)
             .unwrap()
             .unwrap()
             .id

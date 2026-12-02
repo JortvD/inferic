@@ -469,11 +469,40 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         StatusCode::NOT_FOUND
     );
     assert!(app.store.authenticate_api_key(key).unwrap().is_some());
+    let (status, quick, _) = call(
+        &router, origin, "/api/keys/codex", Some(&users[0]), Some(json!({})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (status, alice_keys, _) = call(&router, origin, "/api/keys", Some(&users[0]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let list = alice_keys.as_array().unwrap();
+    let regular = list.iter().find(|row| row["id"] == key_id).unwrap();
+    assert_eq!(regular["revoke_on_inactive"], false);
+    let quick_row = list.iter().find(|row| row["id"] == quick["id"]).unwrap();
+    assert_eq!(quick_row["owner"], "alice");
+    assert_eq!(quick_row["kind"], "codex");
+    assert_eq!(quick_row["revoke_on_inactive"], true);
+    assert!(quick_row.get("key").is_none());
+    assert_eq!(
+        call(&router, origin, "/api/keys/codex", None, Some(json!({}))).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+    let (status, scoped, _) = call(&router, origin, "/api/keys", Some(&users[1]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(scoped, json!([]));
+    let (status, opt_in, _) = call(
+        &router, origin, "/api/keys", Some(&users[1]),
+        Some(json!({"name":"Short-lived","revoke_on_inactive":true})),
+    ).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let (_, bob_keys, _) = call(&router, origin, "/api/keys", Some(&users[1]), None).await;
+    assert_eq!(bob_keys[0]["id"], opt_in["id"]);
+    assert_eq!(bob_keys[0]["revoke_on_inactive"], true);
 
     let alice_request = Uuid::new_v4();
     assert!(app.store.admit_request(alice_request, key_id).unwrap());
     assert!(app.store.revoke_api_key(Uuid::parse_str(key_id).unwrap(), Some("alice")).unwrap());
-    let bob_key = app.store.create_api_key("Bob's key", None, Some("bob")).unwrap().unwrap();
+    let bob_key = app.store.create_api_key("Bob's key", None, false, Some("bob")).unwrap().unwrap();
     let bob_request = Uuid::new_v4();
     assert!(app.store.admit_request(bob_request, &bob_key.id.to_string()).unwrap());
     let unowned_request = Uuid::new_v4();
@@ -526,7 +555,7 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
     assert_eq!(page["total"], 3);
     assert_eq!(call(&router, origin, "/api/requests", None, None).await.0, StatusCode::UNAUTHORIZED);
 
-    let alice_active = app.store.create_api_key("Active", None, Some("alice")).unwrap().unwrap();
+    let alice_active = app.store.create_api_key("Active", None, false, Some("alice")).unwrap().unwrap();
 
     let cross_origin = Request::post("/api/keys")
         .header("host", host)
@@ -844,7 +873,7 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
             .unwrap()
     );
     let generated = store
-        .create_api_key("Tracked", None, None)
+        .create_api_key("Tracked", None, false, None)
         .unwrap()
         .unwrap();
     let id = store.authenticate_api_key(&generated.key).unwrap().unwrap();
@@ -3262,7 +3291,7 @@ async fn opted_in_client_replays_live_and_terminal_events_under_the_same_key() {
 fn create_inference_key(app: &Shared) -> (String, Uuid) {
     let created = app
         .store
-        .create_api_key("another client", None, None)
+        .create_api_key("another client", None, false, None)
         .unwrap()
         .unwrap();
     (created.key, created.id)

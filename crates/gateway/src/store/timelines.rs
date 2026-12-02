@@ -243,7 +243,7 @@ mod tests {
         let store = Store::open(&db_path).unwrap();
         let id = Uuid::new_v4();
         let key = store
-            .create_api_key("timeline", None, None)
+            .create_api_key("timeline", None, false, None)
             .unwrap()
             .unwrap();
         assert!(store.admit_request(id, &key.id.to_string()).unwrap());

@@ -204,7 +204,7 @@ mod tests {
         let dir = TestDir::new();
         let db = Store::open(&dir.0.join("requests.sqlite3")).unwrap();
         let key = db
-            .create_api_key("fixture", None, None)
+            .create_api_key("fixture", None, false, None)
             .unwrap()
             .unwrap()
             .id;

@@ -68,22 +68,7 @@ impl Store {
         db.execute_batch(benchmarks::SCHEMA)?;
         let upgrade = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         upgrade.execute_batch(accounts::SCHEMA)?;
-        upgrade.execute_batch(keys::SCHEMA)?;
-        let key_owner: bool = upgrade.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('api_keys') WHERE name='owner')",
-            [],
-            |row| row.get(0),
-        )?;
-        if !key_owner {
-            upgrade.execute(
-                "ALTER TABLE api_keys ADD COLUMN owner TEXT REFERENCES dashboard_users(username)",
-                [],
-            )?;
-        }
-        upgrade.execute(
-            "CREATE INDEX IF NOT EXISTS api_keys_owner ON api_keys(owner)",
-            [],
-        )?;
+        keys::upgrade(&upgrade)?;
         let key_column: bool = upgrade.query_row(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_timings') WHERE name='api_key_id')",
             [], |row| row.get(0),
@@ -204,8 +189,10 @@ impl Store {
         let tx = db.transaction()?;
         let now = now() as i64;
         if tx.execute(
-            "UPDATE api_keys SET last_used_at=?1, requests=requests+1
-             WHERE id=?2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?1)",
+            &format!(
+                "UPDATE api_keys SET last_used_at=?1, requests=requests+1 WHERE id=?2 AND {}",
+                keys::ACTIVE
+            ),
             params![now, key_id],
         )? == 0
         {
@@ -301,6 +288,7 @@ impl Store {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let cutoff = now().saturating_sub(86_400) as i64;
+        keys::revoke_inactive(&tx, now() as i64)?;
         checkpoints::expire(&tx)?;
         tx.execute(
             "DELETE FROM request_telemetry WHERE id IN (

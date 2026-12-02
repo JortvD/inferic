@@ -96,6 +96,7 @@ fn dashboard_routes(app: Shared) -> Router {
         )
         .route("/api/keys", get(api_keys).post(create_api_key))
         .route("/api/keys/{id}", post(edit_api_key))
+        .route("/api/keys/codex", post(create_codex_api_key))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
         .route("/api/requests", get(request_history))
         .route("/api/costs", get(costs))
@@ -365,6 +366,7 @@ struct KeySettings {
     name: String,
     expires_at: Option<i64>,
     replacement_for: Option<Uuid>,
+    revoke_on_inactive: Option<bool>,
 }
 
 impl KeySettings {
@@ -411,10 +413,33 @@ async fn create_api_key(
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
         Json(
             app.store
-                .create_api_key(name, expiry, replacement_owner.as_deref())
+                .create_api_key(
+                    name,
+                    expiry,
+                    settings.revoke_on_inactive.unwrap_or(false),
+                    replacement_owner.as_deref(),
+                )
                 .map_err(internal)?
                 .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "Account is disabled."))?,
         ),
+    ))
+}
+
+async fn create_codex_api_key(
+    State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, ApiError> {
+    same_origin(&headers)?;
+    let created = app
+        .store
+        .create_codex_api_key(principal.owner())
+        .map_err(internal)?
+        .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "Account is disabled."))?;
+    Ok((
+        StatusCode::CREATED,
+        [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+        Json(created),
     ))
 }
 
@@ -432,6 +457,12 @@ async fn edit_api_key(
             "Replacement applies only to new keys.",
         ));
     }
+    if settings.revoke_on_inactive.is_some() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Set inactivity revocation when generating a key.",
+        ));
+    }
     let (name, expiry) = settings.validate()?;
     if !app
         .store
@@ -440,7 +471,7 @@ async fn edit_api_key(
     {
         return Err(api_error(
             StatusCode::CONFLICT,
-            "Only active keys can be edited.",
+            "Only active standard keys can be edited.",
         ));
     }
     Ok(StatusCode::NO_CONTENT)

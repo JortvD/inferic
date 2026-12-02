@@ -47,7 +47,16 @@ impl Scores {
     }
 
     fn units(&self, platform: &str) -> u32 {
-        self.0.get(platform).copied().unwrap_or(SCALE)
+        self.0
+            .get(platform)
+            .copied()
+            .unwrap_or_else(|| match platform {
+                "gpu-h100-sxm" => 1_200,
+                "gpu-h200-sxm" => 1_720,
+                "gpu-b200-sxm" | "gpu-b200-sxm-a" => 2_870,
+                "gpu-rtx6000" | "gpu-rtx6000-a" => 640,
+                _ => SCALE,
+            })
     }
 
     pub fn values(&self) -> BTreeMap<&'static str, f64> {

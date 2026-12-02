@@ -3421,8 +3421,8 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     let defaults = crate::gpu_scores::Scores::load(&app.store)
         .unwrap()
         .values();
-    assert_eq!(defaults["gpu-b200-sxm"], 1.0);
-    assert_eq!(defaults["gpu-b200-sxm-a"], 1.0);
+    assert_eq!(defaults["gpu-b200-sxm"], 2.87);
+    assert_eq!(defaults["gpu-b200-sxm-a"], 2.87);
     assert_eq!(defaults["gpu-b300-sxm"], 1.0);
 
     let router = admin_router(app.clone());
@@ -3473,7 +3473,7 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     assert_eq!(dashboard["gpu_scores"]["gpu-b200-sxm"], 1.75);
     assert_eq!(dashboard["gpu_scores"]["gpu-b300-sxm"], 2.25);
     assert_eq!(dashboard["gpu_scores"]["gpu-h200-sxm"], 1.5);
-    assert_eq!(dashboard["gpu_scores"]["gpu-rtx6000"], 1.0);
+    assert_eq!(dashboard["gpu_scores"]["gpu-rtx6000"], 0.64);
     assert_eq!(dashboard["worker"]["offers"][0]["platform"], "gpu-h200-sxm");
     assert_eq!(dashboard["worker"]["offers"][2]["platform"], "gpu-b300-sxm");
     assert_eq!(

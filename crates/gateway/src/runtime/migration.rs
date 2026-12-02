@@ -562,6 +562,16 @@ mod tests {
         let app = app(&dir);
         let offers = offers();
         let cloud = loopback_installation(&offers.0);
+        Scores::from_values(
+            [
+                (offers.0.platform.clone(), 1.0),
+                (offers.1.platform.clone(), 1.0),
+            ]
+            .into(),
+        )
+        .unwrap()
+        .save(&app.store)
+        .unwrap();
         observe(&app, &cloud, &offers, Some(1_199_999));
         observe(&app, &cloud, &offers, Some(1_200_000));
         assert!(select(&app, &cloud, &offers.0).unwrap().is_none());

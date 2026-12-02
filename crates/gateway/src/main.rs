@@ -5,6 +5,7 @@ mod capacity;
 mod dashboard_auth;
 mod gpu_scores;
 mod http;
+mod inference;
 mod journal;
 mod metrics;
 mod replay;
@@ -64,6 +65,10 @@ async fn main() -> Result<()> {
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
     let capacity: capacity::CapacitySettings = store.get(capacity::SETTING)?.unwrap_or_default();
     capacity.validate().map_err(anyhow::Error::msg)?;
+    let inference: inference::Settings = store.get(inference::SETTING)?.unwrap_or_default();
+    inference
+        .validate(capacity.worker)
+        .map_err(anyhow::Error::msg)?;
     let warm_schedule = store
         .get::<warm_schedule::ScheduleSettings>(warm_schedule::SETTING)?
         .unwrap_or_default()
@@ -99,6 +104,7 @@ async fn main() -> Result<()> {
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
         capacity: Mutex::new(capacity),
+        inference: Mutex::new(inference),
         admission: capacity::Limit::new(capacity.total_requests),
         active: capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(paused),

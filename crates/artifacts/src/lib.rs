@@ -25,7 +25,7 @@ const GZIP_IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4
 pub const RELEASE: &str = "qwen38-27b-fp8-v1";
 pub const RUNTIME_PATH: &str = "runtime.tar"; // Legacy manifest entry.
 pub const IMAGE_DOWNLOAD_BYTES: u64 = 7_935_580_513;
-pub const CONTEXT_LIMIT: u32 = 65_536;
+pub const MAX_CONTEXT_WINDOW: u32 = 262_144;
 pub const PART_BYTES: u64 = 32 * 1024 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

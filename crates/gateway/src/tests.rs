@@ -13,7 +13,7 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
-use inferic_artifacts::CONTEXT_LIMIT;
+use inferic_artifacts::MAX_CONTEXT_WINDOW;
 use inferic_protocol::{self as protocol, Command, Report};
 use protocol::{Chunk, Frame};
 use serde_json::{Value, json};
@@ -97,6 +97,7 @@ fn app_with_store(store: store::Store) -> Shared {
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
         capacity: Mutex::new(capacity),
+        inference: Mutex::default(),
         admission: crate::capacity::Limit::new(capacity.total_requests),
         active: crate::capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(paused),
@@ -181,9 +182,9 @@ async fn context_exhaustion_is_distinct_from_an_output_limit() {
     let (worker, mut commands) = worker(&app);
     let router = public_router(app);
     for (limit, input, expected) in [
-        (None, 65_000, "response.failed"),
-        (Some(1_000), 65_000, "response.failed"),
-        (Some(536), 65_000, "response.incomplete"),
+        (None, MAX_CONTEXT_WINDOW - 536, "response.failed"),
+        (Some(1_000), MAX_CONTEXT_WINDOW - 536, "response.failed"),
+        (Some(536), MAX_CONTEXT_WINDOW - 536, "response.incomplete"),
         (None, 1_000, "response.incomplete"),
     ] {
         let body = json!({
@@ -1677,7 +1678,7 @@ impl LoopbackWorker {
 
     async fn ready(&mut self) {
         self.send(Report::Ready {
-            context: CONTEXT_LIMIT,
+            context: MAX_CONTEXT_WINDOW,
         })
         .await;
     }
@@ -1804,7 +1805,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
     assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
     worker
         .send(Report::Ready {
-            context: CONTEXT_LIMIT,
+            context: MAX_CONTEXT_WINDOW,
         })
         .await;
     let Some(SlotEvent::Connected(replacement)) = events.recv().await else {
@@ -3476,7 +3477,7 @@ async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacit
         };
         let (mut socket, _) = connect(runner).await.unwrap();
         assert!(matches!(command(&mut socket, |_| true).await, Command::Reliable { sequence: 1, .. }));
-        report(&mut socket, Report::Ready { context: CONTEXT_LIMIT }).await;
+        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW }).await;
         let SlotEvent::Connected(ready) = events.recv().await.unwrap() else { panic!("ready"); };
         app.ready.send_replace(Some(ready.clone()));
         let mut streams = Vec::new();
@@ -3519,7 +3520,7 @@ async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacit
         }
         report(&mut socket, Report::ControlAck { sequence: last_command }).await;
         frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
-        report(&mut socket, Report::Ready { context: CONTEXT_LIMIT }).await;
+        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW }).await;
         let SlotEvent::Connected(reconnected) = events.recv().await.unwrap() else { panic!("reconnect ready"); };
         assert!(Arc::ptr_eq(&ready, &reconnected));
         app.ready.send_replace(Some(reconnected));

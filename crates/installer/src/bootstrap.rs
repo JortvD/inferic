@@ -1,5 +1,5 @@
 use anyhow::Result;
-use inferic_artifacts::{CONTEXT_LIMIT, IMAGE, MODEL, RELEASE, REVISION};
+use inferic_artifacts::{IMAGE, MODEL, RELEASE, REVISION};
 use inferic_protocol::{
     BootstrapObject, WORKER_CONFIG_PATH, WorkerCapacity, WorkerConfig, WorkerMode,
 };
@@ -16,6 +16,7 @@ pub fn user_data(
     token: &str,
     mode: WorkerMode,
     capacity: WorkerCapacity,
+    context: u32,
     early: Option<Bootstrap>,
 ) -> Result<String> {
     let (binary, artifacts) = match early {
@@ -31,7 +32,7 @@ pub fn user_data(
         image: IMAGE.into(),
         model: MODEL.into(),
         revision: REVISION.into(),
-        context: CONTEXT_LIMIT,
+        context,
         capacity,
         bootstrap: artifacts,
     };
@@ -102,6 +103,7 @@ fn shell_quote(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inferic_artifacts::MAX_CONTEXT_WINDOW;
 
     #[test]
     fn user_data_runs_a_root_only_bootstrap_from_cloud_config() {
@@ -111,6 +113,7 @@ mod tests {
             "test-token",
             WorkerMode::Stage,
             WorkerCapacity::default(),
+            MAX_CONTEXT_WINDOW,
             None,
         )
         .unwrap();
@@ -131,7 +134,7 @@ mod tests {
         let config = config.split_once("\nINFERIC_CONFIG").unwrap().0;
         let decoded: WorkerConfig = serde_json::from_str(config).unwrap();
         assert!(decoded.mode == WorkerMode::Stage);
-        assert_eq!(decoded.context, CONTEXT_LIMIT);
+        assert_eq!(decoded.context, MAX_CONTEXT_WINDOW);
         assert_eq!(decoded.release, RELEASE);
     }
 }

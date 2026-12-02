@@ -17,7 +17,6 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use inferic_artifacts::CONTEXT_LIMIT;
 use inferic_protocol::{Command, checkpoints::Policy};
 use serde_json::{Value, json};
 use std::{
@@ -52,9 +51,10 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&headers, &app)?;
+    let context_window = app.inference_limits().context_window;
     Ok(Json(
         json!({"object":"list","data":[{"id":"inferic","object":"model","created":0,
-        "owned_by":"inferic","max_model_len":CONTEXT_LIMIT}]}),
+        "owned_by":"inferic","max_model_len":context_window}]}),
     ))
 }
 
@@ -534,6 +534,7 @@ async fn stream(
     let mut local_retry_used = false;
     let mut engine_recovery = false;
     let mut journal = Journal::new(id, &app.metrics);
+    let context_window = app.inference_limits().context_window;
     let output_limit = request["max_output_tokens"].as_u64();
     let mut request = Some(Arc::new(request));
     loop {
@@ -648,7 +649,7 @@ async fn stream(
                         false
                     });
                     for event in &mut events {
-                        label_context_exhaustion(event, output_limit);
+                        label_context_exhaustion(event, output_limit, context_window);
                     }
                     journal.normalize(&mut events);
                     (events, tokens, received)
@@ -803,7 +804,7 @@ async fn stream(
     }
 }
 
-fn label_context_exhaustion(event: &mut Value, output_limit: Option<u64>) {
+fn label_context_exhaustion(event: &mut Value, output_limit: Option<u64>, context_window: u32) {
     if event["type"] != "response.incomplete"
         || event["response"]["incomplete_details"]["reason"] != "max_output_tokens"
     {
@@ -817,7 +818,7 @@ fn label_context_exhaustion(event: &mut Value, output_limit: Option<u64>) {
     ) else {
         return;
     };
-    if input.saturating_add(output) < u64::from(CONTEXT_LIMIT)
+    if input.saturating_add(output) < u64::from(context_window)
         || output_limit.is_some_and(|limit| output >= limit)
     {
         return;

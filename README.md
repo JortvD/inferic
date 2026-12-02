@@ -83,6 +83,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Set price and placement rules | **Settings → Worker** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
+| Set the model context window and when Codex compacts | **Settings → Inference**. Automatic values use the worker KV cache budget. |
 | Improve cost estimates | **Settings → Worker → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a named key, see its usage and estimated cost, or revoke it |
 
@@ -93,6 +94,8 @@ Before a planned restart, select **Settings → Worker → Drain for restart** a
 ## Persistent Codex profile
 
 For repeated use or `codex exec`, copy [`inferic.config.toml`](deploy/inferic.config.toml) and [`inferic.models.json`](deploy/inferic.models.json) into your Codex configuration directory, normally `~/.codex`. In the profile, set `model_catalog_json` to the catalog’s absolute path and `base_url` to the inference URL from your dashboard.
+
+With automatic KV cache sizing, Inferic defaults to a 262,144-token context and a 229,376-token Codex compaction threshold. A smaller manually configured KV cache can lower the automatic values. Copy a fresh command from the dashboard after saving changes. For a persistent profile, match the effective values shown under **Settings → Inference** and set both context fields in the copied model catalog to the configured context window.
 
 Generate a named key under **Keys**, set it as `INFERIC_API_KEY` in the shell, and run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. Regular keys can opt into revocation after 24 hours of inactivity. Revoking a key prevents new requests and lets accepted requests finish.
 

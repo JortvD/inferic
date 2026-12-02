@@ -36,6 +36,7 @@ pub(crate) struct App {
     pub(crate) demand: AtomicUsize,
     pub(crate) wake: Notify,
     pub(crate) capacity: Mutex<CapacitySettings>,
+    pub(crate) inference: Mutex<crate::inference::Settings>,
     pub(crate) admission: Arc<Limit>,
     pub(crate) active: Arc<Limit>,
     pub(crate) paused: AtomicBool,
@@ -49,6 +50,11 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn inference_limits(&self) -> crate::inference::Limits {
+        let capacity = self.capacity.lock().unwrap();
+        self.inference.lock().unwrap().limits(capacity.worker)
+    }
+
     pub(crate) fn scheduled_worker(&self) -> bool {
         self.scheduled_worker_at(jiff::Timestamp::now())
     }

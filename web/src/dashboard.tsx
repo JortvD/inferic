@@ -1,7 +1,7 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { apiFetch, errorMessage, post } from "./api";
-import { codexCommand } from "./codex-command";
+import { codexCommand, type InferenceLimits } from "./codex-command";
 import { formatPrice } from "./format";
 import { CostPeriod, CostSummary, useCosts } from "./costs";
 import type { StagingStatus } from "./artifact-staging";
@@ -116,6 +116,8 @@ export interface Status {
   requests: number;
   idle_seconds: number;
   allocation_timeout_seconds: number;
+  inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };
+  inference_limits: InferenceLimits;
   capacity: CapacitySettings;
   gpu_scores: Record<string, number>;
   spot_penalty: SpotPenaltySettings;
@@ -238,9 +240,13 @@ function CodexQuickStart({ gateway }: { gateway: string }) {
     setError("");
     setMessage("");
     const command = manual ? Promise.resolve(manual) : post("/api/keys/codex", {}).then(async response => {
-      const { key } = await response.json();
+      const { key, inference } = await response.json();
       if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
-      return codexCommand(gateway, key);
+      if (!Number.isSafeInteger(inference?.context_window)
+        || !Number.isSafeInteger(inference?.auto_compact_token_limit)) {
+        throw new Error("The gateway returned invalid inference settings.");
+      }
+      return codexCommand(gateway, key, inference);
     });
     try {
       if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {

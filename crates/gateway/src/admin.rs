@@ -4,7 +4,7 @@ use crate::{
     dashboard_auth::{self, Auth, Listener, Principal},
     env,
     http::{ApiError, api_error, internal},
-    metrics, runtime, store,
+    inference, metrics, runtime, store,
     store::{
         request_history::{
             DEFAULT_PAGE_SIZE, Filters, MAX_PAGE_SIZE, Status as RequestStatus, Trigger,
@@ -54,6 +54,7 @@ fn dashboard_routes(app: Shared) -> Router {
     let web = env("INFERIC_WEB", "web/dist");
     Router::new()
         .route("/api/status", get(dashboard))
+        .route("/api/inference/settings", post(save_inference))
         .route(
             "/api/auth/login",
             post(dashboard_auth::login).layer(axum::extract::DefaultBodyLimit::max(4096)),
@@ -359,6 +360,11 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
             schedule.status(jiff::Timestamp::now()),
         )
     };
+    let (capacity, inference_settings, inference_limits) = {
+        let capacity = *app.capacity.lock().unwrap();
+        let settings = *app.inference.lock().unwrap();
+        (capacity, settings, settings.limits(capacity.worker))
+    };
     Ok(Json(json!({
         "schedule": schedule,
         "schedule_status": schedule_status,
@@ -375,7 +381,9 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
         "allocation_timeout_seconds": *app.allocation_timeout_secs.lock().unwrap(),
-        "capacity": *app.capacity.lock().unwrap(),
+        "capacity": capacity,
+        "inference_settings": inference_settings,
+        "inference_limits": inference_limits,
     })))
 }
 
@@ -468,7 +476,11 @@ async fn create_codex_api_key(
     Ok((
         StatusCode::CREATED,
         [(axum::http::header::CACHE_CONTROL, "private, no-store")],
-        Json(created),
+        Json(json!({
+            "id": created.id,
+            "key": created.key,
+            "inference": app.inference_limits()
+        })),
     ))
 }
 
@@ -928,6 +940,15 @@ async fn save_capacity(
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     let _admission = app.benchmark.lock().unwrap();
     let mut capacity = app.capacity.lock().unwrap();
+    let inference = *app.inference.lock().unwrap();
+    inference
+        .validate(settings.worker)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    require_context_change_idle(
+        &app,
+        inference.limits(capacity.worker),
+        inference.limits(settings.worker),
+    )?;
     app.store
         .put(capacity::SETTING, &settings)
         .map_err(internal)?;
@@ -935,6 +956,46 @@ async fn save_capacity(
     app.admission.resize(settings.total_requests);
     *capacity = settings;
     Ok(StatusCode::NO_CONTENT)
+}
+
+async fn save_inference(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(settings): Json<inference::Settings>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let _admission = app.benchmark.lock().unwrap();
+    let capacity = app.capacity.lock().unwrap();
+    let mut inference = app.inference.lock().unwrap();
+    settings
+        .validate(capacity.worker)
+        .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
+    require_context_change_idle(
+        &app,
+        inference.limits(capacity.worker),
+        settings.limits(capacity.worker),
+    )?;
+    app.store
+        .put(inference::SETTING, &settings)
+        .map_err(internal)?;
+    *inference = settings;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn require_context_change_idle(
+    app: &Shared,
+    current: inference::Limits,
+    next: inference::Limits,
+) -> Result<(), ApiError> {
+    if current.context_window != next.context_window
+        && (app.demand.load(Ordering::Acquire) > 0 || app.current_worker_id().is_some())
+    {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "Drain and pause the worker before changing the context window.",
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]

@@ -19,6 +19,58 @@ interface Placement {
   allowed_regions: string[];
 }
 
+export function InferenceSettings() {
+  const { status, loadError, refresh } = useStatus();
+  const [working, setWorking] = useState(false);
+  const [error, setError] = useState("");
+  const [saved, setSaved] = useState(false);
+
+  if (!status) return loadError ? <Notice tone="error">{loadError}</Notice> : <p className={muted}>Loading inference settings…</p>;
+  const { inference_settings: settings, inference_limits: limits } = status;
+  return <Card title="Context and compaction">
+    {loadError && <Notice tone="warning">{loadError}</Notice>}
+    {error && <Notice tone="error">{error}</Notice>}
+    {saved && <Notice tone="success">Inference settings updated.</Notice>}
+    <p className={muted}>Leave a field blank to use its automatic value. To change the context window, drain and pause in <a className={link} href="/settings?tab=worker">Worker settings</a>, then allow launches after saving. Copy a new Codex command to use the saved values.</p>
+    <form className="mt-4 space-y-3" key={JSON.stringify(settings)} onSubmit={async event => {
+      event.preventDefault();
+      const values = new FormData(event.currentTarget);
+      const tokens = (name: string) => {
+        const value = values.get(name);
+        return value === "" ? null : Number(value);
+      };
+      setWorking(true);
+      setError("");
+      setSaved(false);
+      try {
+        await post("/api/inference/settings", {
+          context_window: tokens("context"),
+          auto_compact_token_limit: tokens("compaction"),
+        });
+        await refresh();
+        setSaved(true);
+      } catch (problem) {
+        setError(errorMessage(problem));
+      } finally {
+        setWorking(false);
+      }
+    }}>
+      <label className="grid gap-1 text-sm text-slate-700">
+        Context window (tokens)
+        <Input type="number" name="context" min={4096} max={limits.max_context_window} step={1}
+          defaultValue={settings.context_window ?? ""} placeholder={String(limits.context_window)} />
+        <span className={muted}>Estimated ceiling with this KV cache budget is {limits.max_context_window.toLocaleString()} tokens.</span>
+      </label>
+      <label className="grid gap-1 text-sm text-slate-700">
+        Codex auto-compaction threshold (tokens)
+        <Input type="number" name="compaction" min={1} step={1}
+          defaultValue={settings.auto_compact_token_limit ?? ""} placeholder={String(limits.auto_compact_token_limit)} />
+      </label>
+      <Button type="submit" disabled={working}>Save inference settings</Button>
+    </form>
+  </Card>;
+}
+
 export function WorkerSettings() {
   const { status, loadError, refresh } = useStatus();
   const [actionError, setActionError] = useState("");

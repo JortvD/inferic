@@ -2,7 +2,7 @@ use inferic_protocol::WorkerCapacity;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-pub const BASE_KV_BYTES: u64 = 34 << 30;
+pub const BASE_KV_BYTES: u64 = WorkerCapacity::BASE_KV_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -98,14 +98,7 @@ impl EngineProfile {
     pub fn with_capacity(mut self, capacity: WorkerCapacity, vram_bytes: Option<u64>) -> Self {
         self.max_num_seqs = capacity.max_num_seqs;
         self.prefill_budget = capacity.max_num_batched_tokens;
-        self.kv_bytes = if capacity.kv_cache_gib == 0 {
-            // Keep the existing budget on 80 GiB workers and leave a share of
-            // additional memory for larger model-runner buffers and graphs.
-            let extra = vram_bytes.unwrap_or_default().saturating_sub(80 << 30);
-            BASE_KV_BYTES + extra / 4 * 3
-        } else {
-            u64::from(capacity.kv_cache_gib) << 30
-        };
+        self.kv_bytes = capacity.kv_cache_bytes(vram_bytes);
         self
     }
 

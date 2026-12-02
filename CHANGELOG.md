@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Added **Settings → Inference** for the context window and Codex auto-compaction. Automatic KV cache sizing defaults to a 262,144-token window and compaction at 229,376 tokens.
+
 ## v0.1.1
 
 - Made the spot GPU allocation timeout configurable under **Settings → Worker**, with a default of 120 seconds.

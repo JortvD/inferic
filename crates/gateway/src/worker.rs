@@ -758,7 +758,7 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                             ));
                         }
                         Report::Ready { context } => {
-                            if context == artifacts::CONTEXT_LIMIT {
+                            if context == app.inference_limits().context_window {
                                 worker.online(true);
                                 worker.announce(|| WorkerEvent::Wait {
                                     kind: WaitKind::WorkerReconnect,

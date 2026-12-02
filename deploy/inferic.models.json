@@ -13,8 +13,8 @@
       "default_reasoning_summary": "auto",
       "support_verbosity": false,
       "truncation_policy": { "mode": "bytes", "limit": 10000 },
-      "context_window": 65536,
-      "max_context_window": 65536,
+      "context_window": 262144,
+      "max_context_window": 262144,
       "experimental_supported_tools": [],
       "input_modalities": ["text", "image"]
     }

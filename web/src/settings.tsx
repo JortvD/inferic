@@ -5,11 +5,13 @@ import { muted, Page, PageHeading } from "./ui";
 const Benchmarks = lazy(() => import("./benchmarks").then(module => ({ default: module.Benchmarks })));
 const BenchmarkDetail = lazy(() => import("./benchmarks").then(module => ({ default: module.BenchmarkDetail })));
 const WorkerSettings = lazy(() => import("./infrastructure-settings").then(module => ({ default: module.WorkerSettings })));
+const InferenceSettings = lazy(() => import("./infrastructure-settings").then(module => ({ default: module.InferenceSettings })));
 const NebiusSettings = lazy(() => import("./infrastructure-settings").then(module => ({ default: module.NebiusSettings })));
 const Users = lazy(() => import("./users").then(module => ({ default: module.Users })));
 
 const tabs = [
   ["worker", "Worker"],
+  ["inference", "Inference"],
   ["nebius", "Nebius"],
   ["benchmarks", "Benchmarks"],
   ["users", "Users"],
@@ -30,6 +32,7 @@ export function Settings({ benchmarkId }: { benchmarkId?: string }) {
     </nav>
     <Suspense fallback={<p className={muted}>Loading settings…</p>}>
       {active === "worker" ? <WorkerSettings /> :
+        active === "inference" ? <InferenceSettings /> :
         active === "nebius" ? <NebiusSettings /> :
         active === "benchmarks" ? benchmarkId ? <BenchmarkDetail key={benchmarkId} id={benchmarkId} /> : <Benchmarks key={searchParams.get("before")} /> :
         <Users />}

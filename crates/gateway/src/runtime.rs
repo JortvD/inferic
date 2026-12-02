@@ -393,12 +393,19 @@ async fn open_slot(
         return Ok(None);
     }
     let capacity = app.capacity.lock().unwrap().worker;
+    let context = app
+        .inference
+        .lock()
+        .unwrap()
+        .limits(capacity)
+        .context_window;
     let cloud_init = installer::bootstrap::user_data(
         &app.origin,
         id,
         &token,
         WorkerMode::Infer,
         capacity,
+        context,
         bootstrap,
     )?;
     let trigger = if scheduled {

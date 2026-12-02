@@ -53,6 +53,17 @@ impl Default for WorkerCapacity {
 }
 
 impl WorkerCapacity {
+    pub const BASE_KV_BYTES: u64 = 34 << 30;
+
+    pub fn kv_cache_bytes(self, vram_bytes: Option<u64>) -> u64 {
+        if self.kv_cache_gib == 0 {
+            let extra = vram_bytes.unwrap_or_default().saturating_sub(80 << 30);
+            Self::BASE_KV_BYTES + extra / 4 * 3
+        } else {
+            u64::from(self.kv_cache_gib) << 30
+        }
+    }
+
     pub fn validate(self) -> Result<(), &'static str> {
         if !(1..=512).contains(&self.max_num_seqs) {
             return Err("Worker sequence slots must be between 1 and 512.");

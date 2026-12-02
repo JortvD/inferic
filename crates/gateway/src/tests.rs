@@ -1428,7 +1428,10 @@ impl LoopbackWorker {
                 }
                 command => command,
             };
-            if !matches!(command, Command::Consumed { .. } | Command::ControlAck { .. }) {
+            if !matches!(
+                command,
+                Command::Consumed { .. } | Command::ControlAck { .. }
+            ) {
                 return command;
             }
         }
@@ -2563,10 +2566,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
         panic!()
     };
     worker.send(Report::Preempting).await;
-    assert!(matches!(
-        events.recv().await,
-        Some(SlotEvent::Preempting)
-    ));
+    assert!(matches!(events.recv().await, Some(SlotEvent::Preempting)));
     assert!(app.benchmark.lock().unwrap().current.is_some());
     worker
         .send(Report::Benchmark {

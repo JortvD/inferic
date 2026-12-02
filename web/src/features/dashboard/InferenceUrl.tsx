@@ -12,7 +12,7 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
   return (
     <>
       <Card id="response-gateway" title="API endpoints" titleId="inference-endpoints-title" compact>
-        <div className="space-y-2">
+        <div className="grid items-start gap-3 lg:grid-cols-3">
           <CopyUrl label="Inference base URL" url={base} />
           <CopyUrl label="Chat Completions URL" url={`${base}/chat/completions`} />
           <CopyUrl label="Claude Messages URL" url={`${base}/messages`} />
@@ -29,7 +29,7 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
         }
         compact
       >
-        <div className="space-y-3">
+        <div className="grid items-start gap-3 lg:grid-cols-3">
           {clientCommands.map((client) => (
             <ClientQuickStart key={client.id} gateway={base} client={client} />
           ))}

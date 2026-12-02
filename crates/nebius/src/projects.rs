@@ -7,7 +7,40 @@ use crate::{
     },
 };
 
+use std::collections::{HashMap, HashSet};
+
 const VPC: &str = "https://vpc.api.nebius.cloud";
+
+fn match_runtime_images(
+    images: &[PublicImage],
+    platforms: &HashSet<String>,
+    matched: &mut HashMap<String, String>,
+) {
+    const AMD64: i32 = 1;
+    const READY: i32 = 2;
+    const CUDA13: &str = "ubuntu24.04-cuda13.0";
+    for image in images {
+        let (Some(metadata), Some(spec), Some(status)) =
+            (&image.metadata, &image.spec, &image.status)
+        else {
+            continue;
+        };
+        if status.state != READY
+            || spec.cpu_architecture != AMD64
+            || spec.image_family != CUDA13
+            || !id_has_prefix(&metadata.id, "computeimage-")
+        {
+            continue;
+        }
+        for platform in &spec.recommended_platforms {
+            if platforms.contains(platform) {
+                matched
+                    .entry(platform.clone())
+                    .or_insert_with(|| metadata.id.clone());
+            }
+        }
+    }
+}
 
 #[derive(Debug, serde::Serialize)]
 pub struct NebiusProject {
@@ -68,26 +101,25 @@ impl Nebius {
         region: &str,
         platform: &str,
     ) -> Result<Option<String>, Error> {
-        const AMD64: i32 = 1;
-        const READY: i32 = 2;
-        const CUDA13: &str = "ubuntu24.04-cuda13.0";
+        let platforms = HashSet::from([platform.to_owned()]);
+        Ok(self
+            .runtime_images(region, &platforms)
+            .await?
+            .remove(platform))
+    }
 
+    pub(crate) async fn runtime_images(
+        &self,
+        region: &str,
+        platforms: &HashSet<String>,
+    ) -> Result<HashMap<String, String>, Error> {
+        let mut matched = HashMap::new();
         self.find_public_image(region, |images| {
-            images.iter().find_map(|image| {
-                let metadata = image.metadata.as_ref()?;
-                let spec = image.spec.as_ref()?;
-                (image.status.as_ref()?.state == READY
-                    && spec.cpu_architecture == AMD64
-                    && spec.image_family == CUDA13
-                    && spec
-                        .recommended_platforms
-                        .iter()
-                        .any(|item| item == platform)
-                    && id_has_prefix(&metadata.id, "computeimage-"))
-                .then(|| metadata.id.clone())
-            })
+            match_runtime_images(images, platforms, &mut matched);
+            (matched.len() == platforms.len()).then_some(())
         })
-        .await
+        .await?;
+        Ok(matched)
     }
 
     pub(crate) async fn find_public_image<T>(
@@ -193,5 +225,47 @@ impl Nebius {
             },
         )
         .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{Metadata, PublicImageSpec, PublicImageStatus};
+
+    #[test]
+    fn b200_catalog_matches_exact_platform_and_cuda_architecture() {
+        let platforms = HashSet::from(["gpu-b200-sxm".to_owned(), "gpu-b200-sxm-a".to_owned()]);
+        let image = |id: &str, platform: &str, arch, state, family: &str| PublicImage {
+            metadata: Some(Metadata {
+                id: format!("computeimage-{id}"),
+                ..Default::default()
+            }),
+            spec: Some(PublicImageSpec {
+                image_family: family.into(),
+                cpu_architecture: arch,
+                recommended_platforms: vec![platform.into()],
+            }),
+            status: Some(PublicImageStatus { state }),
+        };
+        let mut matched = HashMap::new();
+        match_runtime_images(
+            &[
+                image("arm", "gpu-b200-sxm-a", 2, 2, "ubuntu24.04-cuda13.0"),
+                image("notready", "gpu-b200-sxm-a", 1, 1, "ubuntu24.04-cuda13.0"),
+                image("oldcuda", "gpu-b200-sxm-a", 1, 2, "ubuntu24.04-cuda12.8"),
+                image("us", "gpu-b200-sxm", 1, 2, "ubuntu24.04-cuda13.0"),
+            ],
+            &platforms,
+            &mut matched,
+        );
+        assert!(matched.contains_key("gpu-b200-sxm"));
+        assert!(!matched.contains_key("gpu-b200-sxm-a"));
+        match_runtime_images(
+            &[image("me", "gpu-b200-sxm-a", 1, 2, "ubuntu24.04-cuda13.0")],
+            &platforms,
+            &mut matched,
+        );
+        assert_eq!(matched["gpu-b200-sxm-a"], "computeimage-me");
     }
 }

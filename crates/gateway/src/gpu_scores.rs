@@ -1,4 +1,4 @@
-use crate::store::Store;
+use crate::store::{Store, readiness::Readiness};
 use anyhow::{Result, ensure};
 use inferic_installer::WORKER_PLATFORMS;
 use inferic_provider::Placement;
@@ -10,6 +10,15 @@ const MAX_SCORE: f64 = 1_000_000.0;
 
 #[derive(Default)]
 pub struct Scores(BTreeMap<String, u32>);
+
+pub(crate) struct OfferOrder<'a> {
+    pub platform: &'a str,
+    pub price: u64,
+    pub project: &'a str,
+    pub region: &'a str,
+    pub preset: &'a str,
+    pub readiness: u32,
+}
 
 impl Scores {
     pub fn load(store: &Store) -> Result<Self> {
@@ -56,13 +65,30 @@ impl Scores {
             .then_with(|| score_b.cmp(&score_a))
     }
 
-    pub fn rank(&self, placements: &mut [Placement]) {
-        Placement::rank(placements);
+    pub(crate) fn compare_offers(&self, a: &OfferOrder<'_>, b: &OfferOrder<'_>) -> Ordering {
+        b.readiness
+            .cmp(&a.readiness)
+            .then_with(|| self.compare((a.platform, a.price), (b.platform, b.price)))
+            .then_with(|| {
+                (a.price, a.project, a.platform, a.preset, a.region)
+                    .cmp(&(b.price, b.project, b.platform, b.preset, b.region))
+            })
+    }
+
+    pub(crate) fn rank(&self, placements: &mut [Placement], readiness: &Readiness) {
         placements.sort_by(|a, b| {
-            self.compare(
-                (&a.offer.platform, a.offer.gpu_hour_microusd),
-                (&b.offer.platform, b.offer.gpu_hour_microusd),
-            )
+            fn order<'a>(placement: &'a Placement, readiness: &Readiness) -> OfferOrder<'a> {
+                let offer = &placement.offer;
+                OfferOrder {
+                    platform: &offer.platform,
+                    price: offer.gpu_hour_microusd,
+                    project: &offer.project_id,
+                    region: &offer.region,
+                    preset: &offer.preset,
+                    readiness: readiness.for_offer(offer).basis_points,
+                }
+            }
+            self.compare_offers(&order(a, readiness), &order(b, readiness))
         });
     }
 }

@@ -97,6 +97,8 @@ pub enum OfferExclusion {
     AboveHourlyCap,
     NoProject,
     NoEligiblePlacement,
+    NoCompatibleImage,
+    ImageCheckUnavailable,
 }
 
 pub struct ExcludedOffer {

@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { apiFetch, errorMessage } from "./api";
 import { formatPrice } from "./format";
 import { CostPeriod, CostSummary, useCosts } from "./costs";
@@ -24,12 +25,50 @@ interface Offer extends Placement {
 }
 
 const exclusionLabels = {
-  unsupported_platform: "Unsupported GPU platform",
-  region_excluded: "Region outside allowlist",
-  above_hourly_cap: "Above hourly cap",
-  no_project: "No project in this region",
-  no_eligible_placement: "No eligible preset or subnet found",
+  unsupported_platform: ["Unsupported", "Unsupported GPU platform"],
+  region_excluded: ["Region blocked", "Region outside the allowlist"],
+  above_hourly_cap: ["Over cap", "Spot price is above the hourly cap"],
+  no_project: ["No project", "No enabled project in this region"],
+  no_eligible_placement: ["No placement", "No eligible single-GPU preset or usable subnet"],
+  no_compatible_image: ["No image", "No compatible AMD64 CUDA 13 image found"],
+  image_check_unavailable: ["Image check failed", "Nebius could not confirm a compatible image"],
 } as const;
+
+const offerNames: Record<string, string> = {
+  "gpu-b200-sxm": "B200 NVLink",
+  "gpu-b200-sxm-a": "B200 NVLink",
+  "gpu-b300-sxm": "B300",
+  "gpu-h100-sxm": "H100",
+  "gpu-h200-sxm": "H200",
+  "gpu-rtx6000": "RTX PRO 6000",
+  "gpu-rtx6000-a": "RTX PRO 6000",
+};
+
+function OfferNote({ label, children }: { label: string; children: React.ReactNode }) {
+  const [position, setPosition] = useState<{ left: number; top: number }>();
+  useEffect(() => {
+    if (!position) return;
+    const dismiss = () => setPosition(undefined);
+    window.addEventListener("scroll", dismiss, true);
+    window.addEventListener("resize", dismiss);
+    return () => {
+      window.removeEventListener("scroll", dismiss, true);
+      window.removeEventListener("resize", dismiss);
+    };
+  }, [position]);
+  return <span tabIndex={0} title={label} className="inline-block rounded-sm focus-visible:outline-2 focus-visible:outline-accent"
+    onFocus={event => {
+      const rect = event.currentTarget.getBoundingClientRect();
+      setPosition({ left: Math.max(8, Math.min(rect.right, window.innerWidth - 8)), top: rect.top });
+    }} onBlur={() => setPosition(undefined)} onKeyDown={event => {
+      if (event.key === "Escape") setPosition(undefined);
+    }}>
+    {children}<span className="sr-only"> · {label}</span>
+    {position && createPortal(<span aria-hidden="true"
+      className="pointer-events-none fixed z-50 max-w-56 -translate-x-full -translate-y-full rounded bg-slate-950 px-2 py-1 text-xs text-white shadow-sm"
+      style={position}>{label}</span>, document.body)}
+  </span>;
+}
 
 export interface CapacitySettings {
   active_requests: number;
@@ -179,12 +218,14 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
   </Card>;
 }
 
-export function Dashboard({ gateway, admin }: { gateway: string; admin: boolean }) {
+export function Dashboard({ gateway, admin, hideIneligible, setHideIneligible }: {
+  gateway: string; admin: boolean; hideIneligible: boolean; setHideIneligible: (hidden: boolean) => void;
+}) {
   if (!admin) return <Page>
     <InferenceUrl gateway={gateway} />
     <DashboardCosts admin={false} />
   </Page>;
-  return <AdminDashboard gateway={gateway} />;
+  return <AdminDashboard gateway={gateway} hideIneligible={hideIneligible} setHideIneligible={setHideIneligible} />;
 }
 
 function DashboardCosts({ admin }: { admin: boolean }) {
@@ -196,7 +237,9 @@ function DashboardCosts({ admin }: { admin: boolean }) {
   </>;
 }
 
-function AdminDashboard({ gateway }: { gateway: string }) {
+function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
+  gateway: string; hideIneligible: boolean; setHideIneligible: (hidden: boolean) => void;
+}) {
   const { status, loadError } = useStatus();
   if (!status) return <Page><InferenceUrl gateway={gateway} />
     {loadError ? <Notice tone="error">{loadError}</Notice> : <p className={muted}>Connecting to the gateway…</p>}
@@ -210,6 +253,7 @@ function AdminDashboard({ gateway }: { gateway: string }) {
     : ["unconfigured", "paused"].includes(worker.state) ? "warning"
     : worker.state === "idle" ? "neutral" : "active";
   const offers = worker.offers ?? [];
+  const visibleOffers = hideIneligible ? offers.filter(offer => !offer.exclusion) : offers;
   const summary = <>
     <dl className="grid gap-3 sm:grid-cols-3">
       {[
@@ -246,23 +290,36 @@ function AdminDashboard({ gateway }: { gateway: string }) {
     <DashboardCosts admin />
     <Card title="Offers" titleId="offers-title" action={worker.offers_updated_at ?
       <span className="text-xs text-slate-600">Updated {new Date(worker.offers_updated_at * 1000).toLocaleTimeString()}</span> : undefined}>
-      {offers.length === 0 ? <p className={muted}>{worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
-        <DataTable label="Spot offers" columns={["Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / dollar", "Readiness", "Eligibility"]}>
-          {offers.map(offer => <tr key={JSON.stringify(offer)}>
-            <td>{offer.provider}</td>
-            <td><span className="font-medium">{offer.gpu || offer.platform}</span>
-              {offer.vram_gb_per_gpu != null && <span className="mt-0.5 block whitespace-nowrap text-xs text-slate-600">
-                {offer.vram_gb_per_gpu} GB VRAM
-              </span>}</td>
-            <td className="whitespace-nowrap">{offer.region}</td>
-            <td>{offer.preset ? <code title={offer.project ?? undefined}>{offer.preset}</code> : "—"}</td>
-            <td className="whitespace-nowrap font-medium tabular-nums">{formatPrice(offer.gpu_hour_microusd)}</td>
-            <td>{offer.exclusion ? "—" : formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
-            <td>{offer.exclusion ? "—" : formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
-            <td className="whitespace-nowrap">{offer.readiness ?
-              `${formatScore(offer.readiness.basis_points / 100)}% · ${offer.readiness.samples} launches` : "—"}</td>
-            <td>{offer.exclusion ? <Badge tone="neutral">{exclusionLabels[offer.exclusion]}</Badge> : <Badge tone="success">Eligible</Badge>}</td>
-          </tr>)}
+      <div className="mb-2 flex justify-end">
+        <Button className="min-h-7 px-2 py-0 text-xs" aria-pressed={hideIneligible}
+          onClick={() => setHideIneligible(!hideIneligible)}>
+          {hideIneligible ? "Show ineligible" : "Hide ineligible"}
+        </Button>
+      </div>
+      {visibleOffers.length === 0 ? <p className={muted}>{offers.length ? "No eligible offers." :
+        worker.offers_updated_at ? "No spot quotes available." : "Waiting for spot offers."}</p> :
+        <DataTable label="Spot offers" columns={["Order", "Provider", "GPU", "Region", "Preset", "GPU / hour", "Score", "Score / $", "Ready", "Eligibility"]} compact>
+          {visibleOffers.map((offer, index) => {
+            const name = offerNames[offer.platform] ?? (offer.gpu || offer.platform).replace(/^Preemptible\s+/i, "").replace(/^NVIDIA®?\s+/i, "");
+            const eligibility = offer.exclusion && exclusionLabels[offer.exclusion];
+            return <tr key={[offer.provider, offer.region, offer.project, offer.platform, offer.preset].join("/")}>
+              <td className="text-slate-600">{offer.exclusion ? "—" : index + 1}</td>
+              <td>{offer.provider}</td>
+              <td className="whitespace-nowrap"><span className="font-medium" title={offer.gpu || offer.platform}>{name}</span>
+                {offer.vram_gb_per_gpu != null && <span className="block text-xs text-slate-600">{offer.vram_gb_per_gpu} GB</span>}
+              </td>
+              <td className="whitespace-nowrap">{offer.region}</td>
+              <td>{offer.preset ? <code className="block max-w-36 truncate" title={[offer.preset, offer.project].filter(Boolean).join(" · ")}>{offer.preset}</code> : "—"}</td>
+              <td className="whitespace-nowrap font-medium">{formatPrice(offer.gpu_hour_microusd)}</td>
+              <td>{offer.exclusion ? "—" : formatScore(status.gpu_scores[offer.platform] ?? 1)}</td>
+              <td>{offer.exclusion ? "—" : formatScore((status.gpu_scores[offer.platform] ?? 1) * 1_000_000 / offer.gpu_hour_microusd)}</td>
+              <td>{offer.readiness ? <OfferNote label={offer.readiness.samples + (offer.readiness.samples === 1 ? " launch" : " launches")}>
+                {formatScore(offer.readiness.basis_points / 100)}%
+              </OfferNote> : "—"}</td>
+              <td className="whitespace-nowrap">{eligibility ? <OfferNote label={eligibility[1]}><Badge tone="neutral">{eligibility[0]}</Badge></OfferNote> :
+                <Badge tone="success">Eligible</Badge>}</td>
+            </tr>;
+          })}
         </DataTable>}
     </Card>
   </Page>;

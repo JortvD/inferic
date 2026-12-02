@@ -1,6 +1,6 @@
 use super::{Store, now};
 use anyhow::Result;
-use inferic_provider::{Offer, Placement};
+use inferic_provider::Offer;
 use rusqlite::{Connection, params};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -56,12 +56,6 @@ impl Readiness {
                 basis_points: 5_000,
                 samples: 0,
             })
-    }
-
-    pub(crate) fn rank(&self, placements: &mut [Placement]) {
-        use std::cmp::Reverse;
-        placements
-            .sort_by_cached_key(|placement| Reverse(self.for_offer(&placement.offer).basis_points));
     }
 }
 
@@ -139,6 +133,7 @@ impl Store {
 mod tests {
     use super::*;
     use crate::tests::{TestDir, app};
+    use inferic_provider::Placement;
 
     #[test]
     fn counts_failed_worker_readiness_probes_but_leaves_unclassified_faults_out() {
@@ -249,7 +244,7 @@ mod tests {
             offer: offer(project),
             subnet_id: "subnet".into(),
         });
-        readiness.rank(&mut placements);
+        crate::gpu_scores::Scores::default().rank(&mut placements, &readiness);
         assert_eq!(
             placements.map(|p| p.offer.project_id),
             ["ready", "unknown", "failed"]

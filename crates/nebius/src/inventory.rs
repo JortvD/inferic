@@ -84,8 +84,58 @@ impl Nebius {
             statuses.push(status);
             eligible.extend(offers);
         }
+        let mut by_region = BTreeMap::<String, HashSet<String>>::new();
+        for placement in &eligible {
+            by_region
+                .entry(placement.offer.region.clone())
+                .or_default()
+                .insert(placement.offer.platform.clone());
+        }
+        let mut checks = stream::iter(by_region)
+            .map(|(region, platforms)| async move {
+                let available = self.runtime_images(&region, &platforms).await;
+                (region, platforms, available)
+            })
+            .buffer_unordered(8);
+        let mut image_exclusions = HashMap::new();
+        while let Some((region, platforms, available)) = checks.next().await {
+            for platform in platforms {
+                let reason = match &available {
+                    Ok(images) if images.contains_key(&platform) => continue,
+                    Ok(_) => OfferExclusion::NoCompatibleImage,
+                    Err(_) => OfferExclusion::ImageCheckUnavailable,
+                };
+                image_exclusions.insert((region.clone(), platform), reason);
+            }
+        }
+        eligible.retain(|entry| {
+            !image_exclusions
+                .contains_key(&(entry.offer.region.clone(), entry.offer.platform.clone()))
+        });
+        for status in statuses
+            .iter_mut()
+            .filter(|status| status.diagnostic.is_none())
+        {
+            if let Some(offer) = eligible
+                .iter()
+                .map(|placement| &placement.offer)
+                .find(|offer| offer.project_id == status.project)
+            {
+                status.quote = Some(offer.gpu_hour_microusd);
+                status.gpu = Some(offer.gpu.clone());
+            } else {
+                status.diagnostic =
+                    Some("no compatible CUDA image confirmed for an eligible spot preset".into());
+            }
+        }
         statuses.sort_unstable_by(|a, b| a.project.cmp(&b.project));
-        let excluded_offers = excluded_market_offers(&self.settings, &prices, &eligible, &statuses);
+        let excluded_offers = excluded_market_offers(
+            &self.settings,
+            &prices,
+            &eligible,
+            &statuses,
+            &image_exclusions,
+        );
         Ok(Inventory {
             placements: eligible,
             excluded_offers,
@@ -99,6 +149,7 @@ fn excluded_market_offers(
     prices: &[market::Price],
     placements: &[Placement],
     projects: &[ProjectStatus],
+    image_exclusions: &HashMap<(String, String), OfferExclusion>,
 ) -> Vec<ExcludedOffer> {
     let eligible: HashSet<_> = placements
         .iter()
@@ -138,7 +189,10 @@ fn excluded_market_offers(
             } else if !regions.contains(region) {
                 OfferExclusion::NoProject
             } else {
-                OfferExclusion::NoEligiblePlacement
+                image_exclusions
+                    .get(&(price.region.clone(), price.platform.clone()))
+                    .copied()
+                    .unwrap_or(OfferExclusion::NoEligiblePlacement)
             };
             Some(ExcludedOffer {
                 region: price.region.clone(),
@@ -255,6 +309,7 @@ impl Nebius {
 pub const WORKER_PLATFORMS: &[&str] = &[
     "gpu-b300-sxm",
     "gpu-b200-sxm",
+    "gpu-b200-sxm-a",
     "gpu-h200-sxm",
     "gpu-h100-sxm",
     "gpu-rtx6000",
@@ -297,7 +352,8 @@ mod tests {
             gpu: None,
             diagnostic: None,
         }];
-        let excluded = excluded_market_offers(&settings, &prices, &[], &projects);
+        let excluded =
+            excluded_market_offers(&settings, &prices, &[], &projects, &Default::default());
         assert_eq!(excluded.len(), 5);
         for (region, amount, reason) in [
             ("eu-west2", 3_800_000, OfferExclusion::AboveHourlyCap),
@@ -313,6 +369,65 @@ mod tests {
             assert_eq!(quote.gpu_hour_microusd, amount);
             assert!(quote.reason == reason);
         }
+    }
+
+    #[test]
+    fn regional_b200_is_supported_but_respects_market_and_image_eligibility() {
+        use super::*;
+        let mut settings = crate::Settings {
+            project_id: "fixture".into(),
+            allowed_regions: vec!["eu-*".into()],
+            allowed_platforms: WORKER_PLATFORMS
+                .iter()
+                .map(|platform| (*platform).into())
+                .collect(),
+            excluded_projects: Vec::new(),
+            max_gpu_hour_cents: 500,
+        };
+        let prices = [market::Price {
+            region: "me-west1".into(),
+            platform: "gpu-b200-sxm-a".into(),
+            gpu: "Preemptible NVIDIA® B200 NVLink".into(),
+            microusd: 3_600_000,
+        }];
+        let projects = [ProjectStatus {
+            project: "fixture".into(),
+            region: "me-west1".into(),
+            quote: Some(3_600_000),
+            gpu: None,
+            diagnostic: None,
+        }];
+        let exclusions = HashMap::from([(
+            ("me-west1".into(), "gpu-b200-sxm-a".into()),
+            OfferExclusion::NoCompatibleImage,
+        )]);
+        let reason = |settings: &crate::Settings| {
+            excluded_market_offers(settings, &prices, &[], &projects, &exclusions)[0].reason
+        };
+        assert!(reason(&settings) == OfferExclusion::RegionExcluded);
+        settings.allowed_regions.push("me-west1".into());
+        settings.max_gpu_hour_cents = 300;
+        assert!(reason(&settings) == OfferExclusion::AboveHourlyCap);
+        settings.max_gpu_hour_cents = 500;
+        assert!(reason(&settings) == OfferExclusion::NoCompatibleImage);
+        let placement = Placement {
+            subnet_id: "fixture".into(),
+            offer: Offer {
+                project_id: "fixture".into(),
+                region: "me-west1".into(),
+                platform: "gpu-b200-sxm-a".into(),
+                preset: "1gpu-20vcpu-224gb".into(),
+                gpu: "B200".into(),
+                count: 1,
+                vram_gb_per_gpu: 180,
+                gpu_hour_microusd: 3_600_000,
+            },
+        };
+        assert!(settings.allows(&placement.offer) && placement.offer.supports_worker(80));
+        assert!(
+            excluded_market_offers(&settings, &prices, &[placement], &projects, &HashMap::new())
+                .is_empty()
+        );
     }
 
     #[test]

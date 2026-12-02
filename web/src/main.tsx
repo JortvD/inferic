@@ -65,6 +65,7 @@ function SignedInApp({ pathname }: { pathname: string }) {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState("");
   const [signingOut, setSigningOut] = useState(false);
+  const [hideIneligible, setHideIneligible] = useState(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -143,7 +144,7 @@ function SignedInApp({ pathname }: { pathname: string }) {
         activeNav === "/requests" ? <Requests admin={admin} /> :
         activeNav === "/keys" ? <ApiKeys admin={admin} /> :
           workerId ? <WorkerDetails key={workerId} id={workerId} /> :
-            activeNav === "/workers" ? <WorkerHistory /> : <Dashboard gateway={session.gateway} admin={admin} />}
+            activeNav === "/workers" ? <WorkerHistory /> : <Dashboard gateway={session.gateway} admin={admin} hideIneligible={hideIneligible} setHideIneligible={setHideIneligible} />}
     </Suspense>
   </>;
 }

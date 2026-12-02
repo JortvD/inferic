@@ -190,23 +190,19 @@ impl Dashboard {
                     if a.exclusion.is_some() {
                         a.cmp(b)
                     } else {
-                        b.readiness
-                            .map(|estimate| estimate.basis_points)
-                            .cmp(&a.readiness.map(|estimate| estimate.basis_points))
-                            .then_with(|| {
-                                scores.compare(
-                                    (&a.platform, a.gpu_hour_microusd),
-                                    (&b.platform, b.gpu_hour_microusd),
-                                )
-                            })
-                            .then_with(|| {
-                                (&a.gpu_hour_microusd, &a.project, &a.platform, &a.preset).cmp(&(
-                                    &b.gpu_hour_microusd,
-                                    &b.project,
-                                    &b.platform,
-                                    &b.preset,
-                                ))
-                            })
+                        fn order(offer: &DashboardOffer) -> crate::gpu_scores::OfferOrder<'_> {
+                            crate::gpu_scores::OfferOrder {
+                                platform: &offer.platform,
+                                price: offer.gpu_hour_microusd,
+                                project: offer.project.as_deref().unwrap_or_default(),
+                                region: &offer.region,
+                                preset: offer.preset.as_deref().unwrap_or_default(),
+                                readiness: offer
+                                    .readiness
+                                    .map_or(0, |estimate| estimate.basis_points),
+                            }
+                        }
+                        scores.compare_offers(&order(a), &order(b))
                     }
                 })
         });

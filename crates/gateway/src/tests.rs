@@ -2670,11 +2670,12 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
         });
     crate::gpu_scores::Scores::load(&app.store)
         .unwrap()
-        .rank(&mut placements);
+        .rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
 
     let defaults = crate::gpu_scores::Scores::load(&app.store).unwrap().values();
     assert_eq!(defaults["gpu-b200-sxm"], 1.0);
+    assert_eq!(defaults["gpu-b200-sxm-a"], 1.0);
     assert_eq!(defaults["gpu-b300-sxm"], 1.0);
 
     let router = admin_router(app.clone());
@@ -2732,10 +2733,14 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
 
     let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
     let scores = crate::gpu_scores::Scores::load(&reopened).unwrap();
-    scores.rank(&mut placements);
+    scores.rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h200-sxm");
+    let dashboard_order = dashboard["worker"]["offers"].as_array().unwrap().iter()
+        .filter(|row| row["exclusion"].is_null())
+        .map(|row| row["platform"].as_str().unwrap()).collect::<Vec<_>>();
+    assert_eq!(dashboard_order, placements.iter().map(|placement| placement.offer.platform.as_str()).collect::<Vec<_>>());
     placements[0].offer.gpu_hour_microusd += 1;
-    scores.rank(&mut placements);
+    scores.rank(&mut placements, &Default::default());
     assert_eq!(placements[0].offer.platform, "gpu-h100-sxm");
 }
 

@@ -242,10 +242,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     worker::require_worker_binary().await?;
     state(app, "looking_for_spot", None);
     let mut inventory = cloud.inventory().await?;
-    crate::gpu_scores::Scores::load(&app.store)?.rank(&mut inventory.placements);
-    app.store
-        .readiness(cloud.provider.name())?
-        .rank(&mut inventory.placements);
+    crate::gpu_scores::Scores::load(&app.store)?.rank(
+        &mut inventory.placements,
+        &app.store.readiness(cloud.provider.name())?,
+    );
     if !publish_current_offers(app, &cloud, &inventory).await {
         return Ok(());
     }

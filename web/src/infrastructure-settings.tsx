@@ -7,6 +7,7 @@ import { Actions, Button, Card, Field, Input, link, muted, Notice } from "./ui";
 
 const gpuNames: Record<string, string> = {
   "gpu-b200-sxm": "B200",
+  "gpu-b200-sxm-a": "B200 (A)",
   "gpu-b300-sxm": "B300",
   "gpu-h100-sxm": "H100",
   "gpu-h200-sxm": "H200",

@@ -820,6 +820,8 @@ async fn install(
 #[serde(deny_unknown_fields)]
 struct Pause {
     paused: bool,
+    #[serde(default)]
+    resume_on_restart: bool,
 }
 
 async fn pause(
@@ -830,12 +832,14 @@ async fn pause(
     same_origin(&headers)?;
     let requests = {
         let _admission = app.benchmark.lock().unwrap();
-        app.store.put("paused", &value.paused).map_err(internal)?;
+        let persist_pause = value.paused && !value.resume_on_restart;
+        app.store.put("paused", &persist_pause).map_err(internal)?;
         app.paused.store(value.paused, Ordering::Release);
         app.demand.load(Ordering::Relaxed)
     };
     tracing::info!(
         paused = value.paused,
+        resume_on_restart = value.paused && value.resume_on_restart,
         requests,
         "Gateway pause setting updated"
     );

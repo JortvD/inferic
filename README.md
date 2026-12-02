@@ -61,7 +61,7 @@ See the [changelog](CHANGELOG.md) for what changed in each release.
 
 Run the update from your existing Inferic checkout on the gateway host. Keep your `.env` and the existing Compose volume. The volume holds the gateway database and encrypted Nebius configuration. If you back up the volume, keep a copy of the configuration encryption key with the backup.
 
-1. In the dashboard, select **Settings → Worker → Drain and pause** and wait for **Paused**.
+1. In the dashboard, select **Settings → Worker → Drain for restart** and wait for **Paused**. On older releases, use **Drain and pause**.
 2. Replace `vX.Y.Z` with the release tag you want to install, then run these commands from the checkout.
 
    ```bash
@@ -70,7 +70,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
      docker compose up --build -d gateway
    ```
 
-3. When the dashboard is back, sign in again and select **Settings → Worker → Allow launches**. Send a test prompt from Codex to verify the update.
+3. When the dashboard is back, sign in again. If you used **Drain and pause**, select **Settings → Worker → Allow launches**. Send a test prompt from Codex to verify the update.
 
 ## Daily use
 
@@ -87,7 +87,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Gateway admission and worker capacity limits are configurable from the same **Worker** settings.
 
-Before shutting down, select **Settings → Worker → Drain and pause** and wait for **Paused**, then stop the gateway. Select **Allow launches** after it comes back.
+Before a planned restart, select **Settings → Worker → Drain for restart** and wait for **Paused**. Use **Drain and pause** to keep requests paused across restarts until you select **Allow launches**.
 
 ## Persistent Codex profile
 

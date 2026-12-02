@@ -359,6 +359,9 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
     {(!status.artifact_ready || worker.state === "object_storage_setup_required") && <p className="mt-3 text-sm">
       <a className={link} href="/settings?tab=nebius">Open Nebius setup</a>
     </p>}
+    {status.paused && <p className="mt-3 text-sm">
+      <a className={link} href="/settings?tab=worker">Manage the pause in Worker settings</a>
+    </p>}
     {worker.detail && <p className={"mt-3 " + muted}>{worker.detail}</p>}
     {worker.retry_at_ms != null && <SpotRetry at={worker.retry_at_ms} />}
     {status.schedule.enabled && <p className={"mt-1 " + muted}>

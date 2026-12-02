@@ -146,7 +146,7 @@ fn admit(
     if app.paused.load(Ordering::Acquire) {
         return Err(api_error(
             StatusCode::SERVICE_UNAVAILABLE,
-            "Inferic is paused and is not accepting new requests",
+            "Inferic is paused. An administrator can select Allow launches in Settings → Worker.",
         ));
     }
     if app.manifest.lock().unwrap().is_none() {

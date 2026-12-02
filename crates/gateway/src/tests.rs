@@ -79,6 +79,7 @@ pub(super) fn app(dir: &TestDir) -> Shared {
 
 fn app_with_store(store: store::Store) -> Shared {
     let capacity = crate::capacity::CapacitySettings::default();
+    let paused = store.get("paused").unwrap().unwrap_or(false);
     Arc::new(App {
         store,
         benchmark: Mutex::default(),
@@ -98,7 +99,7 @@ fn app_with_store(store: store::Store) -> Shared {
         capacity: Mutex::new(capacity),
         admission: crate::capacity::Limit::new(capacity.total_requests),
         active: crate::capacity::Limit::new(capacity.active_requests),
-        paused: AtomicBool::new(false),
+        paused: AtomicBool::new(paused),
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
@@ -3207,6 +3208,43 @@ async fn default_capacity_dispatches_160_and_keeps_32_queue_slots() {
         StatusCode::TOO_MANY_REQUESTS
     );
     drop(admitted);
+}
+
+#[tokio::test]
+async fn restart_drain_blocks_admission_until_restart() {
+    for (body, expected_after_restart) in [
+        (json!({"paused": true}), StatusCode::SERVICE_UNAVAILABLE),
+        (
+            json!({"paused": true, "resume_on_restart": true}),
+            StatusCode::OK,
+        ),
+    ] {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let pause = Request::post("/api/worker/pause")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        assert_eq!(
+            admin_router(app.clone())
+                .oneshot(pause)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NO_CONTENT
+        );
+        let response = public_router(app).oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        assert!(String::from_utf8_lossy(&body).contains("Allow launches"));
+
+        let store = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+        let response = public_router(app_with_store(store))
+            .oneshot(request())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected_after_restart);
+    }
 }
 
 #[tokio::test]

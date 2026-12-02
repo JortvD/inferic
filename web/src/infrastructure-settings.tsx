@@ -74,6 +74,10 @@ export function WorkerSettings() {
           <Button disabled={working || !status.artifact_ready} onClick={() => void act("/api/worker/pause", { paused: !status.paused })}>
             {status.paused ? "Allow launches" : "Drain and pause"}
           </Button>
+          {!status.paused && <Button disabled={working || !status.artifact_ready}
+            onClick={() => void act("/api/worker/pause", { paused: true, resume_on_restart: true })}>
+            Drain for restart
+          </Button>}
       </Actions>
       <form className="mt-4 space-y-3 border-t border-slate-100 pt-4"
         key={JSON.stringify(status.gpu_scores)}

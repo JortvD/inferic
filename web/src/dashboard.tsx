@@ -99,6 +99,7 @@ export interface Status {
   schedule_status: { active: boolean; next_change_ms: number | null };
   gateway: string;
   current_worker: CurrentWorker | null;
+  current_worker_penalty_percent?: number | null;
   worker: {
     state: string;
     detail: string | null;
@@ -126,6 +127,8 @@ export interface Status {
 
 interface CurrentWorker {
   id: string;
+  started_at: number;
+  ready_ms: number | null;
   state: string;
   offer: Placement;
 }
@@ -343,25 +346,13 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
 
   const { worker, current_worker: current } = status;
   const draining = status.paused && status.requests > 0;
-  const placement = current?.offer ?? (["ready", "booting", "allocating"].includes(worker.state) ? worker.placement : null);
   const tone = worker.state === "ready" ? "success"
     : ["install_failed", "error"].includes(worker.state) ? "error"
     : ["unconfigured", "paused"].includes(worker.state) ? "warning"
     : worker.state === "idle" ? "neutral" : "active";
   const offers = worker.offers ?? [];
   const visibleOffers = hideIneligible ? offers.filter(offer => !offer.exclusion) : offers;
-  const summary = <>
-    <dl className="grid gap-3 sm:grid-cols-3">
-      {[
-        ["Current worker", current ? <a className={link} href={`/workers/${current.id}`}>
-          {current.offer.gpu} <span className="font-mono text-xs">{current.id.slice(0, 8)}</span></a> : placement?.gpu ?? "—"],
-        ["Region", placement?.region ?? "—"],
-        ["Launch quote", placement ? formatPrice(placement.gpu_hour_microusd) + " / GPU hr" : "—"],
-      ].map(([label, value], index) => <div key={index} className="min-w-0 rounded-lg bg-slate-50 px-3 py-2 ring-1 ring-inset ring-slate-200">
-        <dt className="text-xs text-slate-600">{label}</dt>
-        <dd className="mt-1 text-sm font-semibold tabular-nums text-slate-900">{value}</dd>
-      </div>)}
-    </dl>
+  const details = <>
     {(!status.artifact_ready || worker.state === "object_storage_setup_required") && <p className="mt-3 text-sm">
       <a className={link} href="/settings?tab=nebius">Open Nebius setup</a>
     </p>}
@@ -382,7 +373,7 @@ function AdminDashboard({ gateway, hideIneligible, setHideIneligible }: {
     <InferenceUrl gateway={gateway} />
     {loadError && <Notice tone="warning">{loadError} Showing the last available status.</Notice>}
     <Suspense fallback={<p className={muted}>Loading live overview…</p>}>
-      <LiveOverview summary={summary} state={<Badge tone={draining ? "active" : tone}>
+      <LiveOverview status={status} details={details} state={<Badge tone={draining ? "active" : tone}>
         {draining ? "Draining requests" : current?.state === "draining" ? "Worker draining" : labels[worker.state] ?? "Connecting"}
       </Badge>} />
     </Suspense>

@@ -3,7 +3,12 @@
     {
       "slug": "inferic",
       "display_name": "Qwen3.8-27B-FP8",
-      "supported_reasoning_levels": [],
+      "default_reasoning_level": "xhigh",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Light reasoning for straightforward tasks" },
+        { "effort": "medium", "description": "Balanced reasoning for everyday tasks" },
+        { "effort": "xhigh", "description": "Thorough reasoning for complex tasks" }
+      ],
       "shell_type": "unified_exec",
       "visibility": "list",
       "supported_in_api": true,

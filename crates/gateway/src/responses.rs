@@ -519,7 +519,6 @@ async fn stream(
             _ = output.closed() => return Ok("Cancelled"),
             _ = sleep_until(deadline) => return Err(timeout()),
         };
-        previous_worker = Some(worker.id);
         attempt_number += 1;
         let worker_id = worker.id;
         let policy = AttemptPolicy {
@@ -541,8 +540,16 @@ async fn stream(
                     .attempt(worker_id, attempt_number)
                     .code("worker_unavailable"),
             );
+            // The ready snapshot can outlive its transport. Wait for a new
+            // publication before trying to dispatch against that snapshot again.
+            tokio::select! {
+                changed = ready.changed() => changed.map_err(|_| "server shutting down".to_owned())?,
+                _ = output.closed() => return Ok("Cancelled"),
+                _ = sleep_until(deadline) => return Err(timeout()),
+            }
             continue;
         };
+        previous_worker = Some(worker_id);
         let dispatch = match last_attempt_worker.replace(worker_id) {
             None => TimelineKind::Dispatched,
             Some(previous) if previous == worker_id => TimelineKind::Retried,

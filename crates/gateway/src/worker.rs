@@ -170,7 +170,7 @@ impl Worker {
         }
     }
 
-    fn online(&self, online: bool) {
+    pub(crate) fn online(&self, online: bool) {
         self.requests.lock().unwrap().online = online;
     }
 

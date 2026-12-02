@@ -119,6 +119,44 @@ fn request() -> Request<Body> {
         .unwrap()
 }
 
+#[tokio::test]
+async fn request_retries_same_worker_when_transport_detaches_before_dispatch() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (active, mut commands) = worker(&app);
+    active.online(false);
+
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let response_id = response.headers()["inferic-response-id"].to_str().unwrap();
+    let id = store::timelines::parse_response_id(response_id).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let timeline = app.store.request_timeline(id, None).unwrap().unwrap();
+            let entries = serde_json::to_value(timeline).unwrap();
+            if entries["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["kind"] == "dispatch_unavailable")
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("dispatch should reach the detached worker");
+
+    app.ready.send_replace(None);
+    tokio::task::yield_now().await;
+    active.online(true);
+    app.ready.send_replace(Some(active));
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::Infer { id: actual, attempt: 2, .. } if actual == id
+    ));
+}
+
 fn pending(chunk: Option<Chunk>, events: Vec<Value>) -> inferic_protocol::PendingFrame {
     let frame = Frame { chunk, events };
     let bytes = serde_json::to_vec(&frame).unwrap().len();

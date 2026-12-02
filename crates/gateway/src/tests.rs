@@ -30,6 +30,8 @@ use tokio::sync::{Notify, mpsc, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod loopback_gateway;
+
 const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 
 pub(super) struct TestDir(pub(super) std::path::PathBuf);
@@ -1347,61 +1349,98 @@ type FixtureSocket =
 struct LoopbackWorker {
     socket: FixtureSocket,
     ordinals: HashMap<Uuid, u64>,
-    events: mpsc::UnboundedReceiver<SlotEvent>,
+    report_sequence: u64,
 }
 
 impl LoopbackWorker {
-    async fn attach(app: &Shared, address: SocketAddr) -> Self {
-        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    fn register(app: &Shared) -> (SlotRecord, mpsc::UnboundedReceiver<SlotEvent>) {
         let id = Uuid::new_v4();
+        let record = SlotRecord {
+            id,
+            project: "fixture-project".into(),
+            staging: false,
+        };
         let (reports, events) = mpsc::unbounded_channel();
         *app.slot.lock().unwrap() = Some(Slot {
-            record: SlotRecord {
-                id,
-                project: "fixture-project".into(),
-                staging: false,
-            },
+            record: record.clone(),
             token: TOKEN.into(),
             reports: SlotReports(reports),
             connected: false,
             generation: 0,
             control: None,
         });
+        (record, events)
+    }
+
+    async fn connect(address: SocketAddr, id: Uuid, runner: Option<Uuid>) -> FixtureSocket {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = format!("ws://{address}/worker/{id}/connect")
             .into_client_request()
             .unwrap();
         request
             .headers_mut()
             .insert("authorization", format!("Bearer {TOKEN}").parse().unwrap());
-        let (socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
-        let mut worker = Self {
+        if let Some(runner) = runner {
+            request.headers_mut().insert(
+                protocol::control::SESSION_HEADER,
+                runner.to_string().parse().unwrap(),
+            );
+        }
+        tokio_tungstenite::connect_async(request).await.unwrap().0
+    }
+
+    fn new(socket: FixtureSocket) -> Self {
+        Self {
             socket,
-            events,
             ordinals: HashMap::new(),
-        };
+            report_sequence: 0,
+        }
+    }
+
+    async fn attach(
+        app: &Shared,
+        address: SocketAddr,
+    ) -> (Self, mpsc::UnboundedReceiver<SlotEvent>) {
+        let (record, mut events) = Self::register(app);
+        let mut worker = Self::new(Self::connect(address, record.id, None).await);
         assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
-        worker
-            .send(Report::Ready {
-                context: CONTEXT_LIMIT,
-            })
-            .await;
-        let SlotEvent::Connected(ready) = worker.events.recv().await.unwrap() else {
+        worker.ready().await;
+        let SlotEvent::Connected(ready) = events.recv().await.unwrap() else {
             panic!("expected readiness");
         };
         app.ready.send_replace(Some(ready));
-        worker
+        (worker, events)
+    }
+
+    async fn ready(&mut self) {
+        self.send(Report::Ready {
+            context: CONTEXT_LIMIT,
+        })
+        .await;
     }
 
     async fn receive(&mut self) -> Command {
+        loop {
+            let command = match self.receive_raw().await {
+                Command::Reliable { sequence, message } => {
+                    self.send(Report::ControlAck { sequence }).await;
+                    *message
+                }
+                command => command,
+            };
+            if !matches!(command, Command::Consumed { .. } | Command::ControlAck { .. }) {
+                return command;
+            }
+        }
+    }
+
+    async fn receive_raw(&mut self) -> Command {
         use tokio_tungstenite::tungstenite::Message as WsMessage;
         tokio::time::timeout(Duration::from_secs(10), async {
             while let Some(message) = self.socket.next().await {
                 match message.unwrap() {
                     WsMessage::Text(text) => {
-                        let command = serde_json::from_str(&text).unwrap();
-                        if !matches!(command, Command::Consumed { .. }) {
-                            return command;
-                        }
+                        return serde_json::from_str(&text).unwrap();
                     }
                     WsMessage::Ping(_) => self.socket.flush().await.unwrap(),
                     _ => {}
@@ -1423,6 +1462,15 @@ impl LoopbackWorker {
             .unwrap();
     }
 
+    async fn send_reliable(&mut self, message: Report) {
+        self.report_sequence += 1;
+        self.send(Report::Reliable {
+            sequence: self.report_sequence,
+            message: Box::new(message),
+        })
+        .await;
+    }
+
     async fn frame(&mut self, id: Uuid, chunk: Option<Chunk>, events: Vec<Value>) {
         let ordinal = self.ordinals.entry(id).or_default();
         let next = *ordinal;
@@ -1435,10 +1483,10 @@ impl LoopbackWorker {
         .await;
     }
 
-    async fn disconnect(mut self) {
+    async fn disconnect(mut self, mut events: mpsc::UnboundedReceiver<SlotEvent>) {
         self.socket.close(None).await.unwrap();
         assert!(matches!(
-            self.events.recv().await,
+            events.recv().await,
             Some(SlotEvent::Disconnected(_) | SlotEvent::StartupDetached(_))
         ));
     }
@@ -1455,7 +1503,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
     let router = public_router(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
 
-    let mut worker = LoopbackWorker::attach(&app, address).await;
+    let (mut worker, mut events) = LoopbackWorker::attach(&app, address).await;
     let old = app.ready.borrow().clone().unwrap();
     let request = || {
         let mut request = format!("ws://{address}/worker/{}/connect", old.id)
@@ -1474,7 +1522,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
     );
     worker.socket.close(None).await.unwrap();
     assert!(matches!(
-        worker.events.recv().await,
+        events.recv().await,
         Some(SlotEvent::StartupDetached(_))
     ));
     assert!(app.ready.borrow().is_none());
@@ -1484,7 +1532,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
     let (socket, _) = tokio_tungstenite::connect_async(request()).await.unwrap();
     worker.socket = socket;
     assert!(matches!(
-        worker.events.recv().await,
+        events.recv().await,
         Some(SlotEvent::StartupAttached)
     ));
     assert!(matches!(worker.receive().await, Command::Artifacts { .. }));
@@ -1493,7 +1541,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
             context: CONTEXT_LIMIT,
         })
         .await;
-    let Some(SlotEvent::Connected(replacement)) = worker.events.recv().await else {
+    let Some(SlotEvent::Connected(replacement)) = events.recv().await else {
         panic!("expected same-VM readiness after reconnect");
     };
     assert_eq!(replacement.id, old.id);
@@ -1511,43 +1559,17 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
     let address = listener.local_addr().unwrap();
     let router = public_router(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut first = LoopbackWorker::attach(&app, address).await;
-    let catalog = dir.0.join("inferic.models.json");
+    let (mut first, first_events) = LoopbackWorker::attach(&app, address).await;
     let png = dir.0.join("image.png");
-    tokio::fs::write(
-        &catalog,
-        include_str!("../../../deploy/inferic.models.json"),
-    )
-    .await
-    .unwrap();
     tokio::fs::write(&png, STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC").unwrap())
         .await
         .unwrap();
-    let profile = include_str!("../../../deploy/inferic.config.toml")
-        .replace(
-            "/absolute/path/to/inferic.models.json",
-            catalog.to_str().unwrap(),
-        )
-        .replace("https://inferic.jortvd.com", &format!("http://{address}"));
-    tokio::fs::write(dir.0.join("inferic.config.toml"), profile)
-        .await
-        .unwrap();
-
-    let mut codex = tokio::process::Command::new("codex");
+    let mut codex = codex_command(&dir, address).await;
     codex
-        .current_dir(&dir.0)
-        .env("CODEX_HOME", &dir.0)
-        .env("INFERIC_API_KEY", TOKEN)
-        .kill_on_drop(true)
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit())
-        .args(["exec", "--skip-git-repo-check", "-p", "inferic", "--image"])
+        .arg("--image")
         .arg(&png)
-        .args([
-            "-c",
-            "analytics.enabled=false",
-            "Reply with Inferic recovery works.",
-        ]);
+        .arg("--")
+        .arg("Reply with Inferic recovery works.");
     let child = codex.spawn().unwrap();
     let fixture = async {
         let Command::Infer { id, request, .. } = first.receive().await else {
@@ -1565,8 +1587,8 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
                 "type":"message","id":"temporary","role":"assistant","status":"in_progress","content":[]}}),
             text_delta("Inferic "),
         ]).await;
-        first.disconnect().await;
-        let mut second = LoopbackWorker::attach(&app, address).await;
+        first.disconnect(first_events).await;
+        let (mut second, _events) = LoopbackWorker::attach(&app, address).await;
         let Command::Infer { id, tail, .. } = second.receive().await else {
             panic!("expected resume");
         };
@@ -1659,6 +1681,42 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("Inferic recovery works."));
     server.abort();
+}
+
+async fn codex_command(dir: &TestDir, address: SocketAddr) -> tokio::process::Command {
+    let catalog = dir.0.join("inferic.models.json");
+    tokio::fs::write(
+        &catalog,
+        include_str!("../../../deploy/inferic.models.json"),
+    )
+    .await
+    .unwrap();
+    let profile = include_str!("../../../deploy/inferic.config.toml")
+        .replace(
+            "/absolute/path/to/inferic.models.json",
+            catalog.to_str().unwrap(),
+        )
+        .replace("https://inferic.jortvd.com", &format!("http://{address}"));
+    tokio::fs::write(dir.0.join("inferic.config.toml"), profile)
+        .await
+        .unwrap();
+    let mut codex = tokio::process::Command::new("codex");
+    codex
+        .current_dir(&dir.0)
+        .env("CODEX_HOME", &dir.0)
+        .env("INFERIC_API_KEY", TOKEN)
+        .kill_on_drop(true)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .args([
+            "exec",
+            "--skip-git-repo-check",
+            "-p",
+            "inferic",
+            "-c",
+            "analytics.enabled=false",
+        ]);
+    codex
 }
 
 fn shell_tool(request: &Value) -> (Option<&str>, &str, &str) {
@@ -2479,7 +2537,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     let address = listener.local_addr().unwrap();
     let router = public_router(app.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    let mut worker = LoopbackWorker::attach(&app, address).await;
+    let (mut worker, mut events) = LoopbackWorker::attach(&app, address).await;
     worker.send(Report::BenchmarkAvailable).await;
     tokio::time::timeout(Duration::from_secs(5), async {
         while !app
@@ -2506,7 +2564,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     };
     worker.send(Report::Preempting).await;
     assert!(matches!(
-        worker.events.recv().await,
+        events.recv().await,
         Some(SlotEvent::Preempting)
     ));
     assert!(app.benchmark.lock().unwrap().current.is_some());
@@ -2548,7 +2606,7 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     ));
     worker.send(Report::Handoff { gpu: None }).await;
     assert!(matches!(
-        worker.events.recv().await,
+        events.recv().await,
         Some(SlotEvent::Handoff(false))
     ));
     let row = serde_json::to_value(app.store.benchmark_run(id).unwrap().unwrap()).unwrap();

@@ -922,7 +922,7 @@ fn record_attempt(app: &Shared, project: &str, reason: String) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tests::{TestDir, app};
 
@@ -1188,6 +1188,17 @@ mod tests {
             boot_disk_gib: 1,
             minimum_vram_gb: 1,
         }
+    }
+
+    pub(crate) async fn serve_loopback_worker(
+        app: Shared,
+        id: Uuid,
+        mut events: mpsc::UnboundedReceiver<SlotEvent>,
+    ) -> Result<&'static str> {
+        let mut request = instance_request();
+        request.id = id;
+        let project = SlowProvider(tokio::sync::Notify::new());
+        run_gpu(&app, &project, "loopback", request, &mut events).await
     }
 
     #[tokio::test(start_paused = true)]

@@ -18,6 +18,9 @@ interface Sample {
   prefill_tokens_per_second: number | null;
   live_requests: number;
   dispatched_requests: number;
+  queued_requests: number;
+  first_useful_output_p50_ms: number | null;
+  first_useful_output_p95_ms: number | null;
   gateway?: {
     cpu_percent: number | null;
     resident_memory_bytes: number | null;
@@ -36,7 +39,8 @@ interface Sample {
 }
 
 type ChartPoint = { timestamp_ms: number } &
-  Partial<Pick<Sample, "output_tokens_per_second" | "prefill_tokens_per_second" | "live_requests" | "dispatched_requests"> & WorkerResources>;
+  Partial<Pick<Sample, "output_tokens_per_second" | "prefill_tokens_per_second" | "live_requests" | "dispatched_requests" |
+    "queued_requests" | "first_useful_output_p50_ms" | "first_useful_output_p95_ms"> & WorkerResources>;
 type ResourcePoint = { timestamp_ms: number } & WorkerResources;
 type Series = { key: Exclude<keyof ChartPoint, "timestamp_ms">; label: string; color: string };
 
@@ -46,6 +50,11 @@ const requests = [
   { key: "live_requests", label: "Live", color: "#6d28d9" },
   { key: "dispatched_requests", label: "On worker", color: "#0369a1" },
 ] satisfies [Series, Series];
+const latency = [
+  { key: "first_useful_output_p50_ms", label: "p50", color: "#a21caf" },
+  { key: "first_useful_output_p95_ms", label: "p95", color: "#7e22ce" },
+] satisfies [Series, Series];
+const queued: Series = { key: "queued_requests", label: "Queued", color: "#b45309" };
 const cpu: Series = { key: "cpu_percent", label: "CPU", color: "#4f46e5" };
 const gpu: Series = { key: "gpu_percent", label: "GPU", color: "#087552" };
 const ram: Series = { key: "ram_used_bytes", label: "RAM used", color: "#0369a1" };
@@ -130,30 +139,32 @@ function MetricChart({ title, unit, description, samples, series, format, format
   const time = last - first < 120_000 ? secondsTime : last - first < 86_400_000 ? minuteTime : historyDate;
   const ticks = last - first < 8_000 ? [first, last] : [first, Math.round((first + last) / 2), last];
 
-  return <Card title={title} titleId={id}>
+  return <Card title={title} titleId={id} compact>
     <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1">
       <span className="text-3xl font-semibold tracking-tight text-slate-950 tabular-nums">
         {typeof value === "number" ? format(value) : "—"}
       </span>
-      {unit && <span className="text-xs text-slate-600">{unit}</span>}
+      {(unit || series.length > 1) && <span className="text-xs text-slate-600">
+        {[unit, series.length > 1 ? series[0].label : undefined].filter(Boolean).join(" ")}
+      </span>}
       {capacity != null && <span className="text-xs text-slate-600">of {formatBytes(capacity)}</span>}
       {series.slice(1).map(({ key, label, color }) => <span key={key} className="flex items-center gap-1.5 text-xs text-slate-700">
         <span aria-hidden="true" className="w-2.5 border-t-2 border-dashed" style={{ borderColor: color }} />
         {typeof latest?.[key] === "number" ? format(latest[key]) : "—"} {label.toLowerCase()}
       </span>)}
     </div>
-    <p className="mt-1 text-xs leading-relaxed text-slate-600 lg:min-h-9">{description}</p>
+    <p className="mt-1 text-xs leading-relaxed text-slate-600">{description}</p>
 
-    <div className="mt-3 h-36 min-w-0">
+    <div className="mt-2 h-36 min-w-0">
       {!hasGraph
         ? <p className="flex h-full items-center justify-center rounded-lg border border-dashed border-slate-200 px-3 text-center text-xs text-slate-600">{empty}</p>
         : <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-          <AreaChart data={samples} accessibilityLayer title={title} margin={{ left: 0, right: 15, top: 5, bottom: 0 }}>
+          <AreaChart data={samples} accessibilityLayer title={title} margin={{ left: 0, right: 8, top: 4, bottom: 0 }}>
             <CartesianGrid vertical={false} stroke="#e2e8f0" />
             <XAxis dataKey="timestamp_ms" type="number" domain={[first, last]} ticks={ticks}
-              padding={{ left: 7, right: 12 }} tickFormatter={value => time.format(value)} tickLine={false} axisLine={false}
-              tick={{ fill: "#475569", fontSize: 10 }} tickMargin={8} minTickGap={9} />
-            <YAxis width={56} tickCount={4} allowDecimals={!discrete} domain={[0, maximum ?? (max => Math.max(1, max))]}
+              padding={{ left: 4, right: 15 }} tickFormatter={value => time.format(value)} tickLine={false} axisLine={false}
+              tick={{ fill: "#475569", fontSize: 10 }} tickMargin={5} height={23} minTickGap={9} />
+            <YAxis width={historical ? 46 : 36} tickCount={4} allowDecimals={!discrete} domain={[0, maximum ?? (max => Math.max(1, max))]}
               tickFormatter={formatAxis} tick={{ fill: "#475569", fontSize: 10 }} tickLine={false} axisLine={false} />
             <Tooltip labelFormatter={value => (historical ? historyTime : secondsTime).format(Number(value))}
               formatter={(value, name) => [format(Number(value)) + (unit === "%" ? "%" : unit ? " " + unit : ""), name]}
@@ -257,13 +268,20 @@ export default function LiveOverview({ summary, state }: { summary: ReactNode; s
         <TimeRange minutes={minutes} setMinutes={setMinutes} options={ranges} />
       </div>
       {error && <Notice tone="warning">{error}{visible.length > 0 && " Showing the last available samples."}</Notice>}
-      <div className="grid items-stretch gap-4 sm:grid-cols-2 lg:grid-cols-3">
+      <div className="grid items-stretch gap-3 sm:grid-cols-2 lg:grid-cols-6
+        sm:max-lg:[&>section:last-child]:col-span-2 lg:[&>section]:col-span-2 lg:[&>section:nth-child(n+4)]:col-span-3">
         <MetricChart title="Output throughput" unit="tokens/s" description="Output tokens generated by the worker."
           samples={throughputSamples} series={[throughput]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker output telemetry…" />
         <MetricChart title="Prefill throughput" unit="tokens/s" description="Prompt tokens computed on the worker."
           samples={throughputSamples} series={[prefill]} format={rate.format} formatAxis={compact.format} empty="Waiting for worker prefill telemetry…" />
-        <MetricChart title="Live requests" description="Admitted requests and requests dispatched to the worker."
+        <MetricChart title="Live requests" description="Admitted requests and requests on a worker."
           samples={visible} series={requests} format={wholeNumber.format}
+          formatAxis={wholeNumber.format} discrete step />
+        <MetricChart title="Time to first useful output" unit="ms" description="Percentiles over the preceding minute."
+          samples={visible} series={latency} format={wholeNumber.format} formatAxis={compact.format}
+          empty="Waiting for first useful output…" step />
+        <MetricChart title="Queued requests" description="Admitted requests waiting for dispatch."
+          samples={visible} series={[queued]} format={wholeNumber.format}
           formatAxis={wholeNumber.format} discrete step />
       </div>
     </section>
@@ -337,7 +355,7 @@ export function WorkerResourcesCharts({ workerId, active }: { workerId: string; 
       <TimeRange minutes={minutes} setMinutes={setRange} options={workerRanges} />
     </div>
     {current?.error && <Notice tone="warning">{current.error}{samples.length > 0 && " Showing the last available samples."}</Notice>}
-    <div className="grid items-stretch gap-4 sm:grid-cols-2">
+    <div className="grid items-stretch gap-3 sm:grid-cols-2">
       <MetricChart title="CPU utilization" unit="%" description="Busy CPU time across the worker VM."
         samples={hardware} series={[cpu]} format={rate.format} formatAxis={percentAxis} maximum={100} empty={empty} historical />
       <MetricChart title="GPU utilization" unit="%" description="Time the GPU spends executing work."

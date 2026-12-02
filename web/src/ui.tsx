@@ -25,16 +25,17 @@ export function PageHeading({ title, description, action }: {
   </div>;
 }
 
-export function Card({ title, children, action, titleAside, id, titleId }: {
+export function Card({ title, children, action, titleAside, id, titleId, compact = false }: {
   title?: string;
   children: ReactNode;
   action?: ReactNode;
   titleAside?: ReactNode;
   id?: string;
   titleId?: string;
+  compact?: boolean;
 }) {
-  return <section id={id} className={surface + " p-4 sm:p-6"} aria-labelledby={titleId}>
-    {title && <div className={"mb-4 flex items-center justify-between gap-x-1.5 gap-y-2 sm:gap-x-3 " + (titleAside ? "" : "flex-wrap")}>
+  return <section id={id} className={surface + (compact ? " p-3 sm:p-4" : " p-4 sm:p-6")} aria-labelledby={titleId}>
+    {title && <div className={"flex items-center justify-between gap-x-1.5 gap-y-2 sm:gap-x-3 " + (compact ? "mb-2 " : "mb-4 ") + (titleAside ? "" : "flex-wrap")}>
       <div className="flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
         <h2 id={titleId} className="text-base font-semibold leading-tight tracking-tight text-slate-950">{title}</h2>
         {titleAside}
@@ -130,7 +131,7 @@ export function Facts({ rows }: { rows: readonly (readonly [string, ReactNode])[
 export function DataTable({ label, columns, children, compact = false }: {
   label: string; columns: readonly string[]; children: ReactNode; compact?: boolean;
 }) {
-  return <div className="overflow-x-auto rounded-lg border border-slate-200" tabIndex={0} role="region" aria-label={label}>
+  return <div className="relative overflow-x-auto rounded-lg border border-slate-200" tabIndex={0} role="region" aria-label={label}>
     <table className="w-full border-collapse text-left text-sm tabular-nums">
       <thead className="bg-slate-50 text-xs font-medium whitespace-nowrap text-slate-700">
         <tr>{columns.map(column => <th key={column} scope="col" className={compact ? "px-3 py-2 font-semibold" : "px-3.5 py-2.5 font-semibold"}>{column}</th>)}</tr>

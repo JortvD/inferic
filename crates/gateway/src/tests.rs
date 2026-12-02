@@ -2153,6 +2153,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     let Command::Infer { id, .. } = receive(&mut commands).await else {
         panic!("expected inference");
     };
+    tokio::time::advance(Duration::from_millis(300)).await;
     frame(
         &active,
         id,
@@ -2175,7 +2176,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             prefill_tokens_per_second: Some(250.0),
         },
     );
-    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::advance(Duration::from_millis(1700)).await;
     tokio::task::yield_now().await;
 
     let endpoint = || {
@@ -2202,10 +2203,17 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points[1]["prefill_tokens_per_second"], 250.0);
     assert_eq!(points[1]["live_requests"], 1);
     assert_eq!(points[1]["dispatched_requests"], 1);
+    assert_eq!(points[1]["queued_requests"], 0);
+    assert!(points[0]["first_useful_output_p50_ms"].is_null());
+    assert_eq!(points[1]["first_useful_output_p50_ms"], 300);
+    assert_eq!(points[1]["first_useful_output_p95_ms"], 300);
     assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
     assert!(points[0]["worker"].is_null());
     assert_eq!(points[1]["worker_id"], active.id.to_string());
     assert_eq!(points[1]["worker"]["gpu_percent"], 80.0);
+    app.ready.send_replace(None);
+    let queued = public_router(app.clone()).oneshot(request()).await.unwrap();
+    assert_eq!(queued.status(), StatusCode::OK);
     let batch = protocol::CheckpointBatch {
         first: 0,
         end: 1,
@@ -2223,6 +2231,10 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     let points: Vec<Value> =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     let latest = points.last().unwrap();
+    assert_eq!(latest["live_requests"], 2);
+    assert_eq!(latest["dispatched_requests"], 1);
+    assert_eq!(latest["queued_requests"], 1);
+    drop(queued);
     assert_eq!(latest["pending_checkpoint_bytes"], 0);
     assert_eq!(latest["confirmed_checkpoint_batches"], 1);
     assert_eq!(latest["confirmed_checkpoint_bytes"], 42);

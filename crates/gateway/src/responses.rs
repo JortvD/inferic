@@ -749,12 +749,12 @@ async fn stream(
                 };
                 if useful(event) {
                     if timing.first_useful_output_ms.is_none() {
+                        let latency_ms = ms(queued - ingress);
+                        timing.first_useful_output_ms = Some(latency_ms);
+                        app.metrics.record_first_output(latency_ms);
                         app.store
                             .record_timeline(id, record(TimelineKind::FirstUsefulOutput));
                     }
-                    timing
-                        .first_useful_output_ms
-                        .get_or_insert_with(|| ms(queued - ingress));
                     if let Some(begin) = recovery_started.take() {
                         app.store
                             .record_timeline(id, record(TimelineKind::Recovered));

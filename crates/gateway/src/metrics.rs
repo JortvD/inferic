@@ -14,6 +14,7 @@ use tokio::time::{Instant, MissedTickBehavior, interval_at};
 use uuid::Uuid;
 
 const PERIOD: Duration = Duration::from_secs(2);
+const LATENCY_WINDOW: Duration = Duration::from_secs(60);
 const RETENTION: Duration = Duration::from_secs(15 * 60);
 const MAX_SAMPLES: usize = (RETENTION.as_secs() / PERIOD.as_secs()) as usize + 1;
 
@@ -23,9 +24,41 @@ pub struct LiveMetrics {
     pending: AtomicU64,
     dispatched: AtomicU64,
     history: Mutex<VecDeque<Sample>>,
+    first_output: Mutex<RecentLatencies>,
     checkpoint: Mutex<CheckpointActivity>,
     pressure: Mutex<HashMap<Uuid, inferic_protocol::checkpoints::Pressure>>,
     resources: Mutex<HashMap<Uuid, (Instant, WorkerResources)>>,
+}
+
+#[derive(Default)]
+struct RecentLatencies(VecDeque<(Instant, u64)>);
+
+impl RecentLatencies {
+    fn prune(&mut self, now: Instant) {
+        while self
+            .0
+            .front()
+            .is_some_and(|(at, _)| now.duration_since(*at) >= LATENCY_WINDOW)
+        {
+            self.0.pop_front();
+        }
+    }
+
+    fn record(&mut self, now: Instant, latency_ms: u64) {
+        self.prune(now);
+        self.0.push_back((now, latency_ms));
+    }
+
+    fn percentiles(&mut self, now: Instant) -> (Option<u64>, Option<u64>) {
+        self.prune(now);
+        if self.0.is_empty() {
+            return (None, None);
+        }
+        let mut sorted: Vec<_> = self.0.iter().map(|(_, latency)| *latency).collect();
+        sorted.sort_unstable();
+        let rank = |percent: usize| sorted[(sorted.len() * percent).div_ceil(100) - 1];
+        (Some(rank(50)), Some(rank(95)))
+    }
 }
 
 #[derive(Default)]
@@ -57,6 +90,9 @@ struct Sample {
     tokens_per_second: f64,
     live_requests: usize,
     dispatched_requests: usize,
+    queued_requests: usize,
+    first_useful_output_p50_ms: Option<u64>,
+    first_useful_output_p95_ms: Option<u64>,
     gateway: GatewayStats,
     pending_checkpoint_bytes: u64,
     worker_checkpoint_buffer_bytes: u64,
@@ -75,6 +111,11 @@ struct Sample {
 impl LiveMetrics {
     pub fn record_tokens(&self, count: usize) {
         self.tokens.fetch_add(count as u64, Ordering::Relaxed);
+    }
+
+    pub fn record_first_output(&self, latency_ms: u64) {
+        let mut recent = self.first_output.lock().unwrap();
+        recent.record(Instant::now(), latency_ms);
     }
 
     pub fn checkpoint_pressure(&self, id: Uuid, pressure: inferic_protocol::checkpoints::Pressure) {
@@ -202,7 +243,13 @@ fn push_snapshot(
         admission_limit: app.capacity.lock().unwrap().total_requests,
     };
     let live_requests = app.demand.load(Ordering::Relaxed);
-    let dispatched_requests = app.metrics.dispatched.load(Ordering::Relaxed) as usize;
+    let dispatched_requests =
+        (app.metrics.dispatched.load(Ordering::Relaxed) as usize).min(live_requests);
+    let queued_requests = live_requests - dispatched_requests;
+    let (first_useful_output_p50_ms, first_useful_output_p95_ms) = {
+        let mut recent = app.metrics.first_output.lock().unwrap();
+        recent.percentiles(Instant::now())
+    };
     let worker_id = app.current_worker_id();
     let worker = worker_id.and_then(|id| {
         let resources = app.metrics.resources.lock().unwrap();
@@ -231,7 +278,10 @@ fn push_snapshot(
         timestamp_ms,
         tokens_per_second,
         live_requests,
-        dispatched_requests: dispatched_requests.min(live_requests),
+        dispatched_requests,
+        queued_requests,
+        first_useful_output_p50_ms,
+        first_useful_output_p95_ms,
         gateway,
         pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
         worker_checkpoint_buffer_bytes,
@@ -299,4 +349,32 @@ fn resident_memory_bytes() -> Option<u64> {
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn resident_memory_bytes() -> Option<u64> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn first_output_percentiles_use_only_the_trailing_minute() {
+        let start = Instant::now();
+        let mut recent = RecentLatencies::default();
+        assert_eq!(recent.percentiles(start), (None, None));
+        recent.record(start, 5_000);
+        for latency in (1..=20).rev() {
+            recent.record(start + Duration::from_secs(1), latency * 100);
+        }
+        assert_eq!(
+            recent.percentiles(start + LATENCY_WINDOW - Duration::from_millis(1)),
+            (Some(1_100), Some(2_000))
+        );
+        assert_eq!(
+            recent.percentiles(start + LATENCY_WINDOW),
+            (Some(1_000), Some(1_900))
+        );
+        assert_eq!(
+            recent.percentiles(start + LATENCY_WINDOW + Duration::from_secs(1)),
+            (None, None)
+        );
+    }
 }

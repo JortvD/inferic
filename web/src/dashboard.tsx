@@ -223,7 +223,7 @@ function CodexQuickStart({ gateway }: { gateway: string }) {
   const [error, setError] = useState("");
   const [manual, setManual] = useState("");
   const manualInput = useRef<HTMLTextAreaElement>(null);
-  const preview = codexCommand(gateway, "<generated on copy>");
+  const preview = ["INFERIC_API_KEY=<key> \\", "  codex -m inferic …"].join("\n");
 
   useEffect(() => {
     if (manual) {
@@ -268,14 +268,14 @@ function CodexQuickStart({ gateway }: { gateway: string }) {
   return <div className="space-y-2">
     <CopyBox label="Copy Codex command" copied={!!message} busy={working} onCopy={() => void copy()}>
       {manual ? <textarea ref={manualInput} aria-label="Codex command" readOnly value={manual}
-        rows={preview.split("\n").length} wrap="off"
+        rows={manual.split("\n").length} wrap="off"
         onFocus={event => event.currentTarget.select()} spellCheck={false} autoComplete="off"
         className={copyTextStyle + " w-full resize-none overflow-x-auto rounded-sm bg-transparent"} />
         : <pre aria-label="Codex command preview"
           className={copyTextStyle + " whitespace-pre-wrap py-1.5 [overflow-wrap:anywhere]"}>{preview}</pre>}
     </CopyBox>
     {manual && <Button compact variant="plain" onClick={() => { setManual(""); setError(""); }}>Hide command</Button>}
-    <p className="text-xs text-slate-600">The key expires after 30 days or 24 hours without an inference request.</p>
+    <p className="text-xs text-slate-600">Copy generates a key for the full command. It expires after 30 days or 24 hours of inactivity.</p>
     <p role="status" className={error ? "text-sm text-rose-700" : "sr-only"}>{error || message}</p>
   </div>;
 }

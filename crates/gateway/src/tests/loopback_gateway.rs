@@ -656,3 +656,75 @@ async fn worker_resources_survive_release_and_gateway_restart() {
     .await
     .expect("LoopbackWorker telemetry should survive release and restart");
 }
+
+#[tokio::test]
+#[ignore = "requires the OpenAI Python SDK and loopback network access"]
+async fn real_chat_sdk_reads_json_and_sse() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let mut worker = gateway.start_worker(&app).await;
+        let python = std::env::var_os("INFERIC_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+        let sdk = tokio::process::Command::new(python)
+            .arg("-c")
+            .arg(r#"
+import sys
+import openai
+
+with openai.OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0,
+                   http_client=openai.DefaultHttpxClient(trust_env=False)) as client:
+    params = {"model": "inferic", "messages": [{"role": "user", "content": "Say hello."}]}
+    response = client.chat.completions.create(**params)
+    assert response.choices[0].message.content == "Hello"
+    assert response.choices[0].finish_reason == "stop"
+    assert response.usage.completion_tokens == 1
+    with client.chat.completions.create(**params, stream=True, stream_options={"include_usage": True}) as reply:
+        role, text, usage = list(reply)
+    assert role.choices[0].delta.role == "assistant"
+    assert text.choices[0].delta.content == "Hello"
+    assert text.choices[0].finish_reason == "stop"
+    assert usage.choices == [] and usage.usage.completion_tokens == 1
+    assert role.id == text.id == usage.id
+"#)
+            .arg(format!("http://{}/v1", gateway.public))
+            .arg(TOKEN)
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let client = async move {
+            let output = sdk.wait_with_output().await.unwrap();
+            assert!(output.status.success(), "SDK stderr: {}", String::from_utf8_lossy(&output.stderr));
+            let direct = gateway.client
+                .post(format!("http://{}/v1/chat/completions", gateway.public))
+                .bearer_auth(TOKEN)
+                .json(&json!({"model":"inferic","stream":true,"messages":[{"role":"user","content":"Say hello."}]}))
+                .send().await.unwrap().error_for_status().unwrap().text().await.unwrap();
+            assert!(direct.contains("data: [DONE]"));
+            assert!(!direct.contains(r#""usage":"#));
+            assert_eq!(direct.matches("Hello").count(), 1);
+        };
+        let serve = async {
+            for _ in 0..3 {
+                let Command::Infer { id, api: inferic_protocol::InferenceApi::ChatCompletions, .. } = worker.wire.receive().await else {
+                    panic!("expected Chat Completions dispatch");
+                };
+                let delta = |delta: Value, finish_reason: Value| json!({
+                    "id":"engine-id", "object":"chat.completion.chunk", "created":1, "model":"inferic",
+                    "choices":[{"index":0,"delta":delta,"finish_reason":finish_reason}]
+                });
+                worker.wire.frame(id, Some(chunk(vec![1], "Hello")), vec![
+                    delta(json!({"role":"assistant","content":""}), Value::Null),
+                    delta(json!({"content":"Hello"}), json!("stop")),
+                ]).await;
+                worker.wire.frame(id, None, vec![json!({
+                    "type":"inferic.chat.completed","finish_reason":"stop",
+                    "usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}
+                })]).await;
+                assert!(matches!(worker.wire.receive().await, Command::Completed { id: completed } if completed == id));
+            }
+        };
+        tokio::join!(client, serve);
+    }).await.unwrap();
+}

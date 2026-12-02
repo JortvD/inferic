@@ -53,6 +53,13 @@ impl RequestTiming {
     pub fn complete(&mut self, ingress: Instant, queued: Instant, event: &Value) {
         self.terminal_ms = Some(ms(queued - ingress));
         self.last_token_to_completion_ms = self.last_token.map(|last| ms(queued - last));
+        if event["type"] == crate::chat::COMPLETED {
+            let usage = &event["usage"];
+            self.prompt_tokens = usage["prompt_tokens"].as_u64();
+            self.cached_tokens = usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+            self.reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
+            return;
+        }
         let usage = &event["response"]["usage"];
         self.prompt_tokens = usage["input_tokens"].as_u64();
         self.cached_tokens = usage["input_tokens_details"]["cached_tokens"].as_u64();

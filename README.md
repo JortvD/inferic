@@ -107,6 +107,23 @@ Open **Settings → Benchmarks** while a worker is idle and ready. Simple and De
 
 The authenticated dashboard API uses `POST /api/benchmarks` with `{"mode":"simple"}` or `{"mode":"deep"}`. Use `GET /api/benchmarks` to list runs, `GET /api/benchmarks/{id}` for details, and `POST /api/benchmarks/{id}/cancel` to cancel a run. Read committed events from `GET /api/benchmarks/{id}/events?after=<cursor>&kind=<kind>` and advance to the returned `next_cursor`. Use `GET /api/benchmarks/{id}/export?format=evidence` to export a fixed evidence snapshot. The export also accepts `json` and `csv`.
 
+## Chat Completions
+
+Use an Inferic API key from **Keys** with model `inferic`. For an OpenAI SDK, copy **Inference base URL** (ending in `/v1`) into `base_url`. For a direct POST, copy **Chat Completions URL** from the signed-in dashboard.
+
+```bash
+curl -N "$INFERIC_CHAT_URL" \
+  -H "Authorization: Bearer ${INFERIC_API_KEY}" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"inferic","messages":[{"role":"user","content":"List three uses for a notebook."}],"stream":true,"stream_options":{"include_usage":true}}'
+```
+
+Omit `stream` for one JSON reply. Chat supports one choice, self-contained message history, function tools, inline images, JSON and JSON Schema output, and common generation controls. Send the tool result and prior assistant message in the next request when using tools. See `Inferic-Checkpoint-Policy` below to force GPU import or recomputation for testing.
+
+Inferic resumes generation within the original request when a worker disappears. Allow enough time for a replacement GPU to start. Streaming requests receive keepalive comments while waiting. A closed client connection cancels Chat generation.
+
+When upgrading, drain the gateway for restart and deploy the gateway with its matching worker build.
+
 ## Responses API options
 
 ### Reconnect to a response
@@ -132,12 +149,12 @@ A detached turn can run for up to two minutes. Terminal events are retained for 
 
 ### Choose a checkpoint policy
 
-Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. Failed or incompatible GPU checkpoint imports fall back to prefix recomputation.
+Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses or Chat Completions POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. Failed or incompatible GPU checkpoint imports fall back to prefix recomputation.
 
 ## Development
 
 - Gateway and worker code live in [`crates/gateway`](crates/gateway) and [`crates/worker`](crates/worker). Nebius support is in [`crates/nebius`](crates/nebius), and provider interfaces are in [`crates/provider`](crates/provider).
-- The worker uses a [patch against vLLM 0.34.0](crates/worker/vllm-checkpoints.patch) for token checkpoints and Responses parsing.
+- The worker uses a [patch against vLLM 0.34.0](crates/worker/vllm-checkpoints.patch) for token checkpoints and recovery in Responses and Chat Completions.
 - `cargo test --workspace --locked` runs the Rust test suite. `cargo clippy --workspace --all-targets --locked -- -D warnings` checks the workspace.
 - Dashboard routing lives in `web/src/app`. Feature screens live in `web/src/features`, shared UI in `web/src/components`, and reusable data hooks in `web/src/hooks`.
 - Run `npm ci --prefix web` to install dashboard dependencies, `npm run check --prefix web` for strict TypeScript, ESLint, and Prettier, and `npm run build --prefix web` for the production bundle. Use `npm run format --prefix web` to apply the formatting rules.

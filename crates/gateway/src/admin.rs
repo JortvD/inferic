@@ -718,6 +718,7 @@ async fn request_history(
         .as_deref()
         .map(|id| {
             store::timelines::parse_response_id(id)
+                .or_else(|| crate::chat::parse_id(id))
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid response ID."))
         })
         .transpose()?;

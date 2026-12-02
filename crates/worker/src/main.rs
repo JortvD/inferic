@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
     CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, GuestExit,
-    PendingFrame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+    InferenceApi, PendingFrame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
@@ -337,6 +337,7 @@ async fn service(
             Command::BenchmarkAck { .. } | Command::BenchmarkCancel { .. } => {}
             Command::Infer {
                 id,
+                api,
                 attempt: number,
                 request,
                 input,
@@ -359,6 +360,7 @@ async fn service(
                 inference.storage = inference.storage.with_reports(scoped, &flow);
                 let attempt = InferenceRequest {
                     id,
+                    api,
                     request,
                     input,
                     batches,
@@ -431,6 +433,7 @@ struct Inference {
 
 struct InferenceRequest {
     id: Uuid,
+    api: InferenceApi,
     request: Option<Arc<Value>>,
     input: Option<CheckpointObject>,
     batches: Vec<CheckpointBatch>,
@@ -449,6 +452,26 @@ struct EngineInput<'a> {
 
 #[derive(Debug)]
 struct EngineRejection(String);
+
+impl EngineRejection {
+    fn new(status: reqwest::StatusCode, body: &Value) -> Self {
+        let detail = body["error"]["message"]
+            .as_str()
+            .map(|message| {
+                message
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(512)
+                    .collect::<String>()
+            })
+            .filter(|message| !message.trim().is_empty());
+        let message = format!("vLLM returned HTTP {status}");
+        Self(match detail {
+            Some(detail) => format!("{message}: {detail}"),
+            None => message,
+        })
+    }
+}
 
 impl std::fmt::Display for EngineRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -515,6 +538,7 @@ impl Inference {
     async fn run(&self, attempt: InferenceRequest) -> Result<()> {
         let InferenceRequest {
             id,
+            api,
             request,
             input,
             batches,
@@ -584,20 +608,28 @@ impl Inference {
                 &self.client,
                 &self.reports,
                 id,
+                api,
                 input,
                 finished,
                 next,
                 &mut writer,
             )
             .await?;
-            let usage = frame
-                .events
-                .last()
-                .map(|terminal| &terminal["response"]["usage"]);
+            if let Some(terminal) = frame.events.last() {
+                let (usage, prompt, details) = match api {
+                    InferenceApi::Responses => (
+                        &terminal["response"]["usage"],
+                        "input_tokens",
+                        "input_tokens_details",
+                    ),
+                    InferenceApi::ChatCompletions => {
+                        (&terminal["usage"], "prompt_tokens", "prompt_tokens_details")
+                    }
+                };
+                recovery.prompt_tokens = usage[prompt].as_u64();
+                recovery.cached_tokens = usage[details]["cached_tokens"].as_u64();
+            }
             recovery.prefill_ms = prefill_ms;
-            recovery.prompt_tokens = usage.and_then(|usage| usage["input_tokens"].as_u64());
-            recovery.cached_tokens =
-                usage.and_then(|usage| usage["input_tokens_details"]["cached_tokens"].as_u64());
             self.reports
                 .send(Report::CheckpointMeasurement {
                     id,
@@ -849,42 +881,33 @@ fn json_size(value: &Value) -> u64 {
     size.0
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The engine stream uses the request protocol and its checkpoint writer."
+)]
 async fn generate(
     client: &reqwest::Client,
     reports: &mpsc::Sender<Report>,
     id: Uuid,
+    api: InferenceApi,
     request: EngineInput<'_>,
     finished_prefix: bool,
     mut ordinal: u64,
     writer: &mut checkpoint::Writer,
 ) -> Result<(u64, Frame, Option<f64>)> {
-    let response = client
-        .post(engine::responses_url())
-        .json(&request)
-        .send()
-        .await?;
+    let url = match api {
+        InferenceApi::Responses => engine::responses_url(),
+        InferenceApi::ChatCompletions => engine::chat_url(),
+    };
+    let recovering = !request.prefix.is_empty();
+    let response = client.post(url).json(&request).send().await?;
     let status = response.status();
     if status.is_client_error() {
-        let detail = response
-            .json::<Value>()
-            .await
-            .ok()
-            .and_then(|body| {
-                body["error"]["message"].as_str().map(|message| {
-                    message
-                        .chars()
-                        .filter(|c| !c.is_control())
-                        .take(512)
-                        .collect::<String>()
-                })
-            })
-            .filter(|message| !message.trim().is_empty());
-        let message = format!("vLLM returned HTTP {status}");
-        return Err(EngineRejection(match detail {
-            Some(detail) => format!("{message}: {detail}"),
-            None => message,
-        })
-        .into());
+        if api == InferenceApi::ChatCompletions && recovering {
+            anyhow::bail!("vLLM rejected the saved Chat checkpoint (HTTP {status})");
+        }
+        let detail = response.json::<Value>().await.unwrap_or_default();
+        return Err(EngineRejection::new(status, &detail).into());
     }
     let mut response = storage::checked(response).await?;
     let mut decoder = SseDecoder::default();
@@ -892,9 +915,14 @@ async fn generate(
     let mut events = Vec::new();
     let mut saw_checkpoint = finished_prefix;
     let mut prefill_ms = None;
+    let mut chat_terminal = None;
     while let Some(bytes) = response.chunk().await? {
         decoder.push(&bytes, &mut decoded)?;
         for event in decoded.drain(..) {
+            ensure!(
+                chat_terminal.is_none() || event["type"] == "inferic.sse.done",
+                "vLLM sent data after Chat completion"
+            );
             match event["type"].as_str() {
                 Some("inferic.checkpoint") => {
                     saw_checkpoint = true;
@@ -921,7 +949,31 @@ async fn generate(
                         .context(checkpoint::Failure)?;
                     ordinal += 1;
                 }
-                Some("response.completed" | "response.incomplete" | "response.failed") => {
+                Some("inferic.chat.completed") if api == InferenceApi::ChatCompletions => {
+                    ensure!(
+                        saw_checkpoint
+                            && events.is_empty()
+                            && event["usage"].is_object()
+                            && event["finish_reason"].is_string(),
+                        "invalid vLLM Chat completion checkpoint"
+                    );
+                    chat_terminal = Some(event);
+                }
+                Some("inferic.sse.done") if api == InferenceApi::ChatCompletions => {
+                    let terminal = chat_terminal
+                        .context("vLLM Chat stream ended without a checkpoint terminal")?;
+                    return Ok((
+                        ordinal,
+                        Frame {
+                            chunk: None,
+                            events: vec![terminal],
+                        },
+                        prefill_ms,
+                    ));
+                }
+                Some("response.completed" | "response.incomplete" | "response.failed")
+                    if api == InferenceApi::Responses =>
+                {
                     ensure!(
                         saw_checkpoint,
                         "vLLM returned a response without token checkpoints"
@@ -937,8 +989,26 @@ async fn generate(
                     ));
                 }
                 Some("error") => anyhow::bail!("vLLM reported a generation error"),
-                Some(_) => events.push(event),
-                None => anyhow::bail!("vLLM sent an invalid Responses event"),
+                None if api == InferenceApi::ChatCompletions && event["error"].is_object() => {
+                    if !saw_checkpoint
+                        && !recovering
+                        && let Some(status) = event["error"]["code"]
+                            .as_u64()
+                            .and_then(|code| u16::try_from(code).ok())
+                            .and_then(|code| reqwest::StatusCode::from_u16(code).ok())
+                            .filter(reqwest::StatusCode::is_client_error)
+                    {
+                        return Err(EngineRejection::new(status, &event).into());
+                    }
+                    anyhow::bail!("vLLM reported a Chat generation error");
+                }
+                None if api == InferenceApi::ChatCompletions
+                    && event["object"] == "chat.completion.chunk" =>
+                {
+                    events.push(event);
+                }
+                Some(_) if api == InferenceApi::Responses => events.push(event),
+                _ => anyhow::bail!("vLLM sent an invalid inference event"),
             }
         }
     }
@@ -967,7 +1037,12 @@ impl SseDecoder {
             let line = &self.partial[consumed..end];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if line.is_empty() && !self.data.is_empty() {
-                events.push(serde_json::from_slice(&self.data).context("invalid vLLM SSE data")?);
+                let event = if self.data == b"[DONE]" {
+                    serde_json::json!({"type": "inferic.sse.done"})
+                } else {
+                    serde_json::from_slice(&self.data).context("invalid vLLM SSE data")?
+                };
+                events.push(event);
                 self.data.clear();
             } else if let Some(data) = line.strip_prefix(b"data:") {
                 if !self.data.is_empty() {

@@ -1,4 +1,4 @@
-use crate::{app::Shared, responses, worker};
+use crate::{app::Shared, chat, responses, worker};
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
@@ -13,6 +13,7 @@ pub(crate) type ApiError = (StatusCode, Json<Value>);
 pub(crate) fn public_router(app: Shared) -> Router {
     Router::new()
         .route("/v1/models", get(responses::models))
+        .route("/v1/chat/completions", post(chat::completions))
         .route("/v1/responses", post(responses::responses))
         .route("/v1/responses/{id}/events", get(responses::resume))
         .route("/worker/{id}/connect", get(worker::connect))

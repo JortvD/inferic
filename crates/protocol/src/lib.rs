@@ -201,6 +201,20 @@ pub struct CheckpointAccess {
     pub write: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InferenceApi {
+    #[default]
+    Responses,
+    ChatCompletions,
+}
+
+impl InferenceApi {
+    fn is_responses(&self) -> bool {
+        *self == Self::Responses
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -224,6 +238,8 @@ pub enum Command {
     },
     Infer {
         id: Uuid,
+        #[serde(default, skip_serializing_if = "InferenceApi::is_responses")]
+        api: InferenceApi,
         #[serde(default)]
         attempt: u32,
         request: Option<Arc<Value>>,

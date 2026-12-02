@@ -151,8 +151,9 @@
  
 --- /dev/null
 +++ b/entrypoints/openai/responses/inferic_checkpoint.py
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,30 @@
 +from pydantic import BaseModel
++from vllm.entrypoints.serve.engine.protocol import UsageInfo
 +
 +class InfericCheckpoint(BaseModel):
 +    type: str = 'inferic.checkpoint'
@@ -165,6 +166,13 @@
 +    prefill_ms: float | None = None
 +
 +
++class InfericChatCompleted(BaseModel):
++    type: str = "inferic.chat.completed"
++    finish_reason: str
++    usage: UsageInfo
++    system_fingerprint: str | None = None
++
++
 +def inferic_timing(queued, scheduled, first_token):
 +    return {
 +        "queue_ms": (scheduled - queued) * 1000
@@ -174,3 +182,374 @@
 +        if 0 < scheduled <= first_token
 +        else None,
 +    }
+--- a/entrypoints/openai/chat_completion/protocol.py
++++ b/entrypoints/openai/chat_completion/protocol.py
+@@ -235,6 +235,7 @@
+
+
+ class ChatCompletionRequest(OpenAIBaseModel):
++    inferic_prefix: list[dict] | None = Field(default=None, exclude=True)
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+     messages: list[ChatCompletionMessageParam]
+--- a/entrypoints/openai/chat_completion/serving.py
++++ b/entrypoints/openai/chat_completion/serving.py
+@@ -6,6 +6,7 @@
+ import time
+ from collections.abc import AsyncGenerator, AsyncIterator
+ from collections.abc import Sequence as GenericSequence
++from contextlib import aclosing
+ from http import HTTPStatus
+ from typing import Any, Final, cast
+
+@@ -44,6 +45,11 @@
+     ChatStreamProcessor,
+ )
+ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
++from vllm.entrypoints.openai.responses.inferic_checkpoint import (
++    InfericChatCompleted,
++    InfericCheckpoint,
++    inferic_timing,
++)
+ from vllm.entrypoints.serve.engine.protocol import (
+     CompletionTokenUsageInfo,
+     ErrorResponse,
+@@ -59,7 +65,7 @@
+ from vllm.inputs import EngineInput, MultiModalPlaceholders
+ from vllm.logger import init_logger
+ from vllm.logprobs import Logprob
+-from vllm.outputs import RequestOutput
++from vllm.outputs import CompletionOutput, RequestOutput
+ from vllm.parser import ParserManager
+ from vllm.parser.abstract_parser import Parser
+ from vllm.renderers.chat_utils import (
+@@ -74,6 +80,23 @@
+ from vllm.utils.serial_utils import numpy2base64
+
+ logger = init_logger(__name__)
++
++
++async def _inferic_replay(generator, prefix, request_id, prompt_token_ids):
++    for chunk in prefix:
++        output = CompletionOutput(
++            index=0, text=chunk["text"], token_ids=chunk["tokens"],
++            cumulative_logprob=None, logprobs=None,
++            finish_reason=chunk["finish_reason"], stop_reason=chunk["stop_reason"],
++        )
++        yield RequestOutput(
++            request_id, None, prompt_token_ids, None, [output], output.finished(),
++        )
++    if prefix[-1]["finish_reason"] is None:
++        # Own the underlying generator so an HTTP disconnect aborts the engine.
++        async with aclosing(generator):
++            async for output in generator:
++                yield output
+
+
+ def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
+@@ -383,6 +406,23 @@
+             )
+             session_id = self._get_session_id(request, raw_request)
+
++            inferic_kwargs = {}
++            prefix = request.inferic_prefix
++            if prefix is not None:
++                if (
++                    not request.stream
++                    or not request.stream_options
++                    or not request.stream_options.include_usage
++                    or (request.n or 1) != 1
++                    or request.use_beam_search
++                ):
++                    return self.create_error_response("Invalid Inferic Chat checkpoint request")
++                saved_tokens = [token for chunk in prefix for token in chunk["tokens"]]
++                if prefix and prefix[-1]["finish_reason"] is None:
++                    if len(saved_tokens) >= max_tokens:
++                        return self.create_error_response("Invalid Inferic Chat checkpoint token budget")
++                    inferic_kwargs["inferic_output_token_ids"] = saved_tokens
++
+             if isinstance(sampling_params, BeamSearchParams):
+                 generator = self.beam_search(
+                     prompt=engine_input,
+@@ -406,8 +446,11 @@
+                     **self._engine_reasoning_kwargs(
+                         request, parser, chat_template_kwargs, prompt_token_ids
+                     ),
++                    **inferic_kwargs,
+                 )
+
++            if prefix:
++                generator = _inferic_replay(generator, prefix, sub_request_id, prompt_token_ids)
+             generators.append(generator)
+
+         assert len(generators) == 1
+@@ -494,7 +537,7 @@
+                 chat_template_kwargs=chat_template_kwargs,
+                 mm_token_counts=mm_token_counts,
+             ):
+-                if isinstance(chunk, ErrorResponse):
++                if isinstance(chunk, (ErrorResponse, InfericCheckpoint, InfericChatCompleted)):
+                     data = chunk.model_dump_json()
+                 else:
+                     data = chunk.model_dump_json(
+@@ -518,7 +561,10 @@
+         request_metadata: RequestResponseMetadata,
+         chat_template_kwargs: dict[str, Any] | None = None,
+         mm_token_counts: dict[str, int] | None = None,
+-    ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
++    ) -> AsyncGenerator[
++        ChatCompletionStreamResponse | ErrorResponse | InfericCheckpoint | InfericChatCompleted,
++        None,
++    ]:
+         """Yield chat chunks or errors without serializing them into SSE frames."""
+         created_time = int(time.time())
+         chunk_object_type: Final = "chat.completion.chunk"
+@@ -574,8 +620,18 @@
+         )
+
+         last_res: RequestOutput | None = None
++        replay_remaining = len(request.inferic_prefix or [])
++        inferic_finish_reason = None
+         try:
+             async for res in result_generator:
++                replaying = replay_remaining > 0
++                if replaying:
++                    replay_remaining -= 1
++                elif request.inferic_prefix is not None and num_cached_tokens is None:
++                    num_cached_tokens = min(
++                        res.num_cached_tokens or 0, len(res.prompt_token_ids or [])
++                    )
++                    num_cache_creation_tokens = res.num_cache_creation_tokens
+                 last_res = res
+                 if res.prompt_token_ids is not None:
+                     num_prompt_tokens = len(res.prompt_token_ids)
+@@ -586,8 +642,9 @@
+                 # the result_generator, it needs to be sent as the FIRST
+                 # response (by the try...catch).
+                 if first_iteration:
+-                    num_cached_tokens = res.num_cached_tokens
+-                    num_cache_creation_tokens = res.num_cache_creation_tokens
++                    if request.inferic_prefix is None:
++                        num_cached_tokens = res.num_cached_tokens
++                        num_cache_creation_tokens = res.num_cache_creation_tokens
+                     # Send first response for each request.n (index) with
+                     # the role
+                     role = self.get_chat_request_role(request)
+@@ -644,7 +701,8 @@
+                                 ),
+                             )
+
+-                        yield chunk
++                        if not replaying:
++                            yield chunk
+
+                     # Send response to echo the input portion of the
+                     # last message
+@@ -684,7 +742,8 @@
+                                         ),
+                                     )
+
+-                                yield chunk
++                                if not replaying:
++                                    yield chunk
+                     first_iteration = False
+
+                 for output in res.outputs:
+@@ -742,6 +801,29 @@
+                     # "control token" for tool calls or the parser otherwise
+                     # wasn't ready to send a token, then
+                     #   get the next token without streaming a chunk
++                    if (
++                        request.inferic_prefix is not None
++                        and finish_reason == "stop"
++                        and processor.tools_streamed
++                    ):
++                        # A completed named function is also an OpenAI tool call.
++                        finish_reason = "tool_calls"
++
++                    checkpoint = None
++                    if request.inferic_prefix is not None and not replaying:
++                        metrics = res.metrics
++                        checkpoint = InfericCheckpoint(
++                            tokens=as_list(output.token_ids),
++                            text=delta_text,
++                            finish_reason=output.finish_reason,
++                            stop_reason=output.stop_reason,
++                            **inferic_timing(
++                                getattr(metrics, "queued_ts", 0),
++                                getattr(metrics, "scheduled_ts", 0),
++                                getattr(metrics, "first_token_ts", 0),
++                            ),
++                        )
++
+                     hide_stream_metadata = processor.hide_metadata
+                     if hide_stream_metadata:
+                         logprobs = None
+@@ -755,6 +837,8 @@
+                             and logprobs is None
+                             and (not request.return_token_ids or hide_stream_metadata)
+                         ):
++                            if checkpoint is not None:
++                                yield checkpoint
+                             continue
+                         delta_message = DeltaMessage()
+
+@@ -822,6 +906,7 @@
+                         )
+
+                         finish_reason_sent[i] = True
++                        inferic_finish_reason = finish_reason
+
+                     chunk = ChatCompletionStreamResponse(
+                         id=request_id,
+@@ -860,7 +945,10 @@
+                             ),
+                         )
+
+-                    yield chunk
++                    if not replaying:
++                        yield chunk
++                    if checkpoint is not None:
++                        yield checkpoint
+
+             if self._include_reasoning_tokens_details and not include_continuous_usage:
+                 for i, processor in enumerate(processors):
+@@ -921,7 +1009,16 @@
+                     system_fingerprint=self.system_fingerprint,
+                     metrics=stream_per_request_metrics,
+                 )
+-                yield final_usage_chunk
++                if request.inferic_prefix is None:
++                    yield final_usage_chunk
++                else:
++                    if inferic_finish_reason is None:
++                        raise RuntimeError("Inferic Chat generation ended without a finish reason")
++                    yield InfericChatCompleted(
++                        finish_reason=inferic_finish_reason,
++                        usage=final_usage,
++                        system_fingerprint=self.system_fingerprint,
++                    )
+
+             # report to FastAPI middleware aggregate usage across all choices
+             num_completion_tokens = sum(p.num_output_tokens for p in processors)
+--- a/v1/engine/__init__.py
++++ b/v1/engine/__init__.py
+@@ -224,6 +224,7 @@
+     # Prompt block hashes computed by the frontend with the engine's
+     # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
+     block_hashes: list[bytes] | None = None
++    inferic_output_token_ids: list[int] | None = None
+
+     @property
+     def params(self) -> SamplingParams | PoolingParams:
+--- a/v1/engine/async_llm.py
++++ b/v1/engine/async_llm.py
+@@ -426,6 +426,7 @@
+         prompt_text: str | None = None,
+         reasoning_ended: bool | None = None,
+         reasoning_parser_kwargs: dict[str, Any] | None = None,
++        inferic_output_token_ids: list[int] | None = None,
+         kv_hints: KvHintsEnvelope | None = None,
+     ) -> RequestOutputCollector:
+         """Add new request to the AsyncLLM."""
+@@ -532,6 +533,8 @@
+         if reasoning_parser_kwargs is not None:
+             request.reasoning_parser_kwargs = reasoning_parser_kwargs
+
++        if inferic_output_token_ids:
++            request.inferic_output_token_ids = inferic_output_token_ids
+         self.input_processor.assign_request_id(request)
+
+         # We start the output_handler on the first call to add_request() so
+@@ -756,6 +759,7 @@
+         kv_hints: KvHintsEnvelope | None = None,
+         reasoning_ended: bool | None = None,
+         reasoning_parser_kwargs: dict[str, Any] | None = None,
++        inferic_output_token_ids: list[int] | None = None,
+     ) -> AsyncGenerator[RequestOutput, None]:
+         """Main function called by the API server to kick off a request
+             * 1) Making an AsyncStream corresponding to the Request.
+@@ -798,6 +802,7 @@
+                 prompt_text=prompt_text,
+                 reasoning_ended=reasoning_ended,
+                 reasoning_parser_kwargs=reasoning_parser_kwargs,
++                inferic_output_token_ids=inferic_output_token_ids,
+             )
+
+             # The output_handler task pushes items into the queue.
+--- a/v1/engine/output_processor.py
++++ b/v1/engine/output_processor.py
+@@ -349,6 +349,14 @@
+             stream_input=request.resumable,
+             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
+         )
++        if prefix := request.inferic_output_token_ids:
++            assert detokenizer is not None and output_kind == RequestOutputKind.DELTA
++            if detokenizer.update(prefix, stop_terminated=False) is not None:
++                raise ValueError("Non-terminal Inferic checkpoint contains a stop sequence")
++            # Discard the text already produced before the interruption. The
++            # detokenizer retains any buffered stop string or partial character.
++            detokenizer.get_next_output_text(finished=False, delta=True)
++            state.sent_tokens_offset = len(prefix)
+         if state.stats is not None and sampling_params is not None:
+             state.stats.is_watermarked = bool(sampling_params.watermarking)
+             state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
+--- a/v1/request.py
++++ b/v1/request.py
+@@ -151,6 +151,7 @@
+             self.prompt_token_ids, prompt_embeds
+         )
+         self._output_token_ids: list[int] = []
++        self.inferic_prefix_length = 0
+         if self.prompt_token_ids is None:
+             self._all_token_ids: list[int] = TokenBuffer([0] * self.num_prompt_tokens)
+         elif self.prompt_is_token_ids is None:
+@@ -260,7 +261,7 @@
+         block_hasher: Callable[["Request"], list["BlockHash"]] | None,
+         block_hashes: list["BlockHash"] | None = None,
+     ) -> "Request":
+-        return cls(
++        restored = cls(
+             request_id=request.request_id,
+             client_index=request.client_index,
+             prompt_token_ids=request.prompt_token_ids,
+@@ -283,6 +284,10 @@
+             abort_immediately=request.abort_immediately,
+             block_hashes=block_hashes,
+         )
++        if prefix := request.inferic_output_token_ids:
++            restored.append_output_token_ids(prefix)
++            restored.inferic_prefix_length = len(prefix)
++        return restored
+
+     def append_output_token_ids(
+         self,
+--- a/v1/core/sched/scheduler.py
++++ b/v1/core/sched/scheduler.py
+@@ -1289,9 +1289,10 @@
+
+                     # Track first scheduled prefill, not post-preemption repeat prefills
+                     if request.prefill_stats and request.num_preemptions <= 0:
+-                        assert num_computed_tokens <= request.num_prompt_tokens
++                        prefill_tokens = request.num_prompt_tokens + request.inferic_prefix_length
++                        assert num_computed_tokens <= prefill_tokens
+                         request.prefill_stats.set(
+-                            num_prompt_tokens=request.num_prompt_tokens,
++                            num_prompt_tokens=prefill_tokens,
+                             num_local_cached_tokens=num_new_local_computed_tokens,
+                             num_external_cached_tokens=num_external_computed_tokens,
+                         )
+@@ -3693,5 +3694,13 @@
+                     message=f"Invalid structured outputs: {struct_output_req.grammar}",
+                 )
+                 return False
++            if request.inferic_prefix_length and not self.structured_output_manager.accept_tokens(
++                request, list(request.output_token_ids)
++            ):
++                self.grammar_compile_error_reqs[request.request_id] = RequestError(
++                    code="validation_error",
++                    message="Saved Inferic tokens do not match the output grammar",
++                )
++                return False
+             # Grammar is ready, promote to waiting state.
+             request.status = RequestStatus.WAITING

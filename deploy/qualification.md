@@ -27,6 +27,12 @@ Use the normal operator install form and the Codex profile supplied with the rep
 - Confirm that the worker uploads the request and frames directly to the bucket, the gateway reports pending bytes, and no request content is written to SQLite. Interrupt storage long enough to fill a stream's buffer. Verify heartbeat delivery, bounded buffering, and recovery when writes resume. Confirm checkpoint cleanup on completion, cancellation, and failure.
 - On the same GPU type, verify a long Qwen request produces files for both attention and recurrent groups and that the replacement actually reuses the imported prefix. Repeat with inline images and multiple active streams. Test cross-region import and a layout mismatch or interrupted export that must fall back to recomputation. Record export time, bytes, imported blocks, the vLLM `vllm:external_prefix_cache_hits_total` counter, and time from engine readiness to resumed output.
 
+## Chat Completions
+
+- Copy the inference base URL and full Chat Completions URL from the signed-in dashboard. Use the base URL in an OpenAI SDK and the full URL in a direct POST. Check both JSON and SSE replies with model `inferic`, including function-tool history, inline PNG input, and JSON Schema output.
+- Interrupt generation before the first token, during text and reasoning, during tool arguments, inside a JSON value, and across a stop-string boundary. Confirm the original request continues with one stable completion ID, each delta appears once, usage includes the recovered token prefix once, and SSE ends with one `[DONE]`. Repeat recovery for a JSON reply and confirm the result parses.
+- Exercise `Inferic-Checkpoint-Policy: import` and `recompute` with Chat, including an inline image. Verify external prefix-cache hits for compatible GPU state and successful fallback after an incompatible checkpoint. Check cleanup after completion and client cancellation.
+
 ## Cold-start changes in this build
 
 - The pinned snapshot has 28.75 GiB of weights across 66 shards and the largest shard is 5.59 GiB. The pinned upstream AMD64 vLLM image is 7.39 GiB compressed with Zstandard. The worker starts the largest weight shard first and uses 32 MiB GET ranges aligned to the existing upload part size. [Pinned Qwen snapshot](https://huggingface.co/Qwen/Qwen3.8-27B-FP8/tree/c3a462cc3d38cf351f3b26cbd763469eeb74ef81) · [Nebius Object Storage performance](https://docs.nebius.com/object-storage/performance-cost-best-practices)

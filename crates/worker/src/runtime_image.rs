@@ -20,6 +20,13 @@ const PATCHES: &[(&str, &str)] = &[
     ("vllm-startup.patch", include_str!("../vllm-startup.patch")),
 ];
 const ORIGINALS: &[&str] = &[
+    "entrypoints/openai/chat_completion/protocol.py",
+    "entrypoints/openai/chat_completion/serving.py",
+    "v1/core/sched/scheduler.py",
+    "v1/engine/__init__.py",
+    "v1/engine/async_llm.py",
+    "v1/engine/output_processor.py",
+    "v1/request.py",
     "entrypoints/openai/responses/protocol.py",
     "entrypoints/openai/responses/serving.py",
     "v1/worker/gpu_worker.py",

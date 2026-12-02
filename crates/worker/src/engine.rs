@@ -32,6 +32,10 @@ const PORT: u16 = 18765;
 pub(crate) const ENGINE_NAME: &str = "inferic-engine";
 pub(super) const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC";
 
+pub fn chat_url() -> String {
+    format!("http://127.0.0.1:{PORT}/v1/chat/completions")
+}
+
 pub fn responses_url() -> String {
     format!("http://127.0.0.1:{PORT}/v1/responses")
 }
@@ -747,23 +751,28 @@ async fn readiness_checks(
         reports,
         &format!("{key}/probes"),
         "Run inference readiness checks",
-        Some("Verify text generation, function calls, and inline images.".into()),
-        transfer(0, 0, 0, 3),
+        Some("Verify Responses text, function calls, inline images, and Chat checkpoints.".into()),
+        transfer(0, 0, 0, 4),
     )
     .await;
-    if let Err(error) = probe(client, &responses_url(), |name, count| {
-        checks.progress(Some(format!("{name} passed.")), transfer(0, 0, count, 3));
-    })
-    .await
-    {
+    let probes = async {
+        probe(client, &responses_url(), |name, count| {
+            checks.progress(Some(format!("{name} passed.")), transfer(0, 0, count, 4));
+        })
+        .await?;
+        probe_chat(client, &chat_url())
+            .await
+            .context("Chat checkpoint probe")
+    };
+    if let Err(error) = probes.await {
         let error = error.context("vLLM startup probes failed");
         checks.failed(&error).await;
         return Err(error);
     }
     checks
         .done(
-            Some("Text, function calls, and inline images passed.".into()),
-            transfer(0, 0, 3, 3),
+            Some("Responses and Chat checkpoint probes passed.".into()),
+            transfer(0, 0, 4, 4),
         )
         .await;
     Ok(())
@@ -970,6 +979,56 @@ async fn start_engine(
     };
     startup.sample(docker, &container_id).await;
     result
+}
+
+async fn probe_chat(client: &Client, url: &str) -> Result<()> {
+    let mut response = checked(
+        client
+            .post(url)
+            .timeout(Duration::from_secs(40))
+            .json(&json!({
+                "model":"inferic", "stream":true, "stream_options":{"include_usage":true},
+                "messages":[{"role":"user","content":"Reply with one short word."}],
+                "chat_template_kwargs":{"enable_thinking":false},
+                "temperature":0, "max_completion_tokens":32, "inferic_prefix":[]
+            }))
+            .send()
+            .await?,
+    )
+    .await?;
+    let mut decoder = super::SseDecoder::default();
+    let mut events = Vec::new();
+    let mut tokens = 0;
+    let mut visible = false;
+    let mut terminal = false;
+    while let Some(bytes) = response.chunk().await? {
+        decoder.push(&bytes, &mut events)?;
+        for event in events.drain(..) {
+            match event["type"].as_str() {
+                Some("inferic.checkpoint") => {
+                    tokens += event["tokens"].as_array().map_or(0, Vec::len);
+                }
+                Some("inferic.chat.completed") => {
+                    terminal = event["finish_reason"].is_string()
+                        && event["usage"]["completion_tokens"].as_u64() == Some(tokens as u64);
+                }
+                Some("inferic.sse.done") => {
+                    ensure!(
+                        visible && tokens > 0 && terminal,
+                        "Chat readiness stream lacked visible output, token checkpoints, or a terminal event"
+                    );
+                    return Ok(());
+                }
+                _ if event["object"] == "chat.completion.chunk" => {
+                    visible |= event["choices"][0]["delta"]["content"]
+                        .as_str()
+                        .is_some_and(|text| !text.is_empty());
+                }
+                _ => anyhow::bail!("unexpected Chat readiness event"),
+            }
+        }
+    }
+    anyhow::bail!("Chat readiness stream ended before successful completion")
 }
 
 async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Result<()> {
@@ -1218,6 +1277,32 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
+        server.abort();
+    }
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn chat_probe_requires_token_checkpoint_usage_and_done() {
+        use axum::{Json, Router, routing::post};
+
+        let router = Router::new().route("/v1/chat/completions", post(|Json(input): Json<Value>| async move {
+            assert_eq!(input["model"], "inferic");
+            assert_eq!(input["inferic_prefix"], json!([]));
+            assert_eq!(input["stream_options"]["include_usage"], true);
+            concat!(
+                "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"delta\":{\"content\":\"hello\"}}]}\n\n",
+                "data: {\"type\":\"inferic.checkpoint\",\"tokens\":[1]}\n\n",
+                "data: {\"type\":\"inferic.chat.completed\",\"finish_reason\":\"stop\",\"usage\":{\"completion_tokens\":1}}\n\n",
+                "data: [DONE]\n\n"
+            )
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let client = Client::builder().no_proxy().build().unwrap();
+        probe_chat(&client, &url).await.unwrap();
         server.abort();
     }
 }

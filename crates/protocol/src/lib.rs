@@ -207,6 +207,8 @@ pub enum InferenceApi {
     #[default]
     Responses,
     ChatCompletions,
+    Messages,
+    CountTokens,
 }
 
 impl InferenceApi {

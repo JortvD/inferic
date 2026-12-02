@@ -581,11 +581,23 @@ async fn create_codex_api_key(
     State(app): State<Shared>,
     Extension(principal): Extension<Principal>,
     headers: HeaderMap,
+    Query(options): Query<QuickStartOptions>,
 ) -> Result<impl IntoResponse, ApiError> {
     same_origin(&headers)?;
+    let name = match options.client.as_deref() {
+        None | Some("codex") => "Codex quick start",
+        Some("claude-code") => "Claude Code quick start",
+        Some("opencode") => "OpenCode quick start",
+        Some(_) => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "unknown quick-start client",
+            ));
+        }
+    };
     let created = app
         .store
-        .create_codex_api_key(principal.owner())
+        .create_quick_start_key(name, principal.owner())
         .map_err(internal)?
         .ok_or_else(|| api_error(StatusCode::FORBIDDEN, "Account is disabled."))?;
     Ok((
@@ -597,6 +609,11 @@ async fn create_codex_api_key(
             "inference": app.inference_limits()
         })),
     ))
+}
+
+#[derive(Deserialize)]
+struct QuickStartOptions {
+    client: Option<String>,
 }
 
 async fn edit_api_key(

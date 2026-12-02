@@ -567,6 +567,36 @@ impl Inference {
             resume_output_tokens,
             flow,
         } = attempt;
+        if api == InferenceApi::CountTokens {
+            let body = request.context("missing token-count request")?;
+            let response = self
+                .client
+                .post(format!("{}/count_tokens", engine::messages_url()))
+                .json(&body)
+                .send()
+                .await?;
+            let status = response.status();
+            if status.is_client_error() {
+                let detail = response.json::<Value>().await.unwrap_or_default();
+                return Err(EngineRejection::new(status, &detail).into());
+            }
+            let output: Value = storage::checked(response).await?.json().await?;
+            let count = output["input_tokens"]
+                .as_u64()
+                .context("missing model token count")?;
+            self.reports.send(Report::Frame {
+                id,
+                ordinal: 0,
+                pending: PendingFrame {
+                    bytes: 0,
+                    frame: Frame {
+                        chunk: None,
+                        events: vec![serde_json::json!({"type":"inferic.messages.counted","input_tokens":count})],
+                    },
+                },
+            }).await?;
+            return std::future::pending().await;
+        }
         let needs_backup = input.is_none();
         let work_bytes = input
             .as_ref()
@@ -634,18 +664,31 @@ impl Inference {
             )
             .await?;
             if let Some(terminal) = frame.events.last() {
-                let (usage, prompt, details) = match api {
-                    InferenceApi::Responses => (
-                        &terminal["response"]["usage"],
-                        "input_tokens",
-                        "input_tokens_details",
-                    ),
-                    InferenceApi::ChatCompletions => {
-                        (&terminal["usage"], "prompt_tokens", "prompt_tokens_details")
+                let usage = &terminal["usage"];
+                match api {
+                    InferenceApi::Responses => {
+                        let usage = &terminal["response"]["usage"];
+                        recovery.prompt_tokens = usage["input_tokens"].as_u64();
+                        recovery.cached_tokens =
+                            usage["input_tokens_details"]["cached_tokens"].as_u64();
                     }
-                };
-                recovery.prompt_tokens = usage[prompt].as_u64();
-                recovery.cached_tokens = usage[details]["cached_tokens"].as_u64();
+                    InferenceApi::ChatCompletions => {
+                        recovery.prompt_tokens = usage["prompt_tokens"].as_u64();
+                        recovery.cached_tokens =
+                            usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+                    }
+                    InferenceApi::Messages => {
+                        recovery.cached_tokens = usage["cache_read_input_tokens"].as_u64();
+                        recovery.prompt_tokens = usage["input_tokens"].as_u64().map(|input| {
+                            input
+                                + recovery.cached_tokens.unwrap_or_default()
+                                + usage["cache_creation_input_tokens"]
+                                    .as_u64()
+                                    .unwrap_or_default()
+                        });
+                    }
+                    InferenceApi::CountTokens => unreachable!("token count is handled separately"),
+                }
             }
             recovery.prefill_ms = prefill_ms;
             self.reports
@@ -925,13 +968,20 @@ async fn generate(
     let url = match api {
         InferenceApi::Responses => engine::responses_url(),
         InferenceApi::ChatCompletions => engine::chat_url(),
+        InferenceApi::Messages => engine::messages_url(),
+        InferenceApi::CountTokens => unreachable!("token count does not generate"),
     };
     let recovering = !request.prefix.is_empty();
-    let response = client.post(url).json(&request).send().await?;
+    let response = client
+        .post(url)
+        .header("x-request-id", id.simple().to_string())
+        .json(&request)
+        .send()
+        .await?;
     let status = response.status();
     if status.is_client_error() {
-        if api == InferenceApi::ChatCompletions && recovering {
-            anyhow::bail!("vLLM rejected the saved Chat checkpoint (HTTP {status})");
+        if api != InferenceApi::Responses && recovering {
+            anyhow::bail!("vLLM rejected the saved generation checkpoint (HTTP {status})");
         }
         let detail = response.json::<Value>().await.unwrap_or_default();
         return Err(EngineRejection::new(status, &detail).into());
@@ -943,6 +993,7 @@ async fn generate(
     let mut saw_checkpoint = finished_prefix;
     let mut prefill_ms = None;
     let mut chat_terminal = None;
+    let mut messages_delta = None;
     while let Some(bytes) = response.chunk().await? {
         decoder.push(&bytes, &mut decoded)?;
         for event in decoded.drain(..) {
@@ -1014,6 +1065,47 @@ async fn generate(
                         },
                         prefill_ms,
                     ));
+                }
+                Some("message_delta") if api == InferenceApi::Messages => {
+                    messages_delta = Some(event.clone());
+                    events.push(event);
+                }
+                Some("message_stop") if api == InferenceApi::Messages => {
+                    ensure!(
+                        saw_checkpoint,
+                        "vLLM returned Messages without token checkpoints"
+                    );
+                    let delta = messages_delta.context("vLLM did not return Messages usage")?;
+                    events.push(serde_json::json!({
+                        "type": "inferic.messages.completed",
+                        "usage": delta["usage"],
+                        "stop_reason": delta["delta"]["stop_reason"],
+                    }));
+                    return Ok((
+                        ordinal,
+                        Frame {
+                            chunk: None,
+                            events,
+                        },
+                        prefill_ms,
+                    ));
+                }
+                Some(
+                    "message_start"
+                    | "content_block_start"
+                    | "content_block_delta"
+                    | "content_block_stop",
+                ) if api == InferenceApi::Messages => {
+                    events.push(event);
+                }
+                Some("error")
+                    if api == InferenceApi::Messages
+                        && !saw_checkpoint
+                        && event["error"]["type"] == "invalid_request_error" =>
+                {
+                    return Err(
+                        EngineRejection::new(reqwest::StatusCode::BAD_REQUEST, &event).into(),
+                    );
                 }
                 Some("error") => anyhow::bail!("vLLM reported a generation error"),
                 None if api == InferenceApi::ChatCompletions && event["error"].is_object() => {

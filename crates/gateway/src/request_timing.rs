@@ -60,6 +60,20 @@ impl RequestTiming {
             self.reasoning_tokens = usage["completion_tokens_details"]["reasoning_tokens"].as_u64();
             return;
         }
+        if event["type"] == crate::anthropic::COMPLETED {
+            let usage = &event["usage"];
+            self.prompt_tokens = usage["input_tokens"].as_u64().map(|input| {
+                input
+                    + usage["cache_read_input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default()
+                    + usage["cache_creation_input_tokens"]
+                        .as_u64()
+                        .unwrap_or_default()
+            });
+            self.cached_tokens = usage["cache_read_input_tokens"].as_u64();
+            return;
+        }
         let usage = &event["response"]["usage"];
         self.prompt_tokens = usage["input_tokens"].as_u64();
         self.cached_tokens = usage["input_tokens_details"]["cached_tokens"].as_u64();

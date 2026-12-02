@@ -1,4 +1,5 @@
 use crate::{
+    anthropic,
     app::Shared,
     capacity::Permit,
     chat,
@@ -52,17 +53,45 @@ const DEADLINE: Duration = Duration::from_secs(600);
 
 pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Response {
     let ingress = Instant::now();
-    let headers = body.headers().clone();
+    let messages = matches!(api, InferenceApi::Messages | InferenceApi::CountTokens);
+    let mut headers = body.headers().clone();
+    if messages {
+        anthropic::authenticate(&mut headers);
+    }
     let Json(request) = match Json::<Value>::from_request(body, &app).await {
         Ok(request) => request,
+        Err(error) if messages => {
+            return anthropic::api_response(api_error(error.status(), error.body_text()));
+        }
         Err(error) if api == InferenceApi::ChatCompletions => {
             return api_error(error.status(), error.body_text()).into_response();
         }
         Err(error) => return error.into_response(),
     };
     match admit(app, headers, request, api, ingress, Instant::now()) {
+        Ok(Admitted::Response(response)) if messages && !response.status().is_success() => {
+            let (parts, _) = response.into_parts();
+            let mut response = (
+                parts.status,
+                Json(anthropic::error(
+                    parts.status,
+                    "Inferic is temporarily unavailable",
+                )),
+            )
+                .into_response();
+            if let Some(retry) = parts.headers.get(axum::http::header::RETRY_AFTER) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, retry.clone());
+            }
+            response
+        }
         Ok(Admitted::Response(response)) => response,
         Ok(Admitted::Chat(receiver, options)) => chat::reply(receiver, options).await,
+        Ok(Admitted::Messages(receiver, stream)) => {
+            anthropic::reply(receiver, stream, api == InferenceApi::CountTokens).await
+        }
+        Err(error) if messages => anthropic::api_response(error),
         Err(error) => error.into_response(),
     }
 }
@@ -70,6 +99,7 @@ pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Resp
 enum Admitted {
     Response(Response),
     Chat(mpsc::Receiver<Value>, chat::Options),
+    Messages(mpsc::Receiver<Value>, bool),
 }
 
 fn admit(
@@ -89,12 +119,20 @@ fn admit(
     if let Some((id, _)) = &reservation.current {
         return Ok(Admitted::Response(crate::benchmarks::rejection(&app, *id)));
     }
+    let mut messages_stream = None;
     let chat = match api {
         InferenceApi::Responses => {
             responses::validate(&request)?;
             None
         }
         InferenceApi::ChatCompletions => Some(chat::prepare(&mut request)?),
+        InferenceApi::Messages | InferenceApi::CountTokens => {
+            messages_stream = Some(anthropic::prepare(
+                &mut request,
+                api == InferenceApi::CountTokens,
+            )?);
+            None
+        }
     };
     let policy = match headers.get("inferic-checkpoint-policy") {
         None => Policy::Auto,
@@ -120,7 +158,7 @@ fn admit(
             ));
         }
     };
-    if resumable && chat.is_some() {
+    if resumable && api != InferenceApi::Responses {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "Inferic-Resume is available only for Responses",
@@ -148,6 +186,9 @@ fn admit(
     let (output, reply) = if let Some(options) = chat {
         let (sender, receiver) = mpsc::channel(64);
         (Events::Chat(sender), Admitted::Chat(receiver, options))
+    } else if let Some(stream) = messages_stream {
+        let (sender, receiver) = mpsc::channel(64);
+        (Events::Chat(sender), Admitted::Messages(receiver, stream))
     } else if resumable {
         let (replay, stream) = app.replay.create(id, key_id.clone()).ok_or_else(|| {
             api_error(
@@ -184,12 +225,7 @@ fn admit(
         request["store"] = json!(false);
     }
     if let Some(effort) = request.pointer_mut("/reasoning/effort") {
-        // Qwen accepts low, medium, and xhigh when thinking is enabled.
-        match effort.as_str() {
-            Some("minimal") => *effort = json!("low"),
-            Some("high" | "max") => *effort = json!("xhigh"),
-            _ => {}
-        }
+        map_reasoning_effort(effort);
     }
     let has_ready_worker = app.ready.borrow().is_some();
     if app.demand.load(Ordering::Acquire) == 0
@@ -209,6 +245,15 @@ fn admit(
     timing.admission_ms = ms(admitted - body_read);
     tokio::spawn(run(demand, id, request, output, ingress, admitted, timing));
     Ok(reply)
+}
+
+pub(crate) fn map_reasoning_effort(effort: &mut Value) {
+    // Qwen accepts low, medium, and xhigh when thinking is enabled.
+    match effort.as_str() {
+        Some("minimal") => *effort = json!("low"),
+        Some("high" | "max") => *effort = json!("xhigh"),
+        _ => {}
+    }
 }
 
 pub(crate) fn sse(events: EventStream) -> Response {
@@ -456,17 +501,26 @@ async fn run(
         } else {
             "inferic_inference_failed"
         };
-        let error = if demand.api == InferenceApi::ChatCompletions {
-            chat::failure(&message, code)
-        } else {
-            json!({
+        let error = match demand.api {
+            InferenceApi::ChatCompletions => chat::failure(&message, code),
+            InferenceApi::Messages | InferenceApi::CountTokens => anthropic::error(
+                if budget_blocked {
+                    StatusCode::SERVICE_UNAVAILABLE
+                } else if invalid_engine_request(&message) {
+                    StatusCode::BAD_REQUEST
+                } else {
+                    StatusCode::BAD_GATEWAY
+                },
+                message,
+            ),
+            InferenceApi::Responses => json!({
                 "type": "response.failed",
                 "response": {
                     "id": response_id(id),
                     "status": "failed",
                     "error": { "code": code, "message": message }
                 }
-            })
+            }),
         };
         if let Ok(Some(queued)) =
             tokio::time::timeout(Duration::from_secs(2), send(&output, &error)).await
@@ -652,7 +706,7 @@ async fn stream(
                         for event in &mut events {
                             identity.normalize(event);
                         }
-                    } else {
+                    } else if demand.api == InferenceApi::Responses {
                         for event in &mut events {
                             responses::label_context_exhaustion(
                                 event,
@@ -779,7 +833,7 @@ async fn stream(
                 else {
                     return Ok("Cancelled");
                 };
-                if useful(event) || chat::useful(event) {
+                if useful(event) || chat::useful(event) || anthropic::useful(event) {
                     if timing.first_useful_output_ms.is_none() {
                         let latency_ms = ms(queued - ingress);
                         timing.first_useful_output_ms = Some(latency_ms);
@@ -826,6 +880,12 @@ fn terminal_kind(event: &Value) -> Option<&'static str> {
     }
     match event["type"].as_str()? {
         "response.completed" => Some("Completed"),
+        anthropic::COUNTED => Some("Completed"),
+        anthropic::COMPLETED => Some(if event["stop_reason"] == "max_tokens" {
+            "Incomplete"
+        } else {
+            "Completed"
+        }),
         "response.incomplete" => Some("Incomplete"),
         "response.failed" | "error" => Some("Failed"),
         _ => None,

@@ -1,0 +1,148 @@
+use super::*;
+use inferic_protocol::InferenceApi;
+
+fn request(path: &str, body: Value) -> Request<Body> {
+    Request::post(path)
+        .header("content-type", "application/json")
+        .header("x-api-key", TOKEN)
+        .header("anthropic-version", "2023-06-01")
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+fn prompt() -> Value {
+    json!({
+        "model": "inferic",
+        "max_tokens": 64,
+        "messages": [{"role": "user", "content": "Check the fixture"}],
+    })
+}
+
+#[tokio::test]
+async fn count_tokens_uses_the_worker_without_a_generation_checkpoint() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let reply =
+        tokio::spawn(public_router(app).oneshot(request("/v1/messages/count_tokens", prompt())));
+    let Command::Infer {
+        id,
+        api: InferenceApi::CountTokens,
+        input,
+        batches,
+        tail,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected model tokenization");
+    };
+    assert!(input.is_none() && batches.is_empty() && tail.is_empty());
+    frame(
+        &worker,
+        id,
+        0,
+        None,
+        vec![json!({"type":"inferic.messages.counted","input_tokens":37})],
+    )
+    .await;
+    let reply = reply.await.unwrap().unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let body = to_bytes(reply.into_body(), 1024).await.unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap(),
+        json!({"input_tokens":37})
+    );
+    assert!(
+        matches!(receive(&mut commands).await, Command::Completed { id: completed } if completed == id)
+    );
+}
+
+#[tokio::test]
+async fn messages_recover_a_partial_tool_call_and_keep_checkpoint_events_private() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (first, mut first_commands) = worker(&app);
+    let mut body = prompt();
+    body["stream"] = json!(true);
+    body["tools"] = json!([{"name":"check", "input_schema":{"type":"object"}}]);
+    let reply = public_router(app.clone())
+        .oneshot(request("/v1/messages", body))
+        .await
+        .unwrap();
+    assert_eq!(reply.status(), StatusCode::OK);
+    let Command::Infer {
+        id,
+        api: InferenceApi::Messages,
+        request,
+        ..
+    } = receive(&mut first_commands).await
+    else {
+        panic!("expected Messages");
+    };
+    assert_eq!(request.unwrap()["tools"][0]["name"], "check");
+    frame(&first, id, 0, Some(chunk(vec![1], "{")), vec![
+        json!({"type":"message_start", "message":{"id":"fixture","type":"message","role":"assistant","content":[]}}),
+        json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"fixture-tool","name":"check","input":{}}}),
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{"}}),
+    ]).await;
+    assert!(matches!(
+        receive(&mut first_commands).await,
+        Command::Consumed { end: 1, .. }
+    ));
+    first.disconnect();
+
+    let (second, mut commands) = worker(&app);
+    let Command::Infer {
+        id: recovered,
+        api: InferenceApi::Messages,
+        attempt: 2,
+        tail,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected Messages recovery");
+    };
+    assert_eq!(recovered, id);
+    assert_eq!(tail.len(), 1);
+    frame(&second, id, 1, Some(chunk(vec![2], "}")), vec![
+        json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"}"}}),
+    ]).await;
+    frame(&second, id, 2, None, vec![
+        json!({"type":"content_block_stop","index":0}),
+        json!({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"input_tokens":8,"output_tokens":2}}),
+        json!({"type":"inferic.messages.completed","stop_reason":"tool_use","usage":{"input_tokens":8,"output_tokens":2}}),
+    ]).await;
+    let body = to_bytes(reply.into_body(), 16_384).await.unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    assert_eq!(text.matches("event: message_start").count(), 1);
+    assert_eq!(text.matches("event: content_block_delta").count(), 2);
+    assert_eq!(text.matches("event: message_stop").count(), 1);
+    assert!(!text.contains("inferic.messages"));
+}
+
+#[tokio::test]
+async fn messages_cancel_on_disconnect_and_reject_external_images() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_, mut commands) = worker(&app);
+    let router = public_router(app);
+    let mut external = prompt();
+    external["messages"][0]["content"] =
+        json!([{"type":"image","source":{"type":"url","url":"https://example.invalid/image.png"}}]);
+    let denied = router
+        .clone()
+        .oneshot(request("/v1/messages", external))
+        .await
+        .unwrap();
+    assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let mut body = prompt();
+    body["stream"] = json!(true);
+    let reply = router.oneshot(request("/v1/messages", body)).await.unwrap();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected Messages");
+    };
+    drop(reply);
+    assert!(
+        matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if id == cancelled)
+    );
+}

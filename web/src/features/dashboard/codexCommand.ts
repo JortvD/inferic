@@ -2,7 +2,7 @@ import type { InferenceLimits } from "@/features/gateway/types";
 
 import catalog from "../../../../deploy/inferic.models.json";
 
-function shellQuote(value: string) {
+export function shellQuote(value: string) {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 

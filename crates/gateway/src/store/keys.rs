@@ -126,8 +126,12 @@ impl Store {
         )
     }
 
-    pub fn create_codex_api_key(&self, owner: Option<&str>) -> Result<Option<CreatedKey>> {
-        self.generate_api_key("Codex quick start", KeyLifetime::Codex, owner)
+    pub fn create_quick_start_key(
+        &self,
+        name: &str,
+        owner: Option<&str>,
+    ) -> Result<Option<CreatedKey>> {
+        self.generate_api_key(name, KeyLifetime::Codex, owner)
     }
 
     fn generate_api_key(
@@ -334,7 +338,10 @@ mod tests {
                 .unwrap()
                 .unwrap()
         };
-        let quick = store.create_codex_api_key(None).unwrap().unwrap();
+        let quick = store
+            .create_quick_start_key("Codex quick start", None)
+            .unwrap()
+            .unwrap();
         let idle = create("Idle", None, true);
         let used = create("Used", None, true);
         let standard = create("Standard", None, false);
@@ -419,7 +426,10 @@ mod tests {
     fn codex_key_policy_cannot_be_edited_and_absolute_expiry_wins() {
         let dir = TestDir::new();
         let store = Store::open(&dir.0.join("keys.sqlite")).unwrap();
-        let quick = store.create_codex_api_key(None).unwrap().unwrap();
+        let quick = store
+            .create_quick_start_key("Codex quick start", None)
+            .unwrap()
+            .unwrap();
         assert!(!store.edit_api_key(quick.id, "Extend", None, None).unwrap());
         assert!(
             store

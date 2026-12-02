@@ -46,6 +46,7 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
                 | "tool_choice"
                 | "parallel_tool_calls"
                 | "response_format"
+                | "reasoning_effort"
                 | "temperature"
                 | "top_p"
                 | "stop"
@@ -66,6 +67,18 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
     }
     if fields.get("model").and_then(Value::as_str) != Some("inferic") {
         return Err(bad("expected model inferic"));
+    }
+    if let Some(effort) = fields
+        .get_mut("reasoning_effort")
+        .filter(|value| !value.is_null())
+    {
+        if !matches!(
+            effort.as_str(),
+            Some("none" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max")
+        ) {
+            return Err(bad("invalid reasoning_effort"));
+        }
+        serving::map_reasoning_effort(effort);
     }
     let stream =
         optional_bool(fields.get("stream")).ok_or_else(|| bad("stream must be a boolean"))?;

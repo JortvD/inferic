@@ -15,6 +15,11 @@ pub(crate) fn public_router(app: Shared) -> Router {
         .route("/v1/models", get(responses::models))
         .route("/v1/warm", post(crate::startup_warm::request))
         .route("/v1/chat/completions", post(chat::completions))
+        .route("/v1/messages", post(crate::anthropic::messages))
+        .route(
+            "/v1/messages/count_tokens",
+            post(crate::anthropic::count_tokens),
+        )
         .route("/v1/responses", post(responses::responses))
         .route("/v1/responses/{id}/events", get(responses::resume))
         .route("/worker/{id}/connect", get(worker::connect))

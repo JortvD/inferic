@@ -9,7 +9,7 @@ import type { ApiKey } from "./types";
 
 export function KeyDetails({ apiKey, cost }: { apiKey: ApiKey; cost: Cost | undefined }) {
   const rows: [string, ReactNode][] = [
-    ["Type", apiKey.kind === "codex" ? "Codex quick start" : "Standard"],
+    ["Type", apiKey.kind === "codex" ? "CLI quick start" : "Standard"],
     ["Inactivity revocation", apiKey.revoke_on_inactive ? "After 24 hours" : "Off"],
     ["Last used", formatTime(apiKey.last_used_at)],
     ...(apiKey.revoked_at !== null ? [["Revoked", formatTime(apiKey.revoked_at)] as [string, string]] : []),

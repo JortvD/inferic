@@ -4,16 +4,21 @@ import { Button } from "@/components/Button";
 import type { InferenceLimits } from "@/features/gateway/types";
 import { errorMessage, postJson } from "@/lib/api";
 
-import { codexCommand } from "./codexCommand";
+import type { clientCommands } from "./clientCommands";
 import { CopyBox, copyTextStyle } from "./CopyBox";
 
-export function CodexQuickStart({ gateway }: { gateway: string }) {
+export function ClientQuickStart({
+  gateway,
+  client,
+}: {
+  gateway: string;
+  client: (typeof clientCommands)[number];
+}) {
   const [working, setWorking] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [manual, setManual] = useState("");
   const manualInput = useRef<HTMLTextAreaElement>(null);
-  const preview = ["INFERIC_API_KEY=<key> \\", "  codex -m inferic …"].join("\n");
 
   useEffect(() => {
     if (manual) {
@@ -28,19 +33,20 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
     setMessage("");
     const command = manual
       ? Promise.resolve(manual)
-      : postJson<{ key: unknown; inference?: InferenceLimits }>("/api/keys/codex", {}).then(
-          ({ key, inference }) => {
-            if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
-            if (
-              !inference ||
-              !Number.isSafeInteger(inference.context_window) ||
-              !Number.isSafeInteger(inference.auto_compact_token_limit)
-            ) {
-              throw new Error("The gateway returned invalid inference settings.");
-            }
-            return codexCommand(gateway, key, inference);
-          },
-        );
+      : postJson<{ key: unknown; inference?: InferenceLimits }>(
+          `/api/keys/codex?client=${client.id}`,
+          {},
+        ).then(({ key, inference }) => {
+          if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
+          if (
+            !inference ||
+            !Number.isSafeInteger(inference.context_window) ||
+            !Number.isSafeInteger(inference.auto_compact_token_limit)
+          ) {
+            throw new Error("The gateway returned invalid inference settings.");
+          }
+          return client.command(gateway, key, inference);
+        });
     try {
       if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
         // Keep the clipboard write in the click gesture while the gateway generates the key.
@@ -52,7 +58,7 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
         await navigator.clipboard.writeText(value);
       }
       setManual("");
-      setMessage("Codex command copied.");
+      setMessage(`${client.name} command copied.`);
     } catch {
       try {
         setManual(await command);
@@ -67,11 +73,16 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
 
   return (
     <div className="space-y-2">
-      <CopyBox label="Copy Codex command" copied={!!message} busy={working} onCopy={() => void copy()}>
+      <CopyBox
+        label={`Copy ${client.name} command`}
+        copied={!!message}
+        busy={working}
+        onCopy={() => void copy()}
+      >
         {manual ? (
           <textarea
             ref={manualInput}
-            aria-label="Codex command"
+            aria-label={`${client.name} command`}
             readOnly
             value={manual}
             rows={manual.split("\n").length}
@@ -83,10 +94,10 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
           />
         ) : (
           <pre
-            aria-label="Codex command preview"
+            aria-label={`${client.name} command preview`}
             className={copyTextStyle + " whitespace-pre-wrap py-1.5 [overflow-wrap:anywhere]"}
           >
-            {preview}
+            {client.preview}
           </pre>
         )}
       </CopyBox>
@@ -102,9 +113,6 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
           Hide command
         </Button>
       )}
-      <p className="text-xs text-slate-600">
-        Copy generates a key for the full command. It expires after 30 days or 24 hours of inactivity.
-      </p>
       <p role="status" className={error ? "text-sm text-rose-700" : "sr-only"}>
         {error || message}
       </p>

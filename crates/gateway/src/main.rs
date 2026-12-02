@@ -1,4 +1,5 @@
 mod admin;
+mod anthropic;
 mod app;
 mod benchmarks;
 mod budget;

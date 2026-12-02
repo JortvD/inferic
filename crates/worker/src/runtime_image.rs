@@ -17,6 +17,10 @@ const PATCHES: &[(&str, &str)] = &[
         "vllm-checkpoints.patch",
         include_str!("../vllm-checkpoints.patch"),
     ),
+    (
+        "vllm-messages.patch",
+        include_str!("../vllm-messages.patch"),
+    ),
     ("vllm-startup.patch", include_str!("../vllm-startup.patch")),
 ];
 
@@ -32,6 +36,8 @@ pub(crate) fn patch_fingerprint() -> String {
     hex::encode(hash.finalize())
 }
 const ORIGINALS: &[&str] = &[
+    "entrypoints/anthropic/protocol.py",
+    "entrypoints/anthropic/serving.py",
     "entrypoints/openai/chat_completion/protocol.py",
     "entrypoints/openai/chat_completion/serving.py",
     "v1/core/sched/scheduler.py",

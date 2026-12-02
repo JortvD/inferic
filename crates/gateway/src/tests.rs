@@ -30,6 +30,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+mod anthropic;
 mod chat_completions;
 mod loopback_gateway;
 

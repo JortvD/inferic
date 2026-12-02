@@ -2,7 +2,8 @@ import { useEffect, useRef, useState } from "react";
 
 import { Card } from "@/components/Card";
 
-import { CodexQuickStart } from "./CodexQuickStart";
+import { ClientQuickStart } from "./ClientQuickStart";
+import { clientCommands } from "./clientCommands";
 import { CopyBox, copyTextStyle } from "./CopyBox";
 
 export function InferenceUrl({ gateway }: { gateway: string }) {
@@ -13,7 +14,12 @@ export function InferenceUrl({ gateway }: { gateway: string }) {
       <div className="space-y-2">
         <CopyUrl label="Inference base URL" url={gateway} />
         <CopyUrl label="Chat Completions URL" url={chat} />
-        <CodexQuickStart gateway={gateway} />
+        {clientCommands.map((client) => (
+          <ClientQuickStart key={client.name} gateway={gateway} client={client} />
+        ))}
+        <p className="text-xs text-slate-600">
+          Copy generates a key for the full command. It expires after 30 days or 24 hours of inactivity.
+        </p>
       </div>
     </Card>
   );

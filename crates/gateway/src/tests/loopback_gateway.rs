@@ -148,6 +148,121 @@ impl Drop for LoopbackGateway {
     }
 }
 
+#[tokio::test]
+#[ignore = "requires the local Claude Code and OpenCode executables and loopback networking"]
+async fn real_claude_and_opencode_complete_tool_round_trips() {
+    use inferic_protocol::InferenceApi;
+    const VALUE: &str = "INFERIC_LOCAL_TOOL_FIXTURE";
+    for api in [InferenceApi::Messages, InferenceApi::ChatCompletions] {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let dir = TestDir::new();
+            let app = app(&dir);
+            let gateway = LoopbackGateway::start(&app).await;
+            let mut worker = gateway.start_worker(&app).await.wire;
+            let path = dir.0.join("fixture.txt");
+            tokio::fs::write(&path, VALUE).await.unwrap();
+            let origin = format!("http://{}", gateway.public);
+            let mut cli = if api == InferenceApi::Messages {
+                let mut cli = tokio::process::Command::new("claude");
+                cli.args(["--model", "inferic", "--bare", "--allowedTools", "Read", "-p"])
+                    .env("CLAUDE_CONFIG_DIR", dir.0.join("claude"))
+                    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                    .env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "262144")
+                    .env_remove("ANTHROPIC_API_KEY")
+                    .env("ANTHROPIC_AUTH_TOKEN", TOKEN)
+                    .env("ANTHROPIC_BASE_URL", &origin);
+                for alias in ["OPUS", "SONNET", "HAIKU"] {
+                    cli.env(format!("ANTHROPIC_DEFAULT_{alias}_MODEL"), "inferic");
+                }
+                cli
+            } else {
+                let mut cli = tokio::process::Command::new("opencode");
+                cli.args(["--standalone", "run", "--model", "inferic/inferic"])
+                    .env("INFERIC_API_KEY", TOKEN)
+                    .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
+                    .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+                    .env("OPENCODE_CONFIG_CONTENT", json!({
+                        "providers":{"inferic":{
+                            "name":"Inferic","env":["INFERIC_API_KEY"],"package":"@opencode/ai/providers/openai-compatible",
+                            "settings":{"baseURL":format!("{origin}/v1")},
+                            "models":{"inferic":{"name":"Inferic","capabilities":{"tools":true},"limit":{"context":262144,"output":32768}}}
+                        }},
+                        "small_model":"inferic/inferic"
+                    }).to_string());
+                for folder in ["DATA", "CACHE", "CONFIG", "STATE"] {
+                    cli.env(format!("XDG_{folder}_HOME"), dir.0.join(folder));
+                }
+                cli
+            };
+            const PROMPT: &str = "Read fixture.txt and reply with the result.";
+            let child = cli.arg(PROMPT).current_dir(&dir.0).kill_on_drop(true)
+                .stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
+                .spawn().unwrap();
+            let saw_result = std::cell::Cell::new(false);
+            let reply = async {
+                loop {
+                    let command = worker.receive().await;
+                    if matches!(command, Command::Completed { .. } | Command::Cancel { .. }) {
+                        continue;
+                    }
+                    let Command::Infer { id, api: dispatched, request: Some(request), .. } =
+                        command else { panic!("expected client request"); };
+                    if dispatched == InferenceApi::CountTokens {
+                        worker.frame(id, None, vec![json!({"type":"inferic.messages.counted","input_tokens":123})]).await;
+                        continue;
+                    }
+                    assert_eq!(dispatched, api);
+                    let messages = request["messages"].to_string();
+                    let tool = if api == InferenceApi::Messages { "Read" } else { "read" };
+                    let has_tool = request["tools"].to_string().contains(&format!("\"{tool}\""));
+                    let answered = messages.contains(VALUE);
+                    saw_result.set(saw_result.get() || answered);
+                    let call = has_tool && messages.contains(PROMPT) && !answered;
+                    let answer = if answered { VALUE } else { "Inferic fixture" };
+                    let (events, terminal) = if api == InferenceApi::Messages {
+                        let (block, delta, stop) = if call {
+                            (json!({"type":"tool_use","id":"toolu_fixture","name":tool,"input":{}}),
+                             json!({"type":"input_json_delta","partial_json":json!({"file_path":path}).to_string()}), "tool_use")
+                        } else {
+                            (json!({"type":"text","text":""}),json!({"type":"text_delta","text":answer}),"end_turn")
+                        };
+                        let usage = json!({"input_tokens":123,"output_tokens":3});
+                        (vec![
+                            json!({"type":"message_start","message":{"type":"message","id":"msg_fixture","model":"inferic","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":123,"output_tokens":0}}}),
+                            json!({"type":"content_block_start","index":0,"content_block":block}),
+                            json!({"type":"content_block_delta","index":0,"delta":delta}),
+                        ], vec![
+                            json!({"type":"content_block_stop","index":0}),
+                            json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":usage}),
+                            json!({"type":"inferic.messages.completed","stop_reason":stop,"usage":usage}),
+                        ])
+                    } else {
+                        let (delta, stop) = if call {
+                            (json!({"tool_calls":[{"id":"call_fixture","index":0,"type":"function",
+                                "function":{"name":tool,"arguments":json!({"path":path}).to_string()}}]}), "tool_calls")
+                        } else {
+                            (json!({"content":answer}), "stop")
+                        };
+                        let event = |delta: Value, finish: Value| json!({"object":"chat.completion.chunk","choices":[{"index":0,"delta":delta,"finish_reason":finish}]});
+                        (vec![event(json!({"role":"assistant"}), Value::Null),event(delta, json!(stop))], vec![
+                            json!({"type":"inferic.chat.completed","finish_reason":stop,"usage":{"prompt_tokens":123,"completion_tokens":3,"total_tokens":126}}),
+                        ])
+                    };
+                    worker.frame(id, Some(chunk(vec![1], answer)), events).await;
+                    worker.frame(id, None, terminal).await;
+                }
+            };
+            let result = tokio::select! {
+                output = child.wait_with_output() => output.unwrap(),
+                _ = reply => unreachable!(),
+            };
+            assert!(result.status.success(), "CLI stderr: {}", String::from_utf8_lossy(&result.stderr));
+            assert!(saw_result.get());
+            assert!(String::from_utf8_lossy(&result.stdout).contains(VALUE));
+        }).await.unwrap();
+    }
+}
+
 fn attempt(id: Uuid, attempt: u32, message: Report) -> Report {
     Report::Attempt {
         id,

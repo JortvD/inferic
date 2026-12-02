@@ -1,0 +1,289 @@
+--- a/entrypoints/openai/responses/inferic_checkpoint.py
++++ b/entrypoints/openai/responses/inferic_checkpoint.py
+@@ -19,6 +19,10 @@
+     system_fingerprint: str | None = None
+
+
++class InfericChatReplayComplete(BaseModel):
++    pass
++
++
+ def inferic_timing(queued, scheduled, first_token):
+     return {
+         "queue_ms": (scheduled - queued) * 1000
+--- a/entrypoints/openai/chat_completion/protocol.py
++++ b/entrypoints/openai/chat_completion/protocol.py
+@@ -236,6 +236,7 @@
+
+ class ChatCompletionRequest(OpenAIBaseModel):
+     inferic_prefix: list[dict] | None = Field(default=None, exclude=True)
++    inferic_anthropic: bool = Field(default=False, exclude=True)
+     # Ordered by official OpenAI API documentation
+     # https://platform.openai.com/docs/api-reference/chat/create
+     messages: list[ChatCompletionMessageParam]
+--- a/entrypoints/openai/chat_completion/serving.py
++++ b/entrypoints/openai/chat_completion/serving.py
+@@ -47,6 +47,7 @@
+ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
+ from vllm.entrypoints.openai.responses.inferic_checkpoint import (
+     InfericChatCompleted,
++    InfericChatReplayComplete,
+     InfericCheckpoint,
+     inferic_timing,
+ )
+@@ -562,7 +563,7 @@
+         chat_template_kwargs: dict[str, Any] | None = None,
+         mm_token_counts: dict[str, int] | None = None,
+     ) -> AsyncGenerator[
+-        ChatCompletionStreamResponse | ErrorResponse | InfericCheckpoint | InfericChatCompleted,
++        ChatCompletionStreamResponse | ErrorResponse | InfericCheckpoint | InfericChatCompleted | InfericChatReplayComplete,
+         None,
+     ]:
+         """Yield chat chunks or errors without serializing them into SSE frames."""
+@@ -701,7 +702,7 @@
+                                 ),
+                             )
+
+-                        if not replaying:
++                        if not replaying or request.inferic_anthropic:
+                             yield chunk
+
+                     # Send response to echo the input portion of the
+@@ -742,7 +743,7 @@
+                                         ),
+                                     )
+
+-                                if not replaying:
++                                if not replaying or request.inferic_anthropic:
+                                     yield chunk
+                     first_iteration = False
+
+@@ -945,10 +946,13 @@
+                             ),
+                         )
+
+-                    if not replaying:
++                    if not replaying or request.inferic_anthropic:
+                         yield chunk
+                     if checkpoint is not None:
+                         yield checkpoint
++
++                if replaying and replay_remaining == 0 and request.inferic_anthropic:
++                    yield InfericChatReplayComplete()
+
+             if self._include_reasoning_tokens_details and not include_continuous_usage:
+                 for i, processor in enumerate(processors):
+--- a/entrypoints/anthropic/protocol.py
++++ b/entrypoints/anthropic/protocol.py
+@@ -286,6 +286,8 @@
+     top_k: int | None = None
+     top_p: float | None = None
+
++    inferic_prefix: list[dict] | None = Field(default=None, exclude=True)
++
+     # vLLM-specific fields that are not in Anthropic spec
+     mm_payload: MMPayload = Field(
+         default="tensors",
+--- a/entrypoints/anthropic/serving.py
++++ b/entrypoints/anthropic/serving.py
+@@ -10,6 +10,7 @@
+ import time
+ import uuid
+ from collections.abc import AsyncGenerator
++from contextlib import aclosing
+ from typing import Any, Literal, get_args
+
+ import jinja2
+@@ -51,6 +52,11 @@
+ )
+ from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
+ from vllm.entrypoints.openai.models.serving import OpenAIServingModels
++from vllm.entrypoints.openai.responses.inferic_checkpoint import (
++    InfericChatCompleted,
++    InfericChatReplayComplete,
++    InfericCheckpoint,
++)
+ from vllm.entrypoints.serve.engine.protocol import ErrorInfo, ErrorResponse, UsageInfo
+ from vllm.entrypoints.serve.exception_handling.utils import sanitize_message
+ from vllm.entrypoints.serve.utils.request_logger import RequestLogger
+@@ -919,6 +925,9 @@
+         )
+         if logger.isEnabledFor(logging.DEBUG):
+             logger.debug("Convert to OpenAI request %s", chat_req.model_dump_json())
++        if request.inferic_prefix is not None:
++            chat_req.inferic_prefix = request.inferic_prefix
++            chat_req.inferic_anthropic = True
+         generator = await self.create_chat_completion(chat_req, raw_request)
+
+         if isinstance(generator, ErrorResponse):
+@@ -929,12 +938,17 @@
+
+         return generator
+
+-    def chat_completion_stream_generator(
+-        self, *args: Any, **kwargs: Any
++    async def chat_completion_stream_generator(
++        self, request: ChatCompletionRequest, *args: Any, **kwargs: Any
+     ) -> AsyncGenerator[str, None]:
+-        return self.message_stream_converter(
+-            self.chat_completion_stream_generator_raw(*args, **kwargs)
+-        )
++        async with aclosing(
++            self.chat_completion_stream_generator_raw(request, *args, **kwargs)
++        ) as raw:
++            async with aclosing(
++                self.message_stream_converter(raw, replaying=bool(request.inferic_prefix))
++            ) as converted:
++                async for event in converted:
++                    yield event
+
+     def messages_full_converter(
+         self,
+@@ -995,7 +1009,12 @@
+
+     async def message_stream_converter(
+         self,
+-        generator: AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None],
++        generator: AsyncGenerator[
++            ChatCompletionStreamResponse | ErrorResponse | InfericCheckpoint |
++            InfericChatCompleted | InfericChatReplayComplete, None
++        ],
++        *,
++        replaying: bool = False,
+     ) -> AsyncGenerator[str, None]:
+         try:
+
+@@ -1106,6 +1125,12 @@
+                 return events
+
+             async for origin_chunk in generator:
++                if isinstance(origin_chunk, InfericChatReplayComplete):
++                    replaying = False
++                    continue
++                if isinstance(origin_chunk, InfericCheckpoint):
++                    yield wrap_data_with_event(origin_chunk.model_dump_json(), origin_chunk.type)
++                    continue
+                 if isinstance(origin_chunk, ErrorResponse):
+                     raise _StreamError(origin_chunk.error)
+                 if first_item:
+@@ -1129,13 +1154,15 @@
+                     )
+                     first_item = False
+                     data = chunk.model_dump_json(exclude_unset=True)
+-                    yield wrap_data_with_event(data, "message_start")
++                    if not replaying:
++                        yield wrap_data_with_event(data, "message_start")
+                     continue
+
+                 # last chunk including usage info
+-                if len(origin_chunk.choices) == 0:
++                if isinstance(origin_chunk, InfericChatCompleted) or len(origin_chunk.choices) == 0:
+                     for event in stop_and_flush():
+-                        yield event
++                        if not replaying:
++                            yield event
+                     anthropic_stop_reason, anthropic_stop_sequence = (
+                         _to_anthropic_stop_reason(
+                             finish_reason or "stop",
+@@ -1157,7 +1184,8 @@
+                         usage=_build_anthropic_usage(origin_chunk.usage),
+                     )
+                     data = chunk.model_dump_json(exclude_unset=True)
+-                    yield wrap_data_with_event(data, "message_delta")
++                    if not replaying:
++                        yield wrap_data_with_event(data, "message_delta")
+                     continue
+
+                 if origin_chunk.choices[0].finish_reason is not None:
+@@ -1173,11 +1201,13 @@
+                     else:
+                         if state.block_type != "thinking":
+                             for event in stop_and_flush():
+-                                yield event
++                                if not replaying:
++                                    yield event
+                             start_event = start_block(
+                                 AnthropicContentBlock(type="thinking", thinking="")
+                             )
+-                            yield start_event
++                            if not replaying:
++                                yield start_event
+                         chunk = AnthropicStreamEvent(
+                             index=(
+                                 state.block_index
+@@ -1191,7 +1221,8 @@
+                             ),
+                         )
+                         data = chunk.model_dump_json(exclude_unset=True)
+-                        yield wrap_data_with_event(data, "content_block_delta")
++                        if not replaying:
++                            yield wrap_data_with_event(data, "content_block_delta")
+
+                 if origin_chunk.choices[0].delta.content is not None:
+                     if origin_chunk.choices[0].delta.content == "":
+@@ -1203,11 +1234,13 @@
+                     else:
+                         if state.block_type != "text":
+                             for event in stop_and_flush():
+-                                yield event
++                                if not replaying:
++                                    yield event
+                             start_event = start_block(
+                                 AnthropicContentBlock(type="text", text="")
+                             )
+-                            yield start_event
++                            if not replaying:
++                                yield start_event
+                         chunk = AnthropicStreamEvent(
+                             index=(
+                                 state.block_index
+@@ -1221,7 +1254,8 @@
+                             ),
+                         )
+                         data = chunk.model_dump_json(exclude_unset=True)
+-                        yield wrap_data_with_event(data, "content_block_delta")
++                        if not replaying:
++                            yield wrap_data_with_event(data, "content_block_delta")
+
+                 # tool calls - process all tool calls in the delta
+                 if len(origin_chunk.choices[0].delta.tool_calls) > 0:
+@@ -1239,7 +1273,8 @@
+                                 and tool_name is not None
+                             ):
+                                 for event in stop_and_flush():
+-                                    yield event
++                                    if not replaying:
++                                        yield event
+                                 tool_used = True
+                                 last_tool_args = []
+                                 start_event = start_block(
+@@ -1250,7 +1285,8 @@
+                                         input={},
+                                     )
+                                 )
+-                                yield start_event
++                                if not replaying:
++                                    yield start_event
+                             # Handle initial arguments if present
+                             if (
+                                 tool_call.function
+@@ -1271,7 +1307,8 @@
+                                     ),
+                                 )
+                                 data = chunk.model_dump_json(exclude_unset=True)
+-                                yield wrap_data_with_event(data, "content_block_delta")
++                                if not replaying:
++                                    yield wrap_data_with_event(data, "content_block_delta")
+                         else:
+                             # Incremental update - use index to find tool_use_id
+                             tool_use_id = tool_index_to_id.get(tool_call.index)
+@@ -1295,7 +1332,8 @@
+                                     ),
+                                 )
+                                 data = chunk.model_dump_json(exclude_unset=True)
+-                                yield wrap_data_with_event(data, "content_block_delta")
++                                if not replaying:
++                                    yield wrap_data_with_event(data, "content_block_delta")
+                     continue
+             for event in stop_and_flush():
+                 yield event

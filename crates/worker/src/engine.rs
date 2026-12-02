@@ -41,6 +41,10 @@ pub fn responses_url() -> String {
     format!("http://127.0.0.1:{PORT}/v1/responses")
 }
 
+pub fn messages_url() -> String {
+    format!("http://127.0.0.1:{PORT}/v1/messages")
+}
+
 pub async fn gpu_platform() -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(3),
@@ -997,6 +1001,8 @@ async fn start_engine(
         },
         "--reasoning-parser",
         "qwen3",
+        "--reasoning-effort-map",
+        r#"{"minimal":"low","high":"xhigh","max":"xhigh"}"#,
         "--enable-auto-tool-choice",
         "--tool-call-parser",
         "qwen3_coder",

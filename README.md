@@ -10,9 +10,11 @@ If someone already runs Inferic for you, sign in to their dashboard and skip to 
 
 You’ll need Docker Compose and OpenSSL on your gateway machine, a Nebius tenant with a GPU-capable project, and a public HTTPS hostname that Nebius workers can reach. The steps below use a named Cloudflare Tunnel. [Docker Compose installation](https://docs.docker.com/compose/install/) · [Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
 
-Run this from the Inferic checkout.
+Clone the first release and create your configuration.
 
 ```bash
+git clone --branch v0.1.0 https://github.com/JortvD/inferic.git
+cd inferic
 ./setup.sh https://inferic.example.com
 ```
 
@@ -62,6 +64,7 @@ To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DA
 | I want to… | Where to go |
 | --- | --- |
 | See whether a worker is serving or starting | **Dashboard** for live charts and spot offers, **Workers** for GPU details and startup progress |
+| Stop the current worker | **Workers → Current worker → Stop worker**. Active requests may be interrupted. Pending demand or a warm schedule can launch a replacement. |
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
 | Set price and placement rules | **Settings → Worker** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
@@ -119,3 +122,5 @@ Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses 
 - `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
 - `cargo test --locked real_codex_exec_recovers_with_inline_image_input -- --ignored` runs the local Codex CLI with simulated workers.
 - See the [live qualification checklist](deploy/qualification.md) for GPU and recovery checks.
+
+See [third-party notices](THIRD_PARTY_NOTICES.md) for the vLLM patches and bundled tokenizer.

@@ -4,8 +4,8 @@ Use the normal operator install form and the Codex profile supplied with the rep
 
 ## Connectivity
 
-- Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. When `INFERIC_DASHBOARD_KEY` is set, confirm that `/` and `/api/status` challenge for the dashboard login and return 200 with it. Without the dashboard key configured, check the admin API on the Mac dashboard port and confirm the public path returns 404.
-- Confirm the staging VM connects through the public hostname and advances to **Download and verify the model**.
+- Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. Confirm that the local dashboard redirects unauthenticated visitors to sign-in and that `/api/status` returns 200 after signing in. The public dashboard should be unavailable by default. If you enable it, repeat the sign-in check over HTTPS.
+- Confirm setup prepares the private checkpoint bucket. On the first inference request, confirm the GPU worker connects through the public hostname and progresses through model download and verification.
 - Run a Codex text prompt and an inline PNG prompt through the named tunnel. Ask Codex to read a local file and apply a small change. Confirm the edit happens once and the result is included in the next inference request. Use `/compact` from an interactive Codex session and confirm the session can continue.
 - During a controlled worker outage, confirm that SSE heartbeat comments reach the client every ten seconds and the original stream stays open.
 

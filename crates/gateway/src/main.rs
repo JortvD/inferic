@@ -34,7 +34,7 @@ use uuid::Uuid;
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt().init();
-    let origin = env("INFERIC_ORIGIN", "https://inferic.jortvd.com");
+    let origin = std::env::var("INFERIC_ORIGIN").context("set INFERIC_ORIGIN")?;
     let origin = origin.trim_end_matches('/').to_owned();
     let authority = origin
         .strip_prefix("https://")

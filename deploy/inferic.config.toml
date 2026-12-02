@@ -8,7 +8,7 @@ web_search = "disabled"
 
 [model_providers.inferic]
 name = "Inferic"
-base_url = "https://inferic.jortvd.com/v1"
+base_url = "https://inferic.example.com/v1"
 env_key = "INFERIC_API_KEY"
 wire_api = "responses"
 supports_websockets = false

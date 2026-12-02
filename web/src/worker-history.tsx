@@ -1,3 +1,4 @@
+import { useLocation } from "./navigation";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
 import { elapsed, formatPrice } from "./format";
@@ -124,7 +125,7 @@ function WorkerStatus({ state }: { state: string }) {
 }
 
 export function WorkerHistory() {
-  const before = new URLSearchParams(window.location.search).get("before");
+  const before = useLocation().searchParams.get("before");
   const endpoint = before ? "/api/workers?before=" + encodeURIComponent(before) : "/api/workers";
   const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
   const workers = data?.workers;

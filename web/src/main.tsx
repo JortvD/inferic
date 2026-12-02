@@ -4,6 +4,7 @@ import { apiFetch, errorMessage, post } from "./api";
 import { Dashboard } from "./dashboard";
 import { loginUrl, SignIn, type Session } from "./sign-in";
 import { Button, container, muted, Notice, Page } from "./ui";
+import { followDashboardLink, navigate, scrollToLocation, useLocation } from "./navigation";
 import "./style.css";
 
 const WorkerDetails = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerDetails })));
@@ -14,8 +15,8 @@ const Settings = lazy(() => import("./settings").then(module => ({ default: modu
 const nav = [
   { href: "/", label: "Dashboard" },
   { href: "/workers", label: "Workers" },
+  { href: "/keys", label: "Keys" },
   { href: "/settings", label: "Settings" },
-  { href: "/keys", label: "API keys" },
 ];
 
 function legacyPage(path: string) {
@@ -38,7 +39,13 @@ function legacyPage(path: string) {
 }
 
 function App() {
-  const pathname = window.location.pathname.replace(/\/$/, "") || "/";
+  const location = useLocation();
+  useEffect(() => {
+    scrollToLocation();
+    window.addEventListener("popstate", scrollToLocation);
+    return () => window.removeEventListener("popstate", scrollToLocation);
+  }, []);
+  const pathname = location.pathname.replace(/\/$/, "") || "/";
   const legacy = legacyPage(pathname);
   if (legacy) return <LegacyRedirect target={legacy} />;
   if (pathname === "/signup") return <SignIn signup />;
@@ -47,7 +54,7 @@ function App() {
 }
 
 function LegacyRedirect({ target }: { target: string }) {
-  useEffect(() => window.location.replace(target), [target]);
+  useEffect(() => navigate(target, { replace: true }), [target]);
   return null;
 }
 
@@ -137,4 +144,5 @@ function SignedInApp({ pathname }: { pathname: string }) {
   </>;
 }
 
+document.addEventListener("click", followDashboardLink);
 createRoot(document.getElementById("root")!).render(<App />);

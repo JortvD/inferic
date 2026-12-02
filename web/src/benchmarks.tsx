@@ -1,3 +1,4 @@
+import { navigate } from "./navigation";
 import { useEffect, useMemo, useState } from "react";
 import { CartesianGrid, Line, LineChart, ReferenceArea, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import { apiFetch, errorMessage, post } from "./api";
@@ -134,7 +135,7 @@ export function Benchmarks() {
           try {
             const response = await post("/api/benchmarks", { mode });
             const run = await response.json() as { id: string };
-            window.location.assign(`/settings/benchmarks/${run.id}`);
+            navigate(`/settings/benchmarks/${run.id}`);
           } catch (error) { setError(errorMessage(error)); setStarting(false); }
         }}>{starting ? "Reserving worker…" : "Start benchmark"}</Button>
       </div>

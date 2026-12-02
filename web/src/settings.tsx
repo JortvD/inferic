@@ -1,3 +1,4 @@
+import { useLocation } from "./navigation";
 import { lazy, Suspense } from "react";
 import { muted, Page, PageHeading } from "./ui";
 
@@ -15,7 +16,8 @@ const tabs = [
 ] as const;
 
 export function Settings({ benchmarkId }: { benchmarkId?: string }) {
-  const requested = benchmarkId ? "benchmarks" : new URLSearchParams(window.location.search).get("tab");
+  const { searchParams } = useLocation();
+  const requested = benchmarkId ? "benchmarks" : searchParams.get("tab");
   const active = tabs.find(([id]) => id === requested)?.[0] ?? "worker";
   return <Page>
     <PageHeading title="Settings" />
@@ -29,7 +31,7 @@ export function Settings({ benchmarkId }: { benchmarkId?: string }) {
     <Suspense fallback={<p className={muted}>Loading settings…</p>}>
       {active === "worker" ? <WorkerSettings /> :
         active === "nebius" ? <NebiusSettings /> :
-        active === "benchmarks" ? benchmarkId ? <BenchmarkDetail key={benchmarkId} id={benchmarkId} /> : <Benchmarks /> :
+        active === "benchmarks" ? benchmarkId ? <BenchmarkDetail key={benchmarkId} id={benchmarkId} /> : <Benchmarks key={searchParams.get("before")} /> :
         <Users />}
     </Suspense>
   </Page>;

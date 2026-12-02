@@ -1,3 +1,4 @@
+import { isDashboardPath } from "./navigation";
 import { useState } from "react";
 import { errorMessage, post } from "./api";
 import { Button, Card, Field, Input, link, muted, Notice } from "./ui";
@@ -19,7 +20,7 @@ function afterLogin() {
   if (target?.startsWith("/")) {
     try {
       const url = new URL(target, window.location.origin);
-      if (url.origin === window.location.origin && /^\/(?:$|(?:workers|settings|benchmarks|keys)(?:\/|$))/.test(url.pathname)) {
+      if (url.origin === window.location.origin && isDashboardPath(url.pathname)) {
         return url.pathname + url.search + url.hash;
       }
     } catch {

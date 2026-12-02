@@ -139,7 +139,8 @@ Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses 
 - Gateway and worker code live in [`crates/gateway`](crates/gateway) and [`crates/worker`](crates/worker). Nebius support is in [`crates/nebius`](crates/nebius), and provider interfaces are in [`crates/provider`](crates/provider).
 - The worker uses a [patch against vLLM 0.34.0](crates/worker/vllm-checkpoints.patch) for token checkpoints and Responses parsing.
 - `cargo test --workspace --locked` runs the Rust test suite. `cargo clippy --workspace --all-targets --locked -- -D warnings` checks the workspace.
-- `npm ci --prefix web && npm run build --prefix web` builds and type-checks the dashboard.
+- Dashboard routing lives in `web/src/app`. Feature screens live in `web/src/features`, shared UI in `web/src/components`, and reusable data hooks in `web/src/hooks`.
+- Run `npm ci --prefix web` to install dashboard dependencies, `npm run check --prefix web` for strict TypeScript, ESLint, and Prettier, and `npm run build --prefix web` for the production bundle. Use `npm run format --prefix web` to apply the formatting rules.
 - `cargo test --locked real_codex_exec_recovers_with_inline_image_input -- --ignored` runs the local Codex CLI with simulated workers.
 - See the [live qualification checklist](deploy/qualification.md) for GPU and recovery checks.
 

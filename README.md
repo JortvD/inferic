@@ -8,7 +8,7 @@ If someone already runs Inferic for you, sign in to their dashboard and skip to 
 
 ### 1. Create your gateway configuration
 
-You’ll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant with a GPU-capable project, and a public hostname that Nebius workers can reach over HTTPS. The example uses Nginx and Certbot on the gateway host. [Docker Compose installation](https://docs.docker.com/compose/install/) · [Certbot installation](https://certbot.eff.org/instructions)
+You’ll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant with a GPU-capable project, and a public hostname that Nebius workers can reach over HTTPS. [Docker Compose installation](https://docs.docker.com/compose/install/)
 
 Clone the first release and create your configuration.
 
@@ -28,47 +28,7 @@ Start the gateway from the Inferic checkout. The first build can take several mi
 docker compose up --build -d gateway
 ```
 
-Point the hostname from `INFERIC_ORIGIN` at the reverse proxy and allow inbound TCP ports 80 and 443. For Nginx on the gateway host, add the following to a file included in Nginx’s `http` context, such as `/etc/nginx/conf.d/inferic.conf`. Replace `inferic.example.com` with your hostname. The upstream port is `8780` by default. [Nginx WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
-
-```nginx
-map $http_upgrade $inferic_connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-
-server {
-    listen 80;
-    # listen [::]:80;  # Enable if the hostname has an AAAA record.
-    server_name inferic.example.com;
-
-    client_max_body_size 24m;
-
-    location / {
-        proxy_pass http://127.0.0.1:8780;
-        proxy_http_version 1.1;
-        proxy_set_header Host $host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection $inferic_connection_upgrade;
-
-        proxy_buffering off;
-        proxy_cache off;
-        gzip off;
-        proxy_read_timeout 15m;
-    }
-}
-```
-
-With the Certbot Nginx plugin installed, test and reload Nginx, then enable HTTPS. Keep `INFERIC_ORIGIN` set to the final `https://` URL throughout setup.
-
-```bash
-sudo nginx -t
-sudo systemctl reload nginx
-sudo certbot --nginx --redirect -d inferic.example.com
-```
-
-If you already have an HTTPS reverse proxy, forward `/v1/*` and `/worker/*` to the gateway with WebSocket upgrades enabled and response buffering and caching disabled. Forward all paths if you enable the public dashboard.
+Route the public HTTPS URL in `INFERIC_ORIGIN` to the gateway at `http://127.0.0.1:8780`. Preserve the request host and path, allow WebSocket upgrades for `/worker/*`, and disable response buffering and caching for `/v1/*` and `/worker/*`. Route all paths if you enable the public dashboard.
 
 Open [the local dashboard](http://127.0.0.1:8781) and sign in as **inferic**. Use the value of `INFERIC_DASHBOARD_KEY` in `.env` as the password.
 

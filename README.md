@@ -8,7 +8,7 @@ If someone already runs Inferic for you, sign in to their dashboard and skip to 
 
 ### 1. Create your gateway configuration
 
-You’ll need Docker Compose and OpenSSL on your gateway machine, a Nebius tenant with a GPU-capable project, and a public HTTPS hostname that Nebius workers can reach. The steps below use a named Cloudflare Tunnel. [Docker Compose installation](https://docs.docker.com/compose/install/) · [Cloudflare Tunnel setup](https://developers.cloudflare.com/tunnel/get-started/)
+You’ll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant with a GPU-capable project, and a public hostname that Nebius workers can reach over HTTPS. The example uses Nginx and Certbot on the gateway host. [Docker Compose installation](https://docs.docker.com/compose/install/) · [Certbot installation](https://certbot.eff.org/instructions)
 
 Clone the first release and create your configuration.
 
@@ -22,17 +22,53 @@ Replace the example hostname with yours. The script creates a private `.env` fil
 
 ### 2. Start the gateway and connect it to HTTPS
 
-The Compose tunnel profile runs the gateway and tunnel together.
+Start the gateway from the Inferic checkout. The first build can take several minutes.
 
-1. Create a named tunnel. Add a published application route for the hostname you passed to `setup.sh` and set its service URL to `http://gateway:8780`.
-2. Paste the tunnel token into `CLOUDFLARE_TUNNEL_TOKEN` in `.env`.
-3. Start both services.
+```bash
+docker compose up --build -d gateway
+```
 
-   ```bash
-   docker compose --profile tunnel up --build -d
-   ```
+Point the hostname from `INFERIC_ORIGIN` at the reverse proxy and allow inbound TCP ports 80 and 443. For Nginx on the gateway host, add the following to a file included in Nginx’s `http` context, such as `/etc/nginx/conf.d/inferic.conf`. Replace `inferic.example.com` with your hostname. The upstream port is `8780` by default. [Nginx WebSocket proxying](https://nginx.org/en/docs/http/websocket.html)
 
-If you already run `cloudflared` on the host or have an HTTPS reverse proxy, point it at `http://127.0.0.1:8780` and run `docker compose up --build -d gateway`. Forward WebSockets and bypass caching for `/v1/*` and `/worker/*`. The first image build can take several minutes. [Cloudflare published application routes](https://developers.cloudflare.com/tunnel/get-started/#publish-an-application)
+```nginx
+map $http_upgrade $inferic_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    # listen [::]:80;  # Enable if the hostname has an AAAA record.
+    server_name inferic.example.com;
+
+    client_max_body_size 24m;
+
+    location / {
+        proxy_pass http://127.0.0.1:8780;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $inferic_connection_upgrade;
+
+        proxy_buffering off;
+        proxy_cache off;
+        gzip off;
+        proxy_read_timeout 15m;
+    }
+}
+```
+
+With the Certbot Nginx plugin installed, test and reload Nginx, then enable HTTPS. Keep `INFERIC_ORIGIN` set to the final `https://` URL throughout setup.
+
+```bash
+sudo nginx -t
+sudo systemctl reload nginx
+sudo certbot --nginx --redirect -d inferic.example.com
+```
+
+If you already have an HTTPS reverse proxy, forward `/v1/*` and `/worker/*` to the gateway with WebSocket upgrades enabled and response buffering and caching disabled. Forward all paths if you enable the public dashboard.
 
 Open [the local dashboard](http://127.0.0.1:8781) and sign in as **inferic**. Use the value of `INFERIC_DASHBOARD_KEY` in `.env` as the password.
 
@@ -56,7 +92,7 @@ To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DA
 
 ### If setup gets stuck
 
-- If **Check gateway** fails, compare the public hostname in `.env` with the tunnel route and check its service URL. Use `docker compose logs gateway` to see gateway startup errors.
+- If **Check gateway** fails, verify DNS and HTTPS, check that `INFERIC_ORIGIN` matches the public URL, and confirm the proxy reaches the gateway. An unauthenticated request to `https://inferic.example.com/v1/models` should return HTTP 401. Use `docker compose logs gateway` to see gateway startup errors.
 - If the dashboard shows **No eligible spot offers**, check **Offers** for the reason and review your GPU hourly cap and allowed regions under **Settings → Worker**.
 
 ## Daily use

@@ -55,6 +55,23 @@ To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DA
 - If **Check gateway** fails, verify DNS and HTTPS, check that `INFERIC_ORIGIN` matches the public URL, and confirm the proxy reaches the gateway. An unauthenticated request to `https://inferic.example.com/v1/models` should return HTTP 401. Use `docker compose logs gateway` to see gateway startup errors.
 - If the dashboard shows **No eligible spot offers**, check **Offers** for the reason and review your GPU hourly cap and allowed regions under **Settings → Worker**.
 
+## Update Inferic
+
+See the [changelog](CHANGELOG.md) for what changed in each release.
+
+Run the update from your existing Inferic checkout on the gateway host. Keep your `.env` and the existing Compose volume. The volume holds the gateway database and encrypted Nebius configuration. If you back up the volume, keep a copy of the configuration encryption key with the backup.
+
+1. In the dashboard, select **Settings → Worker → Drain and pause** and wait for **Paused**.
+2. Replace `vX.Y.Z` with the release tag you want to install, then run these commands from the checkout.
+
+   ```bash
+   git fetch origin --tags &&
+     git switch --detach vX.Y.Z &&
+     docker compose up --build -d gateway
+   ```
+
+3. When the dashboard is back, sign in again and select **Settings → Worker → Allow launches**. Send a test prompt from Codex to verify the update.
+
 ## Daily use
 
 | I want to… | Where to go |
@@ -64,12 +81,13 @@ To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DA
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
 | Set price and placement rules | **Settings → Worker** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
+| Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Improve cost estimates | **Settings → Worker → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a named key, see its usage and estimated cost, or revoke it |
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Gateway admission and worker capacity limits are configurable from the same **Worker** settings.
 
-Before shutting down or upgrading, select **Settings → Worker → Drain and pause** and wait for **Paused**, then stop or rebuild the gateway. Select **Allow launches** after it comes back. Keep the configuration encryption key with any backup of the Compose volume. The volume holds the gateway database and encrypted Nebius configuration. A gateway restart signs dashboard users out.
+Before shutting down, select **Settings → Worker → Drain and pause** and wait for **Paused**, then stop the gateway. Select **Allow launches** after it comes back.
 
 ## Persistent Codex profile
 

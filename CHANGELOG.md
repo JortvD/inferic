@@ -1,0 +1,16 @@
+# Changelog
+
+## Unreleased
+
+- Made the spot GPU allocation timeout configurable under **Settings → Worker**, with a default of 120 seconds.
+- Added Qwen compatibility for more Codex reasoning effort values. Inferic maps `minimal` to `low` and both `high` and `max` to `xhigh`.
+- Sent inference failures as `response.failed` events so Codex can display the underlying error. Included validation details from vLLM client errors when available.
+- Documented how to update an existing Docker Compose installation and how to configure HTTPS forwarding with a reverse proxy.
+
+## v0.1.0
+
+- Run Codex against Qwen3.8-27B-FP8 through a self-hosted Responses API gateway.
+- Start Nebius spot GPU workers on demand, with configurable price limits, placement rules, warm schedules, and idle shutdown.
+- Recover from worker interruptions with checkpoints in private Object Storage. Reconnect to an interrupted response stream and replay missed events.
+- Manage inference keys and user invites, inspect worker and request timelines, and track usage and estimated costs in the dashboard.
+- Benchmark inference and recovery with built-in Simple and Deep runs.

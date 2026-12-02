@@ -88,7 +88,7 @@ export function RequestRows({ rows, turnCosts, onSelect, selected }: {
   const columns = ["Started", "API key", "First model token", "First useful output", "End of turn"];
   if (onSelect) columns.push("Last recovery");
   columns.push("Estimated cost", "Status");
-  return <DataTable label={onSelect ? "Requests" : "Recent requests"} columns={columns} compact>
+  return <DataTable label={onSelect ? "Requests" : "Recent request table"} columns={columns} compact>
     {rows.map(request => <tr key={request.id} className={selected === request.id ? "bg-blue-50/60" : undefined}>
       <td className="whitespace-nowrap">
         {onSelect ? <button type="button" className={link} aria-expanded={selected === request.id}

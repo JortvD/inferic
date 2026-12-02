@@ -49,6 +49,7 @@ function RequestFilters({ applied, admin, keys, keysError }: {
 }) {
   const [more, setMore] = useState(() => advanced.some(name => applied.has(name)));
   const [error, setError] = useState("");
+  const [selectedKey, setSelectedKey] = useState(applied.get("key") ?? "");
   const input = (name: string) => ({
     name, defaultValue: applied.get(name) ?? "",
   });
@@ -85,7 +86,7 @@ function RequestFilters({ applied, admin, keys, keysError }: {
         {["Running", "Completed", "Incomplete", "Failed", "Cancelled", "Gateway restarted"].map(status =>
           <option key={status} value={status.toLowerCase().replace(" ", "_")}>{status}</option>)}
       </Select></Field>
-      <Field label="API key"><Select {...input("key")}>
+      <Field label="API key"><Select name="key" value={selectedKey} onChange={event => setSelectedKey(event.currentTarget.value)}>
         <option value="">All keys</option>
         {applied.has("key") && !keys.some(key => key.id === applied.get("key")) &&
           <option value={applied.get("key")!}>Selected key</option>}
@@ -111,6 +112,7 @@ function RequestFilters({ applied, admin, keys, keysError }: {
         event.preventDefault();
         event.currentTarget.form?.reset();
         setError("");
+        setSelectedKey("");
         navigate("/requests", { scroll: false });
       }}>Clear filters</Button>
     </div>
@@ -148,13 +150,18 @@ export function Requests({ admin }: { admin: boolean }) {
     return () => controller.abort();
   }, []);
 
+  useEffect(() => {
+    if (detail?.id && selection?.id === detail.id) {
+      document.getElementById("request-detail")?.scrollIntoView({ block: "nearest", behavior: "instant" });
+    }
+  }, [detail?.id, selection?.id]);
+
   function go(page: number) {
     if (!data) return;
-    if (page > 1) {
-      applied.set("page", String(page));
-    }
-    applied.set("snapshot", String(data.snapshot));
-    navigate(requestUrl(applied), { scroll: false });
+    const next = new URLSearchParams(applied);
+    if (page > 1) next.set("page", String(page));
+    next.set("snapshot", String(data.snapshot));
+    navigate(requestUrl(next), { scroll: false });
   }
 
   return <Page wide>

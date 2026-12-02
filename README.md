@@ -11,7 +11,7 @@ Inferic provides an OpenAI Responses endpoint for Codex and runs Qwen3.8-27B-FP8
 
 Set `INFERIC_PUBLIC_DASHBOARD=true` to serve the dashboard on the configured HTTPS origin. Existing remote installations must set this switch on upgrade. The same tunnel serves Codex and the worker download and WebSocket routes. Restarting the gateway signs users out. Existing inference API keys continue to work.
 
-To onboard someone, open **Settings → Users**, create an invitation, and send them the signup link. Each link expires after seven days and can be used once. Generate links from a publicly accessible dashboard origin for recipients on other machines. Invited users can copy the inference URL, see timing history for their keys on the dashboard, and manage those keys in **API keys**. Disabling an account signs it out and revokes its keys for new requests.
+To onboard someone, open **Settings → Users**, create an invitation, and send them the signup link. Each link expires after seven days and can be used once. Generate links from a publicly accessible dashboard origin for recipients on other machines. Invited users can copy the inference URL, see timing history for their keys in **Requests**, and manage those keys in **Keys**. Disabling an account signs it out and revokes its keys for new requests.
 
 The compute account needs permissions for project and subnet discovery, regional compute and spot-policy management, and bucket creation in the home project. Use an Object Storage key with read, write, delete, and lifecycle read/write permissions for the worker bootstrap and inference checkpoints. The gateway keeps the key on the Mac and issues time-limited, object-specific URLs. Worker subnets need outbound HTTPS to the gateway, Object Storage, Docker Hub, Hugging Face, and the Ubuntu package mirror.
 
@@ -31,7 +31,7 @@ The run page links to the summary JSON, comparison CSV, and gzip-compressed JSON
 
 ## Configure Codex
 
-Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Open **API keys**, generate a key for Codex, and copy it when it appears. Export it as `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
+Copy [inferic.config.toml](deploy/inferic.config.toml) and [inferic.models.json](deploy/inferic.models.json) to your Codex configuration directory, normally `~/.codex`. Set `model_catalog_json` in the profile to the absolute path of the catalog. Open **Keys**, generate a key for Codex, and copy it when it appears. Export it as `INFERIC_API_KEY` in the shell running Codex, then run `codex -p inferic` or `codex exec -p inferic "Describe this repository"`. The profile uses Codex's existing approval and sandbox settings.
 
 Configure optional rates under **Settings → Worker → Cloud cost rates**. The cost dashboard combines recorded spot GPU time, boot disk time and checkpoint storage activity. It shares idle and unsuccessful work across completed turns for each UTC day, and keeps benchmark spend separate. Totals list missing rates and provider-side usage that the gateway has not measured.
 

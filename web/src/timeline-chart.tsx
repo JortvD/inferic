@@ -133,7 +133,7 @@ export function TimelineChart({ points, intervals, workerLinks }: {
     </div>}
     {selected && <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-lg border border-slate-200 px-3 py-2 text-sm">
       <span className="font-medium">{selected.label}</span>
-      <time className="tabular-nums text-slate-600" dateTime={new Date(selected.at_ms).toISOString()}>
+      <time className="tabular-nums text-slate-600" dateTime={new Date(selected.at_ms).toISOString()} title={new Date(selected.at_ms).toISOString()}>
         +{elapsed(selected.at_ms - origin)} · {new Date(selected.at_ms).toISOString().slice(11, 23)} UTC
       </time>
       {"end" in selected && typeof selected.end === "number" && <span>Duration {elapsed(selected.end - selected.at_ms)}</span>}

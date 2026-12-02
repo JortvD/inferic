@@ -113,7 +113,7 @@ export function ApiKeys({ admin }: { admin: boolean }) {
   }
 
   return <Page>
-    <PageHeading title="API keys" action={
+    <PageHeading title="Keys" action={
       <Button variant="primary" disabled={!!form || !!secret} onClick={() => setForm({ mode: "new" })}>Generate API key</Button>
     } />
     {form && <div ref={editor}>

@@ -443,15 +443,18 @@ struct RequestQuery {
 }
 
 fn request_date(value: Option<&str>) -> Result<Option<i64>, ApiError> {
-    value.map(|value| {
-        if value.len() != 10 {
-            return Err(api_error(StatusCode::BAD_REQUEST, "Use a YYYY-MM-DD date."));
-        }
-        value.parse::<jiff::civil::Date>()
-            .and_then(|date| date.to_zoned(jiff::tz::TimeZone::UTC))
-            .map(|date| date.timestamp().as_second())
-            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Use a valid YYYY-MM-DD date."))
-    }).transpose()
+    value
+        .map(|value| {
+            if value.len() != 10 {
+                return Err(api_error(StatusCode::BAD_REQUEST, "Use a YYYY-MM-DD date."));
+            }
+            value
+                .parse::<jiff::civil::Date>()
+                .and_then(|date| date.to_zoned(jiff::tz::TimeZone::UTC))
+                .map(|date| date.timestamp().as_second())
+                .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Use a valid YYYY-MM-DD date."))
+        })
+        .transpose()
 }
 
 async fn request_history(
@@ -460,7 +463,10 @@ async fn request_history(
     Query(query): Query<RequestQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
     if principal.owner().is_some() && query.worker.is_some() {
-        return Err(api_error(StatusCode::FORBIDDEN, "Worker filtering requires administrator access."));
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "Worker filtering requires administrator access.",
+        ));
     }
     let id = query
         .response_id
@@ -472,8 +478,20 @@ async fn request_history(
         .transpose()?;
     let started_from = request_date(query.started_from.as_deref())?;
     let started_to = request_date(query.started_to.as_deref())?;
-    if started_from.zip(started_to).is_some_and(|(from, to)| from > to) {
-        return Err(api_error(StatusCode::BAD_REQUEST, "The end date must be on or after the start date."));
+    if started_from
+        .zip(started_to)
+        .is_some_and(|(from, to)| from > to)
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "The end date must be on or after the start date.",
+        ));
+    }
+    if query.min_attempts == Some(0) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Minimum attempts must be at least one.",
+        ));
     }
     let filters = Filters {
         id,
@@ -490,7 +508,12 @@ async fn request_history(
         min_attempts: query.min_attempts,
     };
     let page = tokio::task::spawn_blocking(move || {
-        app.store.find_timings(query.page.unwrap_or(1), query.snapshot, principal.owner(), filters)
+        app.store.find_timings(
+            query.page.unwrap_or(1),
+            query.snapshot,
+            principal.owner(),
+            filters,
+        )
     })
     .await
     .map_err(|error| internal(error.into()))?

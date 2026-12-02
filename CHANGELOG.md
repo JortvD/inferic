@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Retry loading benchmark evidence after transient failures and disable Older while the next benchmark page loads.
 - Show estimated inference costs in dashboard metric tiles and display GPU memory, spot penalties, scores, and hourly prices in compact Offers rows.
 - Add owner filtering, pagination, creation and expiration dates, estimated cost, and single or bulk revocation to Keys. Codex quick-start keys show their creation timestamp in the displayed name.
 - Add filterable, paginated worker history with controls for status, GPU, region, preemption, and start date.

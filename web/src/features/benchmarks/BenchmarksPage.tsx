@@ -25,7 +25,7 @@ export default function BenchmarksPage() {
     interval: 3_000,
   });
   const data = listing.data ?? listing.latest;
-  const next = data?.next_before ?? null;
+  const next = listing.data?.next_before ?? null;
   return (
     <>
       <StartBenchmarkCard data={data} />
@@ -36,7 +36,7 @@ export default function BenchmarksPage() {
         ) : (
           <p className={muted}>{data ? "No benchmark runs yet." : "Loading benchmarks…"}</p>
         )}
-        {(pages.length > 0 || next !== null) && (
+        {(pages.length > 0 || data?.next_before != null) && (
           <div className="mt-4">
             <Actions>
               <Button disabled={pages.length === 0} onClick={() => setPages((old) => old.slice(0, -1))}>

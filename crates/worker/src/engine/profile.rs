@@ -109,7 +109,7 @@ impl EngineProfile {
         self
     }
 
-    pub fn compilation(self) -> Value {
+    pub(super) fn decode_capture_request_sizes(self) -> Vec<u32> {
         // Larger batches still run in eager mode. Bound graph captures to
         // limit cold-start time and leave room for the KV cache.
         let graph_limit = self.max_num_seqs.min(32);
@@ -118,9 +118,13 @@ impl EngineProfile {
             .filter(|&size| size < graph_limit)
             .collect();
         decode_sizes.push(graph_limit);
+        decode_sizes
+    }
+
+    pub fn compilation(self) -> Value {
         let mut config = json!({
             "cudagraph_mode": self.graph_mode(),
-            "decode_cudagraph_capture_request_sizes": decode_sizes,
+            "decode_cudagraph_capture_request_sizes": self.decode_capture_request_sizes(),
         });
         match self.graphs {
             Graphs::QuickDecode => config["mode"] = json!("NONE"),

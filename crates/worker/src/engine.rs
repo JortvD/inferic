@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
-use profile::EngineProfile;
+use profile::{EngineProfile, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
@@ -335,7 +335,8 @@ impl Engine {
             readiness_checks(reports, key, client).await
         })
         .await
-        .context("benchmark engine startup safety timeout")?;
+        .context("vLLM restart exceeded the startup deadline")
+        .and_then(|result| result);
         match &result {
             Ok(()) => phase.done(None, None).await,
             Err(error) => phase.failed(error).await,
@@ -614,9 +615,7 @@ async fn start_profiles(
                 .await;
             let result = async {
                 result?;
-                if profile == tuned {
-                    verify_tuned_profile(root).await?;
-                }
+                verify_serving_profile(root, profile).await?;
                 readiness_checks(reports, key, client).await
             }
             .await;
@@ -651,17 +650,50 @@ Trying the next startup profile."
     Ok((selected, tokenizer_probe))
 }
 
-async fn verify_tuned_profile(root: &Path) -> Result<()> {
-    let resolved: Value =
-        serde_json::from_slice(&tokio::fs::read(root.join("engine-profile/resolved.json")).await?)?;
+async fn verify_serving_profile(root: &Path, profile: EngineProfile) -> Result<()> {
+    let Speculation::Fixed(depth) = profile.speculation else {
+        return Ok(());
+    };
+    let snapshot = tokio::fs::read(root.join("engine-profile/resolved.json"))
+        .await
+        .context("read vLLM runtime profile for startup verification")?;
+    let resolved = serde_json::from_slice(&snapshot)
+        .context("parse vLLM runtime profile for startup verification")?;
+    verify_fixed_mtp(profile, depth, &resolved)
+}
+
+fn verify_fixed_mtp(profile: EngineProfile, depth: u8, resolved: &Value) -> Result<()> {
+    let connector = profile
+        .gpu_checkpoint
+        .then_some("InfericOffloadingConnector");
+    for (field, expected) in [
+        ("mtp_depth", json!(depth)),
+        ("speculation_method", json!("mtp")),
+        ("adaptive_verification", json!(false)),
+        ("graph_mode", json!(profile.graph_mode())),
+        ("handoff_connector", json!(connector)),
+    ] {
+        let actual = &resolved[field];
+        ensure!(
+            *actual == expected,
+            "vLLM runtime profile mismatch for {field}: expected {expected}, reported {actual}"
+        );
+    }
+
+    // The target verifies one new token and each draft token per request.
+    let tokens_per_request = 1 + u32::from(depth);
+    let expected: Vec<_> = profile
+        .decode_capture_request_sizes()
+        .into_iter()
+        .map(|requests| json!(requests * tokens_per_request))
+        .collect();
+    let actual = &resolved["capture_token_counts"];
     ensure!(
-        resolved["mtp_depth"] == 2
-            && resolved["speculation_method"] == "mtp"
-            && resolved["adaptive_verification"] == false
-            && resolved["graph_mode"] == "FULL_DECODE_ONLY"
-            && resolved["capture_token_counts"] == json!([3, 6, 12])
-            && resolved["handoff_connector"] == "InfericOffloadingConnector",
-        "Runtime did not confirm fixed MTP depth 2 with full decode graphs and GPU handoff"
+        actual
+            .as_array()
+            .is_some_and(|counts| expected.iter().all(|count| counts.contains(count))),
+        "vLLM runtime profile mismatch for capture_token_counts: expected at least {}, reported {actual}",
+        Value::Array(expected)
     );
     Ok(())
 }
@@ -739,8 +771,8 @@ async fn readiness_checks(
 
 async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Error {
     match docker.logs(ENGINE_NAME).await {
-        Some(log) => error.context(format!("vLLM startup log:\n{log}")),
-        None => error,
+        Some(log) if !log.is_empty() => anyhow::anyhow!("{error:#}\n\nvLLM startup log:\n{log}"),
+        _ => error,
     }
 }
 
@@ -907,6 +939,7 @@ async fn start_engine(
                 .timeout(Duration::from_secs(40))
                 .send()
                 .await
+                .and_then(reqwest::Response::error_for_status)
                 && let Ok(value) = response.json::<Value>().await
                 && value["data"][0]["max_model_len"] == context
             {
@@ -1073,6 +1106,72 @@ async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use inferic_protocol::WorkerCapacity;
+
+    fn fixed_mtp_snapshot(capture_token_counts: Value) -> Value {
+        json!({
+            "mtp_depth": 2,
+            "speculation_method": "mtp",
+            "adaptive_verification": false,
+            "graph_mode": "FULL_DECODE_ONLY",
+            "handoff_connector": "InfericOffloadingConnector",
+            "capture_token_counts": capture_token_counts,
+        })
+    }
+
+    #[test]
+    fn fixed_mtp_accepts_the_configured_decode_graphs() {
+        let profile = EngineProfile::tuned(true, true);
+        let observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 48, 96]));
+        verify_fixed_mtp(profile, 2, &observed).unwrap();
+
+        let custom = profile.with_capacity(
+            WorkerCapacity {
+                max_num_seqs: 3,
+                max_num_batched_tokens: 2048,
+                kv_cache_gib: 40,
+            },
+            Some(96 << 30),
+        );
+        let observed = fixed_mtp_snapshot(json!([3, 6, 9, 12]));
+        verify_fixed_mtp(custom, 2, &observed).unwrap();
+    }
+
+    #[test]
+    fn fixed_mtp_reports_the_runtime_field_that_did_not_match() {
+        let profile = EngineProfile::tuned(true, true);
+        let mut observed = fixed_mtp_snapshot(json!([3, 6, 12]));
+        let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vLLM runtime profile mismatch for capture_token_counts: expected at least [3,6,12,24,48,96], reported [3,6,12]"
+        );
+
+        observed["adaptive_verification"] = json!(true);
+        let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vLLM runtime profile mismatch for adaptive_verification: expected false, reported true"
+        );
+    }
+
+    #[tokio::test]
+    async fn capacity_adjusted_mtp_still_requires_a_runtime_snapshot() {
+        let root = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let capacity = WorkerCapacity {
+            kv_cache_gib: 40,
+            ..WorkerCapacity::default()
+        };
+        let tuned = EngineProfile::tuned(true, true).with_capacity(capacity, None);
+        let error = verify_serving_profile(&root, tuned).await.unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "read vLLM runtime profile for startup verification"
+        );
+
+        let fallback = EngineProfile::serving(true, true, true).with_capacity(capacity, None);
+        verify_serving_profile(&root, fallback).await.unwrap();
+    }
 
     #[tokio::test]
     #[ignore = "requires loopback networking"]

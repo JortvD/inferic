@@ -368,7 +368,9 @@ async fn open_slot(
     // A settings save may finish during bootstrap preparation. Commit the launch
     // using the same installed-provider lock that the settings handler uses.
     let installed = app.installed.lock().await;
-    if !is_current(&installed, cloud) || !app.needs_worker() {
+    let mut reservation = app.benchmark.lock().unwrap();
+    let scheduled = app.scheduled_worker();
+    if !is_current(&installed, cloud) || (app.demand.load(Ordering::Acquire) == 0 && !scheduled) {
         return Ok(None);
     }
     let capacity = app.capacity.lock().unwrap().worker;
@@ -380,8 +382,10 @@ async fn open_slot(
         capacity,
         bootstrap,
     )?;
+    let trigger = if scheduled { None } else { reservation.cold_start_request };
     app.store
-        .start_spot_worker(id, &record, cloud.provider.name(), offer)?;
+        .start_spot_worker(id, &record, cloud.provider.name(), offer, trigger)?;
+    reservation.cold_start_request = None;
     *app.slot.lock().unwrap() = Some(Slot {
         record: record.clone(),
         token,

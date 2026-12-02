@@ -103,6 +103,7 @@ impl Store {
         slot: &impl Serialize,
         provider: &str,
         offer: &Offer,
+        trigger: Option<Uuid>,
     ) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
@@ -123,6 +124,12 @@ impl Store {
                 now() as i64
             ],
         )?;
+        if let Some(trigger) = trigger {
+            tx.execute(
+                "UPDATE request_timings SET triggered_worker_start=1 WHERE id=?",
+                [trigger.to_string()],
+            )?;
+        }
         super::readiness::start(&tx, worker_id, provider, offer)?;
         super::costs::worker_start(&tx, &id, offer.gpu_hour_microusd)?;
         entry(

@@ -114,7 +114,7 @@ fn admit(
     body_read: Instant,
 ) -> Result<Response, ApiError> {
     let key_id = authorize(&headers, &app)?;
-    let reservation = app.benchmark.lock().unwrap();
+    let mut reservation = app.benchmark.lock().unwrap();
     if let Some((id, _)) = &reservation.current {
         return Ok(crate::benchmarks::rejection(&app, *id));
     }
@@ -189,6 +189,14 @@ fn admit(
         return Err(error);
     }
     request["store"] = json!(false);
+    let has_ready_worker = app.ready.borrow().is_some();
+    if app.demand.load(Ordering::Acquire) == 0
+        && !has_ready_worker
+        && app.current_worker_id().is_none()
+        && !app.scheduled_worker()
+    {
+        reservation.cold_start_request = Some(id);
+    }
     let demand = Demand::new(app.clone(), id, permit, policy);
     drop(reservation);
     let admitted = Instant::now();
@@ -341,6 +349,7 @@ impl Drop for Demand {
             let mut reservation = self.app.benchmark.lock().unwrap();
             if self.app.demand.fetch_sub(1, Ordering::AcqRel) == 1 {
                 reservation.idle_since = Some(Instant::now());
+                reservation.cold_start_request = None;
             }
         }
         self.app.wake.notify_one();

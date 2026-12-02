@@ -160,7 +160,7 @@ mod tests {
         let unknown = Uuid::new_v4();
         for worker in [observed, unknown] {
             app.store
-                .start_spot_worker(worker, &(), "Nebius", &offer)
+                .start_spot_worker(worker, &(), "Nebius", &offer, None)
                 .unwrap();
         }
         app.store
@@ -209,7 +209,7 @@ mod tests {
         for (offer, ready, stale) in observed {
             let id = Uuid::new_v4();
             app.store
-                .start_spot_worker(id, &(), "Nebius", &offer)
+                .start_spot_worker(id, &(), "Nebius", &offer, None)
                 .unwrap();
             match ready {
                 Some(true) => {

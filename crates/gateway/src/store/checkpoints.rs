@@ -140,7 +140,7 @@ mod tests {
             gpu_hour_microusd: 500_000,
         };
         app.store
-            .start_spot_worker(id, &(), "Nebius", &offer)
+            .start_spot_worker(id, &(), "Nebius", &offer, None)
             .unwrap();
         let write = |sample| {
             app.store

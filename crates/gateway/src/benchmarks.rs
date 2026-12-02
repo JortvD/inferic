@@ -27,6 +27,7 @@ use uuid::Uuid;
 pub struct Reservation {
     pub current: Option<(Uuid, Arc<Worker>)>,
     pub idle_since: Option<Instant>,
+    pub(crate) cold_start_request: Option<Uuid>,
 }
 
 fn eligible(app: &App, reservation: &Reservation) -> Result<Arc<Worker>, &'static str> {

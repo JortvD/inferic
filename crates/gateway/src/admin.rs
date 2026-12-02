@@ -5,6 +5,7 @@ use crate::{
     env,
     http::{ApiError, api_error, internal},
     metrics, runtime, store,
+    store::request_history::{Filters, Status as RequestStatus, Trigger},
 };
 use axum::{
     Extension, Json, Router,
@@ -121,6 +122,7 @@ fn dashboard_routes(app: Shared) -> Router {
             "/settings/benchmarks/{id}",
             ServeFile::new(format!("{web}/index.html")),
         )
+        .route_service("/requests", ServeFile::new(format!("{web}/index.html")))
         .route_service("/keys", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers", ServeFile::new(format!("{web}/index.html")))
         .route_service("/workers/{id}", ServeFile::new(format!("{web}/index.html")))
@@ -427,6 +429,29 @@ struct RequestQuery {
     response_id: Option<String>,
     page: Option<u32>,
     snapshot: Option<i64>,
+    started_from: Option<String>,
+    started_to: Option<String>,
+    status: Option<RequestStatus>,
+    key: Option<Uuid>,
+    recovered: Option<bool>,
+    worker: Option<Uuid>,
+    trigger: Option<Trigger>,
+    waited_for_launch: Option<bool>,
+    min_first_output_ms: Option<u32>,
+    min_worker_wait_ms: Option<u32>,
+    min_attempts: Option<u32>,
+}
+
+fn request_date(value: Option<&str>) -> Result<Option<i64>, ApiError> {
+    value.map(|value| {
+        if value.len() != 10 {
+            return Err(api_error(StatusCode::BAD_REQUEST, "Use a YYYY-MM-DD date."));
+        }
+        value.parse::<jiff::civil::Date>()
+            .and_then(|date| date.to_zoned(jiff::tz::TimeZone::UTC))
+            .map(|date| date.timestamp().as_second())
+            .map_err(|_| api_error(StatusCode::BAD_REQUEST, "Use a valid YYYY-MM-DD date."))
+    }).transpose()
 }
 
 async fn request_history(
@@ -434,6 +459,9 @@ async fn request_history(
     Extension(principal): Extension<Principal>,
     Query(query): Query<RequestQuery>,
 ) -> Result<impl IntoResponse, ApiError> {
+    if principal.owner().is_some() && query.worker.is_some() {
+        return Err(api_error(StatusCode::FORBIDDEN, "Worker filtering requires administrator access."));
+    }
     let id = query
         .response_id
         .as_deref()
@@ -442,15 +470,31 @@ async fn request_history(
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid response ID."))
         })
         .transpose()?;
-    let page = app
-        .store
-        .find_timings(
-            query.page.unwrap_or(1),
-            query.snapshot,
-            principal.owner(),
-            id,
-        )
-        .map_err(internal)?;
+    let started_from = request_date(query.started_from.as_deref())?;
+    let started_to = request_date(query.started_to.as_deref())?;
+    if started_from.zip(started_to).is_some_and(|(from, to)| from > to) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "The end date must be on or after the start date."));
+    }
+    let filters = Filters {
+        id,
+        started_from,
+        started_until: started_to.map(|date| date + 86_400),
+        status: query.status,
+        key: query.key,
+        recovered: query.recovered,
+        worker: query.worker,
+        trigger: query.trigger,
+        waited_for_launch: query.waited_for_launch,
+        min_first_output_ms: query.min_first_output_ms,
+        min_worker_wait_ms: query.min_worker_wait_ms,
+        min_attempts: query.min_attempts,
+    };
+    let page = tokio::task::spawn_blocking(move || {
+        app.store.find_timings(query.page.unwrap_or(1), query.snapshot, principal.owner(), filters)
+    })
+    .await
+    .map_err(|error| internal(error.into()))?
+    .map_err(internal)?;
     Ok((
         [(axum::http::header::CACHE_CONTROL, "no-store")],
         Json(page),

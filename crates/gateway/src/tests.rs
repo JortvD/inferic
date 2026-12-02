@@ -485,6 +485,15 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         assert_eq!(page["requests"][0]["api_key_name"], key_name);
         assert_eq!(page["requests"].as_array().unwrap().len(), 1);
     }
+    let other_key_filter = format!("/api/requests?key={}", bob_key.id);
+    let (status, page, _) = call(&router, origin, &other_key_filter, Some(&users[0]), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["total"], 0);
+    let worker_filter = format!("/api/requests?worker={}", Uuid::new_v4());
+    assert_eq!(
+        call(&router, origin, &worker_filter, Some(&users[0]), None).await.0,
+        StatusCode::FORBIDDEN
+    );
     app.store.end(alice_request, "Completed", 1).unwrap();
     app.store.end(bob_request, "Completed", 1).unwrap();
     let (status, costs, _) = call(&router, origin, "/api/costs", Some(&users[0]), None).await;
@@ -1812,7 +1821,7 @@ async fn spot_worker_history_persists_lifecycle_and_is_admin_only() {
         vram_gb_per_gpu: 80,
         gpu_hour_microusd: 562_000,
     };
-    app.store.start_spot_worker(id, &record, "Nebius", &offer).unwrap();
+    app.store.start_spot_worker(id, &record, "Nebius", &offer, None).unwrap();
     let stored_slot: SlotRecord = app.store.get("slot").unwrap().unwrap();
     assert_eq!(stored_slot.id, id);
     app.store
@@ -2002,7 +2011,7 @@ fn spot_worker_history_paginates_without_repeating_rows() {
                 project: offer.project_id.clone(),
                 staging: false,
             };
-            app.store.start_spot_worker(id, &slot, "Nebius", &offer).unwrap();
+            app.store.start_spot_worker(id, &slot, "Nebius", &offer, None).unwrap();
             app.store
                 .worker_releasing(id, "Idle timeout", false)
                 .unwrap();

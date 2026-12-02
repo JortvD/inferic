@@ -105,7 +105,7 @@ impl LoopbackGateway {
         };
         let id = record.id;
         app.store
-            .start_spot_worker(id, &record, "loopback", &offer)
+            .start_spot_worker(id, &record, "loopback", &offer, None)
             .unwrap();
         let lifecycle = tokio::spawn(runtime::tests::serve_loopback_worker(
             app.clone(),

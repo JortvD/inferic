@@ -188,20 +188,23 @@ impl Store {
     }
 }
 
+pub(super) const LAUNCH_WINDOWS: &str =
+    "SELECT w.id, allocate.started_at_ms AS began, serve.started_at_ms AS ready,
+            coalesce(release.started_at_ms, drain.started_at_ms, w.ended_at * 1000) AS stopped,
+            w.sequence
+     FROM spot_workers w
+     JOIN spot_worker_phases allocate ON allocate.worker_id=w.id AND allocate.key='allocate'
+     LEFT JOIN spot_worker_phases serve ON serve.worker_id=w.id AND serve.key='serve'
+     LEFT JOIN spot_worker_phases release ON release.worker_id=w.id AND release.key='release'
+     LEFT JOIN spot_worker_phases drain ON drain.worker_id=w.id AND drain.key='drain'";
+
 fn launch_waits(db: &Connection, start: i64, end: i64) -> Result<Vec<LaunchWait>> {
-    let mut query = db.prepare(
-        "SELECT w.id, allocate.started_at_ms, serve.started_at_ms,
-                coalesce(release.started_at_ms, drain.started_at_ms, w.ended_at * 1000)
-         FROM spot_workers w
-         JOIN spot_worker_phases allocate ON allocate.worker_id=w.id AND allocate.key='allocate'
-         LEFT JOIN spot_worker_phases serve ON serve.worker_id=w.id AND serve.key='serve'
-         LEFT JOIN spot_worker_phases release ON release.worker_id=w.id AND release.key='release'
-         LEFT JOIN spot_worker_phases drain ON drain.worker_id=w.id AND drain.key='drain'
-         WHERE allocate.started_at_ms <= ?2 AND
-           coalesce(serve.started_at_ms, release.started_at_ms, drain.started_at_ms,
-                    w.ended_at * 1000, ?2) >= ?1
-         ORDER BY allocate.started_at_ms, w.sequence",
-    )?;
+    let mut query = db.prepare(&format!(
+        "WITH launches AS ({LAUNCH_WINDOWS})
+         SELECT id, began, ready, stopped FROM launches
+         WHERE began <= ?2 AND coalesce(ready, stopped, ?2) >= ?1
+         ORDER BY began, sequence"
+    ))?;
     Ok(query
         .query_map(params![start, end], |row| {
             let began: i64 = row.get(1)?;

@@ -4,6 +4,7 @@ mod checkpoints;
 pub(crate) mod costs;
 mod keys;
 pub(crate) mod readiness;
+pub(crate) mod request_history;
 pub(crate) mod timelines;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
@@ -27,6 +28,7 @@ pub struct Store(Mutex<Connection>);
 
 #[derive(Serialize)]
 pub struct RequestTiming {
+    triggered_worker_start: Option<bool>,
     id: String,
     api_key_name: Option<String>,
     started: i64,
@@ -90,6 +92,13 @@ impl Store {
                 "ALTER TABLE request_timings ADD COLUMN api_key_id TEXT REFERENCES api_keys(id)",
                 [],
             )?;
+        }
+        let trigger_column: bool = upgrade.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('request_timings') WHERE name='triggered_worker_start')",
+            [], |row| row.get(0),
+        )?;
+        if !trigger_column {
+            upgrade.execute("ALTER TABLE request_timings ADD COLUMN triggered_worker_start INTEGER", [])?;
         }
         upgrade.execute(
             "UPDATE settings SET value='900' WHERE key='idle_secs' AND value='300'
@@ -199,7 +208,7 @@ impl Store {
             return Ok(false);
         }
         tx.execute(
-            "INSERT INTO request_timings(id,started,api_key_id) VALUES (?,?,?)",
+            "INSERT INTO request_timings(id,started,api_key_id,triggered_worker_start) VALUES (?,?,?,0)",
             params![id.to_string(), now, key_id],
         )?;
         costs::admit(&tx, &id.to_string(), key_id)?;
@@ -211,91 +220,6 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(true)
-    }
-
-    #[cfg(test)]
-    pub fn timings(
-        &self,
-        page: u32,
-        snapshot: Option<i64>,
-        owner: Option<&str>,
-    ) -> Result<RequestPage> {
-        self.find_timings(page, snapshot, owner, None)
-    }
-
-    pub fn find_timings(
-        &self,
-        page: u32,
-        snapshot: Option<i64>,
-        owner: Option<&str>,
-        id: Option<Uuid>,
-    ) -> Result<RequestPage> {
-        const PAGE_SIZE: u32 = 10;
-        let db = self.0.lock().unwrap();
-        let scope = if owner.is_some() {
-            "r.api_key_id IN (SELECT id FROM api_keys WHERE owner=?1)"
-        } else {
-            "?1 IS NULL"
-        };
-        let newest: i64 = db.query_row(
-            &format!("SELECT coalesce(max(r.rowid), 0) FROM request_timings r WHERE {scope}"),
-            [owner],
-            |row| row.get(0),
-        )?;
-        let snapshot = snapshot.unwrap_or(newest).clamp(0, newest);
-        let total: u32 = db.query_row(
-            &format!("SELECT count(*) FROM request_timings r WHERE ({scope}) AND r.rowid<=?2 AND (?3 IS NULL OR r.id=?3)"),
-            params![owner, snapshot, id.map(|id| id.to_string())],
-            |row| row.get(0),
-        )?;
-        let page = page.clamp(1, total.div_ceil(PAGE_SIZE).max(1));
-        let mut query = db.prepare(
-            &format!("SELECT r.id, r.started, first_output_ms, recovery_ms, recoveries, outcome, numeric_json, k.name
-             FROM request_timings r LEFT JOIN request_telemetry t ON t.id=r.id
-             LEFT JOIN api_keys k ON k.id=r.api_key_id
-             WHERE ({scope}) AND r.rowid<=?2 AND (?5 IS NULL OR r.id=?5)
-             ORDER BY r.started DESC, r.rowid DESC LIMIT ?3 OFFSET ?4"),
-        )?;
-        let requests = query
-            .query_map(
-                params![
-                    owner,
-                    snapshot,
-                    PAGE_SIZE,
-                    (page - 1) * PAGE_SIZE,
-                    id.map(|id| id.to_string())
-                ],
-                |row| {
-                    Ok(RequestTiming {
-                        id: row.get(0)?,
-                        api_key_name: row.get(7)?,
-                        started: row.get(1)?,
-                        first_output_ms: row.get(2)?,
-                        recovery_ms: row.get(3)?,
-                        recoveries: row.get(4)?,
-                        outcome: row.get(5)?,
-                        timing: row
-                            .get::<_, Option<String>>(6)?
-                            .map(|encoded| {
-                                serde_json::from_str(&encoded).map_err(|error| {
-                                    rusqlite::Error::FromSqlConversionFailure(
-                                        6,
-                                        rusqlite::types::Type::Text,
-                                        Box::new(error),
-                                    )
-                                })
-                            })
-                            .transpose()?,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(RequestPage {
-            requests,
-            page,
-            total,
-            snapshot,
-        })
     }
 
     #[cfg(test)]

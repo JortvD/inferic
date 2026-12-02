@@ -45,6 +45,10 @@ pub fn messages_url() -> String {
     format!("http://127.0.0.1:{PORT}/v1/messages")
 }
 
+pub fn session_snapshot_url() -> String {
+    format!("http://127.0.0.1:{PORT}/inferic/session-snapshots")
+}
+
 pub async fn gpu_platform() -> Option<String> {
     let output = tokio::time::timeout(
         Duration::from_secs(3),
@@ -991,6 +995,8 @@ async fn start_engine(
         "--max-model-len",
         &context_limit,
         "--enable-prefix-caching",
+        "--prefix-caching-hash-algo",
+        "sha256",
         "--load-format",
         "safetensors",
         "--safetensors-load-strategy",

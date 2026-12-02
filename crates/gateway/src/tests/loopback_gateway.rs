@@ -846,6 +846,71 @@ with openai.OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0,
 
 #[tokio::test]
 #[ignore = "requires loopback networking"]
+async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        *app.idle_secs.lock().unwrap() = 1;
+        let gateway = LoopbackGateway::start(&app).await;
+        let mut old = gateway.start_worker(&app).await;
+        assert!(matches!(old.wire.receive().await, Command::IdleDrain));
+        let snapshot = Uuid::new_v4();
+        let session = "c".repeat(64);
+        let compatibility = "d".repeat(64);
+        let files = ["a", "b"]
+            .into_iter()
+            .enumerate()
+            .map(|(group, digest)| {
+                let sha256 = digest.repeat(64);
+                inferic_protocol::GpuFile {
+                    path: format!("layout_r0/abc/de_g{group}/{sha256}.bin"),
+                    object: CheckpointObject {
+                        key: format!("checkpoints/{}/{snapshot}/{}/{sha256}", app.owner, old.id),
+                        bytes: 42,
+                        sha256,
+                    },
+                }
+            })
+            .collect();
+        old.wire
+            .send(Report::SessionSnapshots {
+                snapshots: vec![inferic_protocol::SessionSnapshot {
+                    id: snapshot,
+                    session: session.clone(),
+                    compatibility: compatibility.clone(),
+                    expires: 0,
+                    gpu: inferic_protocol::GpuCheckpoint {
+                        worker: old.id,
+                        files,
+                    },
+                }],
+            })
+            .await;
+        old.wire.send(Report::Handoff { gpu: None }).await;
+        assert_eq!(
+            old.lifecycle.await.unwrap().unwrap(),
+            "Worker reached the idle timeout"
+        );
+        loop {
+            let available = app
+                .store
+                .session_snapshots(Some(&session), Uuid::new_v4(), &compatibility)
+                .unwrap();
+            if let Some(saved) = available.first() {
+                assert_eq!(saved.id, snapshot);
+                assert_eq!(saved.gpu.files.len(), 2);
+                assert!(saved.expires > crate::store::now());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
 async fn planned_migration_keeps_streaming_then_resumes_with_the_old_gpu_checkpoint() {
     tokio::time::timeout(Duration::from_secs(12), async {
         let dir = TestDir::new();

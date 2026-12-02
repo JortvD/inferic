@@ -31,6 +31,10 @@ pub(crate) fn public_router(app: Shared) -> Router {
             post(worker::sign_runtime_cache),
         )
         .route("/worker/{id}/checkpoint", post(worker::sign_checkpoint))
+        .route(
+            "/worker/{id}/session-checkpoints",
+            get(crate::session_cache::list).post(crate::session_cache::sign),
+        )
         .layer(DefaultBodyLimit::max(24 * 1024 * 1024))
         .with_state(app)
 }

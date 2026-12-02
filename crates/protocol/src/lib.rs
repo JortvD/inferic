@@ -194,6 +194,25 @@ pub struct GpuCheckpoint {
     pub files: Vec<GpuFile>,
 }
 
+pub const SESSION_CACHE_PREFIX: &str = "inferic-session-";
+pub const SESSION_CACHE_SLOTS: usize = 2;
+pub const SESSION_CACHE_BYTES: u64 = 16 << 30;
+pub const SESSION_CACHE_SECONDS: u64 = 24 * 60 * 60;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct SessionSnapshot {
+    pub id: Uuid,
+    pub session: String,
+    pub compatibility: String,
+    pub expires: u64,
+    pub gpu: GpuCheckpoint,
+}
+
+pub fn session_cache_salt(salt: &str) -> Option<&str> {
+    salt.strip_prefix(SESSION_CACHE_PREFIX)
+        .filter(|value| inferic_artifacts::valid_digest(value))
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CheckpointAccess {
     pub request: Uuid,
@@ -228,6 +247,7 @@ pub enum Command {
         message: Box<Command>,
     },
     PlannedDrain,
+    IdleDrain,
     BenchmarkStart {
         id: Uuid,
         mode: benchmark::Mode,
@@ -405,6 +425,9 @@ impl WaitKind {
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
+    SessionSnapshots {
+        snapshots: Vec<SessionSnapshot>,
+    },
     Attempt {
         id: Uuid,
         attempt: u32,

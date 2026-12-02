@@ -1,0 +1,35 @@
+--- a/v1/engine/core.py
++++ b/v1/engine/core.py
+@@ -535,6 +535,12 @@
+             supported_pooling_tasks,
+         )
+
++    def inferic_snapshot_sessions(self) -> list[dict]:
++        connector = self.scheduler.get_kv_connector()
++        if connector is None or not hasattr(connector, "start_session_snapshots"):
++            return []
++        return connector.start_session_snapshots(self.scheduler.kv_cache_manager.block_pool)
++
+     def get_kv_cache_group_metadata(self) -> list[dict[str, int | str | None]]:
+         """Return serializable KV cache metadata for external event consumers
+         (e.g., Dynamo). This function has no call sites within vLLM but needs to
+--- a/entrypoints/anthropic/api_router.py
++++ b/entrypoints/anthropic/api_router.py
+@@ -35,6 +35,17 @@
+
+ def messages(request: Request) -> AnthropicServingMessages:
+     return request.app.state.anthropic_serving_messages
++
++
++@router.post("/inferic/session-snapshots")
++async def inferic_session_snapshots(request: Request):
++    # The vLLM listener is bound to the Inferic worker's loopback interface.
++    handler = messages(request)
++    if handler is None:
++        return []
++    return await handler.engine_client.engine_core.call_utility_async(
++        "inferic_snapshot_sessions"
++    )
+
+
+ def translate_error_response(response: ErrorResponse) -> JSONResponse:

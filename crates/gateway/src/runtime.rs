@@ -604,6 +604,31 @@ fn finish_worker_role(
     if app.draining.lock().unwrap().contains_key(&record.id) {
         return Ok(true);
     }
+    if matches!(result, Ok("Worker reached the idle timeout")) {
+        let mut active = app.slot.lock().unwrap();
+        let retiring = app
+            .ready
+            .borrow()
+            .clone()
+            .filter(|worker| worker.id == record.id);
+        if let (Some(worker), Some(slot)) = (
+            retiring,
+            active
+                .as_ref()
+                .filter(|slot| slot.record.id == record.id && slot.connected),
+        ) && slot.control.is_some()
+        {
+            app.store.transition_workers(Some(record.id), None)?;
+            worker.stop_accepting();
+            app.ready.send_replace(None);
+            app.draining
+                .lock()
+                .unwrap()
+                .insert(record.id, active.take().unwrap());
+            let _ = worker.send.send(inferic_protocol::Command::IdleDrain);
+            return Ok(true);
+        }
+    }
     if matches!(result, Ok("preempting")) {
         let mut active = app.slot.lock().unwrap();
         if active
@@ -1717,15 +1742,17 @@ pub(crate) mod tests {
         request.id = id;
         let project = SlowProvider::default();
         let result = run_gpu(&app, &project, "loopback", request, &mut events).await;
-        if matches!(result, Ok("migrated")) {
+        if matches!(result, Ok("migrated" | "Worker reached the idle timeout")) {
             let record = app
-                .draining
-                .lock()
-                .unwrap()
-                .get(&id)
-                .unwrap()
-                .record
-                .clone();
+                .with_connectable_slot(id, |slot| slot.map(|slot| slot.record.clone()))
+                .or_else(|| {
+                    app.draining
+                        .lock()
+                        .unwrap()
+                        .get(&id)
+                        .map(|slot| slot.record.clone())
+                })
+                .context("loopback worker lease is missing")?;
             finish_gpu(&app, record, events, &result).await?;
         }
         result

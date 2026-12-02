@@ -224,6 +224,7 @@ fn admit(
     if api == InferenceApi::Responses {
         request["store"] = json!(false);
     }
+    crate::session_cache::scope_request(&mut request, &headers, &key_id, api);
     if let Some(effort) = request.pointer_mut("/reasoning/effort") {
         map_reasoning_effort(effort);
     }

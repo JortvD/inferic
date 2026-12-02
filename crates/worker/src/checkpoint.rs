@@ -70,6 +70,38 @@ impl Storage {
         self
     }
 
+    pub fn for_sessions(&self) -> Self {
+        let mut storage = self.clone();
+        storage.signer = format!(
+            "{}session-checkpoints",
+            self.signer.trim_end_matches("checkpoint")
+        );
+        storage.reports = None;
+        storage
+    }
+
+    pub async fn session_snapshots(
+        &self,
+        compatibility: &str,
+        session: Option<&str>,
+    ) -> Result<Vec<inferic_protocol::SessionSnapshot>> {
+        let mut url = reqwest::Url::parse(&self.signer)?;
+        url.query_pairs_mut()
+            .append_pair("compatibility", compatibility);
+        if let Some(session) = session {
+            url.query_pairs_mut().append_pair("session", session);
+        }
+        Ok(self
+            .client
+            .get(url)
+            .bearer_auth(&self.token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
+    }
+
     async fn report_usage(
         &self,
         id: Uuid,

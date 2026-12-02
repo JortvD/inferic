@@ -8,6 +8,7 @@ mod hub;
 mod image_store;
 mod resources;
 mod runtime_image;
+mod session_cache;
 mod staging;
 mod startup_storage;
 mod storage;
@@ -166,11 +167,24 @@ async fn service(
     let client = engine_client()?;
     let (engine, weights_to_reclaim) =
         engine::start(config, reports, root, manifest, &client).await?;
+    let storage = checkpoint::Storage::new(config, owner, reports.clone())?;
+    let sessions = session_cache::SessionCache::new(config, &engine, &cache, &storage).await;
+    let retained = sessions
+        .as_ref()
+        .map(|cache| cache.retained.clone())
+        .unwrap_or_default();
+    if let Some(sessions) = sessions.clone() {
+        tokio::spawn(async move {
+            sessions.restore(None).await;
+            sessions.expire().await;
+        });
+    }
     let inference = Inference {
-        storage: checkpoint::Storage::new(config, owner, reports.clone())?,
+        storage,
         reports: reports.clone(),
         client,
         cache: engine.baseline.gpu_checkpoint.then(|| cache.clone()),
+        sessions,
         importing: Arc::default(),
         finished: Arc::default(),
     };
@@ -183,10 +197,12 @@ async fn service(
     serving.send_replace(true);
     let mut tasks = Requests::default();
     let mut outgoing = None;
+    let mut save_sessions = false;
     let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
     let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
-    let cache_maintenance = gpu_checkpoint::maintain(&cache, config.handoff.staging_cache_gib);
+    let cache_maintenance =
+        gpu_checkpoint::maintain(&cache, config.handoff.staging_cache_gib, &retained);
     tokio::pin!(reclaim);
     tokio::pin!(cache_maintenance);
     let mut reclaim_pending = true;
@@ -259,8 +275,12 @@ async fn service(
                     std::future::pending::<()>().await;
                 }
             }, if export_task.is_none() => {
-                if tasks.0.is_empty() || inference.cache.is_none() {
-                    let reason = if tasks.0.is_empty() {
+                let active = !tasks.0.is_empty();
+                let snapshot = inference.sessions.clone().filter(|_| {
+                    save_sessions && (!active || config.handoff.upload_concurrency >= 2)
+                });
+                if (!active && snapshot.is_none()) || inference.cache.is_none() {
+                    let reason = if !active {
                         "No inference requests were active at handoff."
                     } else {
                         "GPU checkpoint export is unavailable for this inference runtime."
@@ -271,18 +291,34 @@ async fn service(
                     return Ok(());
                 }
                 let inference = inference.clone();
-                let deadline = outgoing.unwrap()
-                    + Duration::from_secs(config.handoff.drain_seconds + config.handoff.export_seconds);
+                let deadline = (Instant::now() + Duration::from_secs(config.handoff.export_seconds))
+                    .min(outgoing.unwrap() + Duration::from_secs(config.handoff.drain_seconds + config.handoff.export_seconds));
                 let concurrency = config.handoff.upload_concurrency;
                 export_task = Some(tokio::spawn(async move {
-                    inference.export_gpu(deadline, concurrency).await
+                    let session_slots = if active { (concurrency / 4).max(1) } else { concurrency };
+                    let session_export = async {
+                        if let Some(snapshot) = &snapshot {
+                            snapshot.export(&inference.client, &inference.reports, deadline,
+                                session_slots, !active).await;
+                        }
+                    };
+                    let active_export = async {
+                        if active {
+                            let slots = concurrency - snapshot.as_ref().map_or(0, |_| session_slots);
+                            inference.export_gpu(deadline, slots).await
+                        } else {
+                            None
+                        }
+                    };
+                    tokio::join!(active_export, session_export).0
                 }));
                 continue;
             }
         };
         match command {
-            Command::PlannedDrain => {
+            Command::PlannedDrain | Command::IdleDrain => {
                 outgoing.get_or_insert_with(tokio::time::Instant::now);
+                save_sessions = true;
             }
             Command::BenchmarkStart { id, mode }
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
@@ -430,6 +466,7 @@ struct Inference {
     reports: mpsc::Sender<Report>,
     client: reqwest::Client,
     cache: Option<PathBuf>,
+    sessions: Option<Arc<session_cache::SessionCache>>,
     importing: Arc<Mutex<()>>,
     finished: Arc<Notify>,
 }
@@ -633,6 +670,20 @@ impl Inference {
                 .context(checkpoint::Failure::Restore)
         };
         let ((request, (mut prefix, ordinal)), mut recovery) = tokio::try_join!(load, restore)?;
+        if ordinal == 0
+            && tail.is_empty()
+            && matches!(
+                decision,
+                inferic_protocol::checkpoints::Decision::NoCheckpoint
+            )
+            && checkpoint_policy != inferic_protocol::checkpoints::Policy::Recompute
+            && let Some(sessions) = &self.sessions
+            && let Some(session) = request["cache_salt"]
+                .as_str()
+                .and_then(inferic_protocol::session_cache_salt)
+        {
+            sessions.restore(Some(session)).await;
+        }
         prefix.extend(
             tail.iter()
                 .filter_map(|pending| pending.frame.chunk.clone()),

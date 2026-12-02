@@ -223,6 +223,7 @@ fn replayable(report: &Report) -> bool {
             | Report::BatchSaved { .. }
             | Report::CheckpointUsage { .. }
             | Report::Draining { .. }
+            | Report::SessionSnapshots { .. }
             | Report::Failed { id: Some(_), .. }
     )
 }

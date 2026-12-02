@@ -16,6 +16,7 @@ mod request_timing;
 mod responses;
 mod runtime;
 mod serving;
+mod session_cache;
 mod startup_warm;
 mod store;
 mod warm_schedule;

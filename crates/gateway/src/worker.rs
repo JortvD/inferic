@@ -228,7 +228,7 @@ pub(crate) enum WorkerEvent {
     },
 }
 
-fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
+pub(crate) fn authorize_worker(app: &App, id: Uuid, headers: &HeaderMap) -> Result<bool, ApiError> {
     if let Some(staging) = app.with_connectable_slot(id, |slot| {
         slot.filter(|slot| auth(headers, &slot.token))
             .map(|slot| slot.record.staging)
@@ -949,6 +949,11 @@ async fn worker_socket(
                         }
                         Report::BatchSaved { id, batch } => {
                             deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
+                        }
+                        Report::SessionSnapshots { snapshots } => {
+                            if let Err(error) = crate::session_cache::publish(&app, id, snapshots) {
+                                tracing::warn!(worker = %id, %error, "could not publish session checkpoints");
+                            }
                         }
                         Report::Preempting => {
                             preempting = true;

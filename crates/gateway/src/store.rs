@@ -6,6 +6,7 @@ pub(crate) mod costs;
 pub(crate) mod dashboard;
 mod keys;
 pub(crate) mod request_history;
+mod session_cache;
 pub(crate) mod spot_penalties;
 pub(crate) mod timelines;
 pub(crate) mod webhooks;
@@ -61,6 +62,14 @@ impl Store {
             PRAGMA synchronous=FULL;
             PRAGMA secure_delete=ON;
             CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS session_checkpoints (
+                session TEXT PRIMARY KEY,
+                id TEXT NOT NULL UNIQUE,
+                worker TEXT NOT NULL,
+                compatibility TEXT NOT NULL,
+                expires INTEGER NOT NULL,
+                manifest TEXT NOT NULL
+            );
             CREATE TABLE IF NOT EXISTS request_timings(
               id TEXT PRIMARY KEY, started INTEGER NOT NULL, first_output_ms INTEGER,
               recovery_ms INTEGER, recoveries INTEGER NOT NULL DEFAULT 0, outcome TEXT

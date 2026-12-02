@@ -36,7 +36,7 @@ pub async fn prepare(root: &Path, cache_gib: u64) -> Result<PathBuf> {
     Ok(root)
 }
 
-pub async fn maintain(root: &Path, cache_gib: u64) {
+pub async fn maintain(root: &Path, cache_gib: u64, retained: &std::sync::Mutex<HashSet<String>>) {
     let mut timer = interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Reserve most of the staging space for the bulk attention export.
@@ -44,7 +44,8 @@ pub async fn maintain(root: &Path, cache_gib: u64) {
     loop {
         timer.tick().await;
         let root = root.to_owned();
-        let result = tokio::task::spawn_blocking(move || prune(&root, target)).await;
+        let retained = retained.lock().unwrap().clone();
+        let result = tokio::task::spawn_blocking(move || prune(&root, target, &retained)).await;
         if let Err(error) = result
             .context("GPU cache maintenance task")
             .and_then(|result| result)
@@ -405,11 +406,30 @@ async fn upload(
     block: CacheBlock,
     reads: &ReadProgress,
 ) -> Result<(String, u32, GpuFile)> {
+    upload_block(storage, storage.attempt, block, Some(reads)).await
+}
+
+pub(super) async fn upload_session_block(
+    storage: &Storage,
+    snapshot: Uuid,
+    block: CacheBlock,
+) -> Result<(String, u32, GpuFile)> {
+    upload_block(storage, snapshot, block, None).await
+}
+
+async fn upload_block(
+    storage: &Storage,
+    snapshot: Uuid,
+    block: CacheBlock,
+    reads: Option<&ReadProgress>,
+) -> Result<(String, u32, GpuFile)> {
     let bytes = fs::read(block.source).await?;
     ensure!(bytes.len() <= WORKER_MESSAGE_LIMIT, "oversized cache block");
-    reads.blocks.fetch_add(1, Relaxed);
-    reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
-    let object = storage.put_bytes(storage.attempt, bytes.into()).await?;
+    if let Some(reads) = reads {
+        reads.blocks.fetch_add(1, Relaxed);
+        reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
+    }
+    let object = storage.put_bytes(snapshot, bytes.into()).await?;
     Ok((
         block.layout,
         block.group,
@@ -492,11 +512,25 @@ pub async fn import(
     Ok(transfer)
 }
 
-struct CacheBlock {
+pub(super) struct CacheBlock {
     path: String,
     source: PathBuf,
     layout: String,
     group: u32,
+}
+
+pub(super) fn cache_block(root: &Path, relative: &str) -> Option<CacheBlock> {
+    if !valid_path(relative) {
+        return None;
+    }
+    let layout = cache_layout(relative)?;
+    let (_, group) = relative.split('/').nth(2)?.rsplit_once("_g")?;
+    Some(CacheBlock {
+        path: relative.to_owned(),
+        layout: layout.to_owned(),
+        source: root.join(relative),
+        group: group.parse().ok()?,
+    })
 }
 
 fn scan(root: &Path) -> Result<Vec<CacheBlock>> {
@@ -513,20 +547,9 @@ fn scan(root: &Path) -> Result<Vec<CacheBlock>> {
             } else if kind.is_file()
                 && let Ok(relative) = path.strip_prefix(root)
                 && let Some(relative) = relative.to_str()
-                && valid_path(relative)
-                && let Some(layout) = cache_layout(relative)
-                && let Some((_, group)) = relative
-                    .split('/')
-                    .nth(2)
-                    .and_then(|dir| dir.rsplit_once("_g"))
-                && let Ok(group) = group.parse()
+                && let Some(block) = cache_block(root, relative)
             {
-                files.push(CacheBlock {
-                    path: relative.to_owned(),
-                    layout: layout.to_owned(),
-                    source: path,
-                    group,
-                });
+                files.push(block);
             }
         }
     }
@@ -540,11 +563,13 @@ fn cache_layout(path: &str) -> Option<&str> {
     Some(layout)
 }
 
-fn prune(root: &Path, target: u64) -> Result<()> {
+fn prune(root: &Path, target: u64, retained: &HashSet<String>) -> Result<()> {
     let mut blocks = Vec::new();
     let mut bytes = 0u64;
     for block in scan(&root.join("blocks"))? {
-        if let Ok(metadata) = block.source.metadata() {
+        if !retained.contains(&block.path)
+            && let Ok(metadata) = block.source.metadata()
+        {
             bytes += metadata.len();
             blocks.push((metadata.modified()?, metadata.len(), block.source));
         }

@@ -10,10 +10,10 @@ If someone already runs Inferic for you, sign in to their dashboard and skip to 
 
 You’ll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant with a GPU-capable project, and a public hostname that Nebius workers can reach over HTTPS. [Docker Compose installation](https://docs.docker.com/compose/install/)
 
-Clone the first release and create your configuration.
+Clone the release and create your configuration.
 
 ```bash
-git clone --branch v0.1.0 https://github.com/JortvD/inferic.git
+git clone --branch v0.1.1 https://github.com/JortvD/inferic.git
 cd inferic
 ./setup.sh https://inferic.example.com
 ```

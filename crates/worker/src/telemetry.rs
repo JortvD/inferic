@@ -46,6 +46,10 @@ impl<'a> Phase<'a> {
         self.send(PhaseStatus::Skipped, Some(reason), None).await;
     }
 
+    pub async fn finish(self, status: PhaseStatus, detail: Option<String>, transfer: Transfer) {
+        self.send(status, detail, Some(transfer)).await;
+    }
+
     async fn send(&self, status: PhaseStatus, detail: Option<String>, transfer: Option<Transfer>) {
         let update = self.update(status, detail, transfer);
         if status == PhaseStatus::Failed {

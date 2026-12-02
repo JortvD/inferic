@@ -1,14 +1,18 @@
-use crate::{checkpoint::Storage, storage::verify_file_digest};
+use crate::{checkpoint::Storage, storage::verify_file_digest, telemetry::Phase};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream, stream::FuturesUnordered};
-use inferic_protocol::{GpuCheckpoint, GpuFile, Transfer, WORKER_MESSAGE_LIMIT};
+use inferic_protocol::{
+    GpuCheckpoint, GpuFile, PhaseStatus, Report, Transfer, WORKER_MESSAGE_LIMIT,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     time::Duration,
 };
 use tokio::{
     fs,
+    sync::mpsc,
     time::{Instant, MissedTickBehavior, interval, sleep_until, timeout},
 };
 use uuid::Uuid;
@@ -19,6 +23,7 @@ pub const TRANSFER: &str = r#"{"kv_connector":"InfericOffloadingConnector","kv_c
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(50);
 const UPLOAD_BUDGET: Duration = Duration::from_secs(8);
+const REQUIRED_GROUPS: usize = 2;
 
 pub async fn prepare(root: &Path, cache_gib: u64) -> Result<PathBuf> {
     let root = root.join("handoff-kv");
@@ -57,46 +62,267 @@ pub struct Export {
     pub failed: usize,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ExportProgress {
+    discovered: usize,
+    staged_groups: usize,
+    read: usize,
+    read_bytes: u64,
+    uploaded: usize,
+    uploaded_bytes: u64,
+    uploaded_groups: usize,
+    failed: usize,
+}
+
+fn block_progress(files: usize, total_files: usize, bytes: u64) -> Transfer {
+    Transfer {
+        bytes,
+        total_bytes: 0,
+        files,
+        total_files,
+    }
+}
+
+fn group_progress(groups: usize) -> Transfer {
+    block_progress(groups.min(REQUIRED_GROUPS), REQUIRED_GROUPS, 0)
+}
+
+#[derive(Default)]
+struct ReadProgress {
+    blocks: AtomicUsize,
+    bytes: AtomicU64,
+}
+
+impl ReadProgress {
+    fn sample(&self, progress: &mut ExportProgress) {
+        progress.read = self.blocks.load(Relaxed);
+        progress.read_bytes = self.bytes.load(Relaxed);
+    }
+}
+
+struct ExportPhases<'a> {
+    discover: Phase<'a>,
+    staged_groups: Phase<'a>,
+    upload: Phase<'a>,
+    read: Phase<'a>,
+    uploaded_groups: Phase<'a>,
+}
+
+impl<'a> ExportPhases<'a> {
+    async fn start(reports: &'a mpsc::Sender<Report>, concurrency: usize) -> Self {
+        async fn phase<'a>(
+            reports: &'a mpsc::Sender<Report>,
+            key: &'static str,
+            title: &'static str,
+            detail: &'static str,
+            progress: Transfer,
+        ) -> Phase<'a> {
+            Phase::start(reports, key, title, Some(detail.into()), Some(progress)).await
+        }
+        let empty = block_progress(0, 0, 0);
+        Self {
+            discover: phase(reports, "gpu_export/discover", "Discover staged cache blocks",
+                "Look for completed files as vLLM stages them.", empty).await,
+            staged_groups: phase(reports, "gpu_export/discover/groups", "Detect staged cache groups",
+                "Look for attention and recurrent blocks in the same cache layout.", group_progress(0)).await,
+            upload: Phase::start(reports, "gpu_export/upload", "Upload blocks to Object Storage",
+                Some(format!("Up to {concurrency} uploads run concurrently. The total grows as more blocks are discovered.")), Some(empty)).await,
+            read: phase(reports, "gpu_export/upload/read", "Read staged cache files",
+                "Read each completed cache file within the block size limit.", empty).await,
+            uploaded_groups: phase(reports, "gpu_export/upload/groups", "Check uploaded cache groups",
+                "A usable checkpoint needs uploaded blocks from both cache groups in one layout.", group_progress(0)).await,
+        }
+    }
+
+    fn progress(&self, progress: ExportProgress, previous: ExportProgress) {
+        if progress.discovered != previous.discovered {
+            self.discover
+                .progress(None, Some(block_progress(progress.discovered, 0, 0)));
+        }
+        if progress.staged_groups != previous.staged_groups {
+            self.staged_groups
+                .progress(None, Some(group_progress(progress.staged_groups)));
+        }
+        if (progress.uploaded, progress.discovered, progress.failed)
+            != (previous.uploaded, previous.discovered, previous.failed)
+        {
+            self.upload.progress(
+                (progress.failed > 0)
+                    .then(|| format!("Transfer failures so far: {}.", progress.failed)),
+                Some(block_progress(
+                    progress.uploaded,
+                    progress.discovered,
+                    progress.uploaded_bytes,
+                )),
+            );
+        }
+        if (progress.read, progress.discovered) != (previous.read, previous.discovered) {
+            self.read.progress(
+                None,
+                Some(block_progress(
+                    progress.read,
+                    progress.discovered,
+                    progress.read_bytes,
+                )),
+            );
+        }
+        if progress.uploaded_groups != previous.uploaded_groups {
+            self.uploaded_groups
+                .progress(None, Some(group_progress(progress.uploaded_groups)));
+        }
+    }
+
+    async fn finish(self, progress: ExportProgress, scan_error: Option<&anyhow::Error>) {
+        let discovered = progress.discovered;
+        let discovery_status = if scan_error.is_some() {
+            PhaseStatus::Failed
+        } else if discovered == 0 {
+            PhaseStatus::Skipped
+        } else {
+            PhaseStatus::Done
+        };
+        let groups_status = |groups| {
+            if groups >= REQUIRED_GROUPS {
+                PhaseStatus::Done
+            } else {
+                PhaseStatus::Skipped
+            }
+        };
+        let copy_status = |count| {
+            if discovered == 0 {
+                PhaseStatus::Skipped
+            } else if count == discovered {
+                PhaseStatus::Done
+            } else {
+                PhaseStatus::Interrupted
+            }
+        };
+        self.discover
+            .finish(
+                discovery_status,
+                scan_error.map(|error| format!("{error:#}")).or_else(|| {
+                    (discovered == 0)
+                        .then(|| "No completed cache files appeared before the deadline.".into())
+                }),
+                block_progress(discovered, 0, 0),
+            )
+            .await;
+        self.staged_groups
+            .finish(
+                groups_status(progress.staged_groups),
+                (progress.staged_groups < REQUIRED_GROUPS)
+                    .then(|| "Discovery found no single layout with both cache groups.".into()),
+                group_progress(progress.staged_groups),
+            )
+            .await;
+        self.read
+            .finish(
+                copy_status(progress.read),
+                None,
+                block_progress(progress.read, discovered, progress.read_bytes),
+            )
+            .await;
+        self.upload
+            .finish(
+                if progress.uploaded == 0 && progress.failed > 0 {
+                    PhaseStatus::Failed
+                } else {
+                    copy_status(progress.uploaded)
+                },
+                if progress.failed > 0 {
+                    Some(format!("Transfer failures: {}.", progress.failed))
+                } else {
+                    (progress.uploaded < discovered)
+                        .then(|| "The export window closed with transfers unfinished.".into())
+                },
+                block_progress(progress.uploaded, discovered, progress.uploaded_bytes),
+            )
+            .await;
+        self.uploaded_groups
+            .finish(
+                groups_status(progress.uploaded_groups),
+                (progress.uploaded_groups < REQUIRED_GROUPS)
+                    .then(|| "No cache layout had uploads from both groups.".into()),
+                group_progress(progress.uploaded_groups),
+            )
+            .await;
+    }
+}
+
 pub async fn export(
     root: &Path,
     storage: &Storage,
+    reports: &mpsc::Sender<Report>,
     deadline: Instant,
     concurrency: usize,
-    mut progress: impl FnMut(Transfer),
+    mut upload_progress: impl FnMut(Transfer),
 ) -> Result<Export> {
-    fs::write(root.join("export"), []).await?;
+    let activate = Phase::start(
+        reports,
+        "gpu_export/activate",
+        "Enable GPU cache export",
+        None,
+        None,
+    )
+    .await;
+    if let Err(error) = fs::write(root.join("export"), [])
+        .await
+        .context("enable vLLM cache offloading")
+    {
+        activate.failed(&error).await;
+        return Err(error);
+    }
+    activate
+        .done(
+            Some("Enabled bulk cache offloading for the remaining inference work.".into()),
+            None,
+        )
+        .await;
+    let phases = ExportPhases::start(reports, concurrency).await;
     let blocks = root.join("blocks");
     let mut files = Vec::new();
     let mut layouts = HashMap::<String, HashSet<u32>>::new();
     let mut discovered = HashSet::new();
-    let mut discovered_groups = HashSet::new();
+    let mut staged_layouts = HashMap::<String, HashSet<u32>>::new();
     let mut pending = VecDeque::new();
+    let reads = ReadProgress::default();
     let mut copies = FuturesUnordered::new();
     let mut scanner: Option<tokio::task::JoinHandle<Result<Vec<CacheBlock>>>> = None;
     let mut timer = interval(DISCOVERY_INTERVAL);
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut uploaded_bytes = 0;
-    let mut failed = 0;
-    let mut last = Instant::now();
-    while Instant::now() < deadline {
+    let mut updates = interval(Duration::from_secs(1));
+    updates.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    let mut progress = ExportProgress::default();
+    let mut previous = progress;
+    let result = loop {
+        if Instant::now() >= deadline {
+            break Ok(());
+        }
         while copies.len() < concurrency {
             let Some(block) = pending.pop_front() else {
                 break;
             };
-            copies.push(timeout(UPLOAD_BUDGET, upload(storage, block)));
+            copies.push(timeout(UPLOAD_BUDGET, upload(storage, block, &reads)));
         }
         tokio::select! {
-            _ = sleep_until(deadline) => break,
+            _ = sleep_until(deadline) => break Ok(()),
             _ = timer.tick(), if scanner.is_none() => {
                 let blocks = blocks.clone();
                 scanner = Some(tokio::task::spawn_blocking(move || scan(&blocks)));
             }
             result = async { scanner.as_mut().unwrap().await }, if scanner.is_some() => {
                 scanner = None;
-                for block in result.context("GPU cache discovery task")?? {
+                let found = match result.context("GPU cache discovery task").and_then(|result| result) {
+                    Ok(found) => found,
+                    Err(error) => break Err(error),
+                };
+                for block in found {
                     if discovered.insert(block.path.clone()) {
+                        progress.discovered += 1;
+                        let groups = staged_layouts.entry(block.layout.clone()).or_default();
                         // A newly discovered cache group should not wait behind bulk attention.
-                        if discovered_groups.insert(block.group) {
+                        if groups.insert(block.group) {
+                            progress.staged_groups = progress.staged_groups.max(groups.len());
                             pending.push_front(block);
                         } else {
                             pending.push_back(block);
@@ -108,39 +334,65 @@ pub async fn export(
                 let result = result.context("GPU cache block upload timed out").and_then(|result| result);
                 match result {
                     Ok((layout, group, file)) => {
-                        layouts.entry(layout).or_default().insert(group);
-                        uploaded_bytes += file.object.bytes as u64;
+                        let groups = layouts.entry(layout).or_default();
+                        groups.insert(group);
+                        progress.uploaded_groups = progress.uploaded_groups.max(groups.len());
+                        progress.uploaded_bytes += file.object.bytes as u64;
                         files.push(file);
-                        if last.elapsed() >= Duration::from_secs(2) {
-                            progress(Transfer {
-                                bytes: uploaded_bytes,
-                                total_bytes: 0,
-                                files: files.len(),
-                                total_files: 0,
-                            });
-                            last = Instant::now();
-                        }
+                        progress.uploaded += 1;
                     }
                     Err(error) => {
-                        failed += 1;
+                        progress.failed += 1;
                         tracing::debug!(%error, "cache block export failed");
                     }
                 }
             }
+            _ = updates.tick() => {
+                reads.sample(&mut progress);
+                phases.progress(progress, previous);
+                if progress.uploaded != previous.uploaded {
+                    upload_progress(block_progress(progress.uploaded, 0, progress.uploaded_bytes));
+                }
+                previous = progress;
+            }
         }
-    }
-    let groups = layouts.values().map(HashSet::len).max().unwrap_or_default();
-    let uploaded = files.len();
+    };
+    drop(copies);
+    reads.sample(&mut progress);
+    phases.finish(progress, result.as_ref().err()).await;
+    result?;
+
+    let manifest = Phase::start(
+        reports,
+        "gpu_export/manifest",
+        "Assemble checkpoint manifest",
+        Some("Select uploaded blocks from layouts that contain both cache groups.".into()),
+        None,
+    )
+    .await;
     files.retain(|file| {
         cache_layout(&file.path)
             .and_then(|layout| layouts.get(layout))
-            .is_some_and(|groups| groups.len() >= 2)
+            .is_some_and(|groups| groups.len() >= REQUIRED_GROUPS)
     });
+    if files.is_empty() {
+        manifest
+            .skipped("No uploaded cache layout contained both cache groups.".into())
+            .await;
+    } else {
+        let bytes = files.iter().map(|file| file.object.bytes as u64).sum();
+        manifest
+            .done(
+                Some("Checkpoint manifest is ready to send to the gateway.".into()),
+                Some(block_progress(files.len(), files.len(), bytes)),
+            )
+            .await;
+    }
     Ok(Export {
-        discovered: discovered.len(),
-        uploaded,
-        groups,
-        failed,
+        discovered: progress.discovered,
+        uploaded: progress.uploaded,
+        groups: progress.uploaded_groups,
+        failed: progress.failed,
         checkpoint: (!files.is_empty()).then_some(GpuCheckpoint {
             worker: storage.attempt,
             files,
@@ -148,9 +400,15 @@ pub async fn export(
     })
 }
 
-async fn upload(storage: &Storage, block: CacheBlock) -> Result<(String, u32, GpuFile)> {
+async fn upload(
+    storage: &Storage,
+    block: CacheBlock,
+    reads: &ReadProgress,
+) -> Result<(String, u32, GpuFile)> {
     let bytes = fs::read(block.source).await?;
     ensure!(bytes.len() <= WORKER_MESSAGE_LIMIT, "oversized cache block");
+    reads.blocks.fetch_add(1, Relaxed);
+    reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
     let object = storage.put_bytes(storage.attempt, bytes.into()).await?;
     Ok((
         block.layout,
@@ -400,9 +658,11 @@ mod tests {
             );
         let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
         let (storage, _reports) = storage(address);
+        let (reports, mut phases) = mpsc::channel(64);
         let exporting = export(
             &root,
             &storage,
+            &reports,
             Instant::now() + Duration::from_secs(2),
             3,
             |_| {},
@@ -425,6 +685,32 @@ mod tests {
             (3, 2, 2)
         );
         assert_eq!(export.checkpoint.unwrap().files.len(), 2);
+        let mut final_phases = HashMap::new();
+        while let Ok(Report::WorkerPhase { update }) = phases.try_recv() {
+            assert!(!final_phases.contains_key(&update.key));
+            if update.status != PhaseStatus::Running {
+                final_phases.insert(update.key.clone(), update);
+            }
+        }
+        assert_eq!(final_phases.len(), 7);
+        let upload = &final_phases["gpu_export/upload"];
+        assert_eq!(upload.status, PhaseStatus::Interrupted);
+        let transfer = upload.transfer.unwrap();
+        assert_eq!(
+            (transfer.files, transfer.total_files, transfer.bytes),
+            (2, 3, 18)
+        );
+        let read = &final_phases["gpu_export/upload/read"];
+        assert_eq!(read.status, PhaseStatus::Done);
+        assert_eq!(read.transfer.unwrap().files, 3);
+        assert_eq!(
+            final_phases["gpu_export/upload/groups"].status,
+            PhaseStatus::Done
+        );
+        assert_eq!(
+            final_phases["gpu_export/manifest"].transfer.unwrap().files,
+            2
+        );
         server.abort();
         fs::remove_dir_all(&root).await.unwrap();
     }

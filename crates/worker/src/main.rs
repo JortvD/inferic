@@ -717,15 +717,20 @@ impl Inference {
             None,
         )
         .await;
-        match gpu_checkpoint::export(cache, &self.storage, deadline, concurrency, |progress| {
-            phase.progress(Some(detail.into()), Some(progress));
-        })
+        match gpu_checkpoint::export(
+            cache,
+            &self.storage,
+            &self.reports,
+            deadline,
+            concurrency,
+            |progress| phase.progress(Some(detail.into()), Some(progress)),
+        )
         .await
         {
             Ok(export) => {
                 let Some(gpu) = export.checkpoint else {
                     phase.skipped(format!(
-                        "The export did not cover both cache groups. Discovered {} blocks, uploaded {} across {} groups, and recorded {} upload failures. The replacement can replay the token prefix.",
+                        "The export did not cover both cache groups. Discovered {} blocks, uploaded {} across {} groups, and recorded {} transfer failures. The replacement can replay the token prefix.",
                         export.discovered, export.uploaded, export.groups, export.failed,
                     )).await;
                     return None;

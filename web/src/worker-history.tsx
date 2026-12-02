@@ -229,12 +229,21 @@ function formatBytes(bytes: number) {
   return `${(bytes / 1024 ** scale).toFixed(scale < 3 ? 1 : 2)} ${units[scale - 1]}`;
 }
 
-function TransferProgress({ value, title, milliseconds, active, shards }: {
+const exportTransferUnits: Record<string, [string, string]> = {
+  "gpu_export/discover": ["blocks", "discovered"],
+  "gpu_export/discover/groups": ["cache groups", "detected"],
+  "gpu_export/upload": ["discovered blocks", "uploaded"],
+  "gpu_export/upload/read": ["discovered blocks", "read"],
+  "gpu_export/upload/groups": ["cache groups", "uploaded together"],
+  "gpu_export/manifest": ["blocks", "included"],
+};
+
+function TransferProgress({ value, title, milliseconds, active, phaseKey }: {
   value: Transfer;
   title: string;
   milliseconds: number;
   active: boolean;
-  shards: boolean;
+  phaseKey: string;
 }) {
   const { bytes, total_bytes: totalBytes, files, total_files: totalFiles } = value;
   const countsOnly = totalBytes === 0 && totalFiles > 0;
@@ -242,20 +251,24 @@ function TransferProgress({ value, title, milliseconds, active, shards }: {
   const current = countsOnly ? files : bytes;
   const percentage = maximum > 0 ? Math.min(100, Math.floor(100 * current / maximum)) : null;
   const rate = milliseconds >= 1000 && bytes > 0 ? formatBytes(bytes * 1000 / milliseconds) + "/s avg" : null;
+  const units = exportTransferUnits[phaseKey];
+  const count = totalFiles > 0 ? `${files} of ${totalFiles}` : files.toString();
+  const checkpointSummary = units && `${count} ${units[0]} ${units[1]}`;
   return <div className="space-y-2 rounded-lg bg-slate-950/[0.035] px-3 py-2.5">
     <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-1 text-xs tabular-nums">
       <span className="font-semibold text-slate-800">
-        {countsOnly ? `${files} of ${totalFiles} ${shards ? "shards read" : "checks passed"}` :
-          formatBytes(bytes) + (totalBytes > 0 ? " of " + formatBytes(totalBytes) : " transferred")}
+        {checkpointSummary ?? (countsOnly ? `${files} of ${totalFiles} ${phaseKey.endsWith("/shards") ? "shards read" : "checks passed"}` :
+          formatBytes(bytes) + (totalBytes > 0 ? " of " + formatBytes(totalBytes) : " transferred"))}
       </span>
       {percentage !== null && <span className="font-semibold text-slate-800">{percentage}%</span>}
     </div>
     {(percentage !== null || active) && <progress className="worker-progress block w-full"
       aria-label={title + " progress"} aria-valuetext={percentage === null ? undefined : `${percentage}%`}
       max={maximum || 100} value={percentage === null ? undefined : Math.min(current, maximum)} />}
-    {!countsOnly && (totalFiles > 0 || files > 0 || rate) &&
+    {(units ? bytes > 0 : !countsOnly && (totalFiles > 0 || files > 0 || rate)) &&
       <div className="flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-slate-600 tabular-nums">
-        {totalFiles > 0 ? <span>{files} of {totalFiles} items verified</span> : files > 0 ? <span>{files} items transferred</span> : null}
+        {units ? <span>{formatBytes(bytes)}</span> :
+          totalFiles > 0 ? <span>{files} of {totalFiles} items verified</span> : files > 0 ? <span>{files} items transferred</span> : null}
         {rate && <span>{rate}</span>}
       </div>}
   </div>;
@@ -273,47 +286,87 @@ function PhaseDetail({ detail }: { detail: string }) {
   </div>;
 }
 
+interface PhaseNode {
+  phase: Phase;
+  children: PhaseNode[];
+}
+
+function phaseTree(phases: Phase[]): PhaseNode[] {
+  const byKey = new Map(phases.map(phase => [phase.key, phase]));
+  const children = new Map<string, Set<string>>();
+  function add(key: string) {
+    if (!key) return;
+    const parent = key.slice(0, Math.max(0, key.lastIndexOf("/")));
+    const siblings = children.get(parent) ?? new Set<string>();
+    if (siblings.has(key)) return;
+    siblings.add(key);
+    children.set(parent, siblings);
+    if (parent) add(parent);
+  }
+  for (const phase of phases) add(phase.key);
+
+  function branch(parent: string): PhaseNode[] {
+    return [...(children.get(parent) ?? [])].map((key): PhaseNode => {
+      const descendants = branch(key);
+      const phase = byKey.get(key);
+      if (phase) return { phase, children: descendants };
+      const start = Math.min(...descendants.map(({ phase }) => phase.started_at_ms));
+      const end = Math.max(...descendants.map(({ phase }) => phase.started_at_ms + phase.elapsed_ms));
+      const statuses = descendants.map(({ phase }) => phase.status);
+      const status = (["running", "failed", "interrupted"] as const).find(status => statuses.includes(status))
+        ?? (statuses.every(status => status === "skipped") ? "skipped" : "done");
+      const title = key.endsWith("/timing") ? "Measured vLLM timings" :
+        key === "gpu_import" ? "Restore GPU checkpoints" :
+        key === "request_restore" ? "Recover request checkpoints" : key.slice(key.lastIndexOf("/") + 1).replaceAll("_", " ");
+      return {
+        phase: { key, title, status, started_at_ms: start, elapsed_ms: end - start, detail: null, transfer: null },
+        children: descendants,
+      };
+    }).sort((a, b) => a.phase.started_at_ms - b.phase.started_at_ms);
+  }
+  return branch("");
+}
+
+function PhaseList({ nodes, label: listLabel }: { nodes: PhaseNode[]; label: string }) {
+  return <ol aria-label={listLabel} className="relative space-y-3 before:absolute before:inset-y-4 before:left-[5px] before:w-px before:bg-slate-200">
+    {nodes.map(({ phase, children }) => {
+      const { label, tone, marker, surface } = phaseStyles[phase.status];
+      const live = phase.status === "running";
+      const start = new Date(phase.started_at_ms);
+      const duration = live ? Math.max(phase.elapsed_ms, Date.now() - phase.started_at_ms) : phase.elapsed_ms;
+      return <li key={phase.key} className="relative pl-5 sm:pl-6">
+        <span aria-hidden="true" className={`absolute left-0 top-[1.15rem] size-3 rounded-full border ${marker}`} />
+        <div className={`space-y-2.5 rounded-lg border px-3 py-3 sm:px-4 ${surface}`}>
+          <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
+            <h3 className="text-sm font-semibold text-slate-950">{phase.title}</h3>
+            <Badge tone={tone}>{label}</Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
+            <time dateTime={start.toISOString()}>{phaseClock.format(start)}</time>
+            <span>{elapsed(duration)}{live ? " elapsed" : ""}</span>
+          </div>
+          {phase.detail && <PhaseDetail detail={phase.detail} />}
+          {phase.transfer && <TransferProgress value={phase.transfer} title={phase.title}
+            milliseconds={phase.elapsed_ms} active={live} phaseKey={phase.key} />}
+          {children.length > 0 && <details>
+            <summary className={link + " w-fit cursor-pointer text-xs"}
+              aria-label={`${phase.title}, ${children.length} subphases`}>
+              {children.length} {children.length === 1 ? "subphase" : "subphases"}
+            </summary>
+            <div className="mt-2"><PhaseList nodes={children} label={`${phase.title} subphases`} /></div>
+          </details>}
+        </div>
+      </li>;
+    })}
+  </ol>;
+}
+
 function WorkerTimeline({ phases }: { phases: Phase[] }) {
   const active = phases.filter(phase => phase.status === "running").length;
-  const isEngineStep = (phase: Phase) => phase.key.startsWith("engine_") && phase.key.includes("/");
-  const stepsByEngine = new Map<string, Phase[]>();
-  for (const step of phases.filter(isEngineStep)) {
-    const engine = step.key.split("/")[0];
-    const steps = stepsByEngine.get(engine) ?? [];
-    steps.push(step);
-    stepsByEngine.set(engine, steps);
-  }
-  const timeline = phases.filter(phase => !isEngineStep(phase)).flatMap(phase => [
-    phase,
-    ...(stepsByEngine.get(phase.key) ?? []).sort((a, b) => a.started_at_ms - b.started_at_ms),
-  ]);
   return <Card title="Worker timeline" titleId="worker-timeline-title"
     action={active > 0 ? <Badge tone="active">{active === 1 ? "1 phase active" : active + " phases active"}</Badge> : undefined}>
     {phases.length === 0 ? <p className={muted}>This worker was recorded before phase tracking. Its events are available below.</p> :
-      <ol aria-label="Worker phases in start order" className="relative space-y-3 before:absolute before:inset-y-4 before:left-[5px] before:w-px before:bg-slate-200">
-        {timeline.map(phase => {
-          const { label, tone, marker, surface } = phaseStyles[phase.status];
-          const live = phase.status === "running";
-          const start = new Date(phase.started_at_ms);
-          const duration = live ? Math.max(phase.elapsed_ms, Date.now() - phase.started_at_ms) : phase.elapsed_ms;
-          return <li key={phase.key} className={"relative pl-6 sm:pl-7" + (isEngineStep(phase) ? " ml-3 sm:ml-5" : "")}>
-            <span aria-hidden="true" className={"absolute left-0 top-[1.15rem] size-3 rounded-full border " + marker} />
-            <div className={"space-y-2.5 rounded-lg border px-3 py-3 sm:px-4 " + surface}>
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                <h3 className="text-sm font-semibold text-slate-950">{phase.title}</h3>
-                <Badge tone={tone}>{label}</Badge>
-              </div>
-              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-slate-600 tabular-nums">
-                <time dateTime={start.toISOString()}>{phaseClock.format(start)}</time>
-                <span>{elapsed(duration)}{live ? " elapsed" : ""}</span>
-              </div>
-              {phase.detail && <PhaseDetail detail={phase.detail} />}
-              {phase.transfer && <TransferProgress value={phase.transfer} title={phase.title}
-                milliseconds={phase.elapsed_ms} active={live} shards={phase.key.endsWith("/shards")} />}
-            </div>
-          </li>;
-        })}
-      </ol>}
+      <PhaseList nodes={phaseTree(phases)} label="Worker phases in start order" />}
   </Card>;
 }
 
@@ -367,7 +420,7 @@ export function WorkerDetails({ id }: { id: string }) {
       </Suspense>
       <div className="grid items-start gap-4 lg:grid-cols-[minmax(0,1.65fr)_minmax(0,1fr)] lg:gap-5">
         <div className="min-w-0 space-y-4">
-          <WorkerTimeline phases={data.phases ?? []} />
+          <WorkerTimeline key={worker.id} phases={data.phases ?? []} />
           <WorkerLog entries={data.entries} expanded={!data.phases?.length} />
         </div>
         <aside aria-label="Worker details" className="min-w-0 space-y-4">

@@ -9,6 +9,7 @@
 - Added **Settings → Worker → Shutdown handoff** for drain time, GPU export time, upload concurrency, and checkpoint staging cache size. New workers default to 25 seconds to drain and 30 seconds to export.
 - Preserve recurrent cache state near the end of prefill, stage cache blocks in RAM when available, and upload newly discovered blocks concurrently while export continues.
 - Check Nebius operation history after a worker shutdown notice and show confirmed spot preemptions in worker history.
+- Expand the GPU checkpoint timeline with cache discovery, group coverage, read and upload progress, manifest assembly, and gateway registration. Worker timelines show only top-level phases until their subphases are expanded.
 
 ## v0.1.1
 

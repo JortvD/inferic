@@ -17,7 +17,7 @@ use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
     CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
-    PendingFrame, Report, WORKER_MESSAGE_LIMIT, WaitKind,
+    PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind, WorkerPhase,
     control::{Outbox, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
@@ -888,6 +888,7 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                             let saved = gpu.is_some();
                             app.metrics.checkpoint_handoff(id, saved);
                             if let Some(gpu) = gpu {
+                                let began = std::time::Instant::now();
                                 let active: Vec<_> = worker
                                     .requests
                                     .lock()
@@ -913,10 +914,26 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                                         .collect::<Vec<_>>()
                                 };
                                 let gpu = Arc::new(gpu);
+                                let count = attached.len();
                                 for request in attached {
                                     deliver(&worker, request, WorkerEvent::CacheSaved(gpu.clone()))
                                         .await;
                                 }
+                                record_spot(app.store.worker_phase(id, WorkerPhase {
+                                    key: "gpu_export/register".into(),
+                                    title: "Register checkpoint for request recovery".into(),
+                                    status: if count == 0 { PhaseStatus::Skipped } else { PhaseStatus::Done },
+                                    elapsed_ms: began.elapsed().as_millis() as u64,
+                                    measured_start_ms: None,
+                                    detail: Some(if count == 0 {
+                                        "No active requests needed the checkpoint.".into()
+                                    } else if count == 1 {
+                                        "The checkpoint is available to one active request.".into()
+                                    } else {
+                                        format!("The checkpoint is available to {count} active requests.")
+                                    }),
+                                    transfer: None,
+                                }));
                             }
                             let _ = events.0.send(SlotEvent::Handoff(saved));
                             return None;

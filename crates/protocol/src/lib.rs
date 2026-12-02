@@ -274,7 +274,9 @@ pub struct WorkerResources {
     pub vram_used_bytes: Option<u64>,
     pub vram_total_bytes: Option<u64>,
     pub output_tokens_per_second: Option<f64>,
+    /// Locally computed prompt tokens. Keep this field for compatibility with older workers.
     pub prefill_tokens_per_second: Option<f64>,
+    pub prompt_tokens_per_second: Option<f64>,
 }
 
 #[derive(Deserialize, Serialize)]

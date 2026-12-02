@@ -2203,6 +2203,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
             vram_total_bytes: Some(128),
             output_tokens_per_second: Some(125.0),
             prefill_tokens_per_second: Some(250.0),
+            prompt_tokens_per_second: Some(400.0),
         },
     );
     tokio::time::advance(Duration::from_millis(1700)).await;
@@ -2230,6 +2231,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points[1]["tokens_per_second"], 2.0);
     assert_eq!(points[1]["output_tokens_per_second"], 125.0);
     assert_eq!(points[1]["prefill_tokens_per_second"], 250.0);
+    assert_eq!(points[1]["prompt_tokens_per_second"], 400.0);
     assert_eq!(points[1]["live_requests"], 1);
     assert_eq!(points[1]["dispatched_requests"], 1);
     assert_eq!(points[1]["queued_requests"], 0);

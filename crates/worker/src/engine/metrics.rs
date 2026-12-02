@@ -53,27 +53,48 @@ fn samples(text: &str) -> impl Iterator<Item = (&str, f64)> {
     })
 }
 
-pub async fn throughput_counters(client: &Client) -> Option<[Option<f64>; 2]> {
+#[derive(Default)]
+pub struct TokenCounters([BTreeMap<String, f64>; 3]);
+
+impl TokenCounters {
+    pub fn rates_since(&self, previous: &Self, seconds: f64) -> [Option<f64>; 3] {
+        std::array::from_fn(|i| {
+            let (new, old) = (&self.0[i], &previous.0[i]);
+            if seconds <= 0.0 || new.is_empty() || new.len() != old.len() {
+                return None;
+            }
+            let delta = new.iter().try_fold(0.0, |sum, (series, &counter)| {
+                let previous = old.get(series)?;
+                (counter >= *previous).then(|| sum + (counter - previous))
+            })?;
+            let rate = delta / seconds;
+            rate.is_finite().then_some(rate)
+        })
+    }
+}
+
+pub async fn throughput_counters(client: &Client) -> Option<TokenCounters> {
     Some(parse_throughput(&scrape(client).await?))
 }
 
-fn parse_throughput(text: &str) -> [Option<f64>; 2] {
-    let mut totals = [None; 2];
-    for (series, value) in samples(text) {
+fn parse_throughput(text: &str) -> TokenCounters {
+    let mut totals = TokenCounters::default();
+    for (series, value) in samples(text).filter(|(_, counter)| *counter >= 0.0) {
         let (metric, labels) = series.split_once('{').unwrap_or((series, ""));
         let index = match metric {
             "generation_tokens_total" => 0,
+            "prompt_tokens_total" => 1,
             "prompt_tokens_by_source_total"
                 if labels
                     .trim_end_matches('}')
                     .split(',')
                     .any(|label| label.trim() == r#"source="local_compute""#) =>
             {
-                1
+                2
             }
             _ => continue,
         };
-        *totals[index].get_or_insert(0.0) += value;
+        totals.0[index].insert(labels.to_owned(), value);
     }
     totals
 }
@@ -83,20 +104,51 @@ mod tests {
     use super::*;
 
     #[test]
-    fn throughput_counts_generated_and_locally_computed_tokens() {
-        let text = r#"
-vllm:generation_tokens_total{engine="0"} 2
-vllm:generation_tokens_total{engine="1"} 3
-vllm:prompt_tokens_total{engine="0"} 200
-vllm:prompt_tokens_by_source_total{engine="0",source="local_compute"} 12
-vllm:prompt_tokens_by_source_total{engine="0",source="local_cache_hit"} 188
-vllm:prompt_tokens_by_source_total{source="local_compute",engine="1"} 5
-vllm:prompt_tokens_by_source_total{engine="1",source="external_kv_transfer"} 29
-"#;
-        assert_eq!(parse_throughput(text), [Some(5.0), Some(17.0)]);
+    fn throughput_distinguishes_total_prefill_from_uncached_local_work() {
+        let sample = |out, prompt, uncached| {
+            parse_throughput(&format!(
+                r#"
+vllm:generation_tokens_total{{engine="0"}} {out}
+vllm:generation_tokens_total{{engine="1"}} 3
+vllm:prompt_tokens_total{{engine="0"}} {prompt}
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_compute"}} {uncached}
+vllm:prompt_tokens_by_source_total{{engine="0",source="local_cache_hit"}} 188
+vllm:prompt_tokens_by_source_total{{source="external_kv_transfer",engine="0"}} 29
+"#
+            ))
+        };
+        let baseline = sample(10, 100, 25);
         assert_eq!(
-            parse_throughput(r#"vllm:generation_tokens_total{engine="0"} 0"#),
-            [Some(0.0), None]
+            sample(20, 200, 45).rates_since(&baseline, 5.0),
+            [Some(2.0), Some(20.0), Some(4.0)]
         );
+        assert_eq!(
+            sample(10, 100, 25).rates_since(&baseline, 5.0),
+            [Some(0.0); 3]
+        );
+        assert_eq!(
+            sample(9, 200, 45).rates_since(&baseline, 5.0),
+            [None, Some(20.0), Some(4.0)]
+        );
+        assert_eq!(
+            parse_throughput(r#"vllm:generation_tokens_total{engine="0"} 20"#)
+                .rates_since(&baseline, 5.0),
+            [None; 3]
+        );
+        assert_eq!(sample(20, 200, 45).rates_since(&baseline, 0.0), [None; 3]);
+    }
+
+    #[test]
+    fn missing_or_invalid_counters_leave_a_gap_without_erasing_other_metrics() {
+        let valid = parse_throughput(
+            "vllm:prompt_tokens_total 50
+vllm:generation_tokens_total 20",
+        );
+        let bad = parse_throughput(
+            "vllm:prompt_tokens_total -1
+vllm:generation_tokens_total 25",
+        );
+        assert_eq!(bad.rates_since(&valid, 5.0), [Some(1.0), None, None]);
+        assert_eq!(valid.rates_since(&bad, 5.0), [None; 3]);
     }
 }

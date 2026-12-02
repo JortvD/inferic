@@ -711,6 +711,7 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                     };
                     match report {
                         Report::EngineRecovering => {
+                            app.metrics.clear_worker_sample(id);
                             worker.online(false);
                             app.ready.send_if_modified(|ready| {
                                 if ready
@@ -940,7 +941,7 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
         reason = reader => reason,
         _ = events.0.closed() => None,
     };
-    app.metrics.worker_disconnected(id);
+    app.metrics.clear_worker_sample(id);
     worker.online(false);
     let benchmarking = app
         .benchmark

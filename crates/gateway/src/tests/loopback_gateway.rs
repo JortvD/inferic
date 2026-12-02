@@ -611,6 +611,7 @@ async fn worker_resources_survive_release_and_gateway_restart() {
                 vram_total_bytes: Some(180 << 30),
                 output_tokens_per_second: Some(51.0),
                 prefill_tokens_per_second: None,
+                prompt_tokens_per_second: None,
             },
         };
         let path = format!("/api/workers/{id}/resources");

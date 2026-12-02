@@ -64,18 +64,18 @@ async fn main() -> Result<()> {
     let (commands, incoming) = mpsc::channel::<Command>(sequences.max(16));
     let (notice, notified) = watch::channel(None);
     let inference = config.mode == WorkerMode::Infer;
-    let (benchmarking, benchmark_state) = watch::channel(false);
+    let (serving, serving_state) = watch::channel(false);
     if inference {
         let reports = reports.clone();
         let client = engine_client()?;
-        tokio::spawn(async move { resources::sample(&reports, client, benchmark_state).await });
+        tokio::spawn(async move { resources::sample(&reports, client, serving_state).await });
     }
     let (attached, mut attachment) = watch::channel(false);
     let runner = async {
         if !inference {
             attachment.wait_for(|connected| *connected).await?;
         }
-        service(&config, &reports, incoming, notified, benchmarking).await
+        service(&config, &reports, incoming, notified, serving).await
     };
     let network = control::run(&config, &commands, &mut outgoing, &notice, &attached);
     tokio::pin!(runner, network);
@@ -103,7 +103,7 @@ async fn service(
     reports: &mpsc::Sender<Report>,
     mut commands: mpsc::Receiver<Command>,
     mut notice: watch::Receiver<Option<Instant>>,
-    benchmarking: watch::Sender<bool>,
+    serving: watch::Sender<bool>,
 ) -> Result<()> {
     let root = Path::new("/var/lib/inferic");
     if config.mode == WorkerMode::Stage {
@@ -168,6 +168,7 @@ async fn service(
             context: config.context,
         })
         .await?;
+    serving.send_replace(true);
     let inference = Inference {
         storage: checkpoint::Storage::new(config, owner, reports.clone())?,
         reports: reports.clone(),
@@ -196,6 +197,7 @@ async fn service(
                 for (_, (task, _)) in tasks.0.drain() {
                     task.abort();
                 }
+                serving.send_replace(false);
                 reports.send(Report::EngineRecovering).await?;
                 let restart = async {
                     engine.verify_weights(reports).await?;
@@ -212,6 +214,7 @@ async fn service(
                 }
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
                 reports.send(Report::Ready { context: config.context }).await?;
+                serving.send_replace(true);
                 reports.send(Report::BenchmarkAvailable).await?;
                 continue;
             },
@@ -226,7 +229,6 @@ async fn service(
             },
             _ = inference.finished.notified(), if outgoing.is_some() => continue,
             Ok(()) = notice.changed(), if outgoing.is_none() => {
-                benchmarking.send_replace(false);
                 outgoing = *notice.borrow_and_update();
                 continue;
             }
@@ -271,7 +273,7 @@ async fn service(
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
             {
                 drop(engine_exit);
-                benchmarking.send_replace(true);
+                serving.send_replace(false);
                 benchmark::service(
                     id,
                     mode,
@@ -287,6 +289,7 @@ async fn service(
                     reports.send(Report::Handoff { gpu: None }).await?;
                     return Ok(());
                 }
+                serving.send_replace(true);
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
             }
             Command::BenchmarkStart { id, .. } => {

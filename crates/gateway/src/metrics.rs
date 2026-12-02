@@ -104,6 +104,7 @@ struct Sample {
     gpu_checkpoint_handoff: Option<Handoff>,
     output_tokens_per_second: Option<f64>,
     prefill_tokens_per_second: Option<f64>,
+    prompt_tokens_per_second: Option<f64>,
     worker_id: Option<Uuid>,
     worker: Option<WorkerResources>,
 }
@@ -168,7 +169,7 @@ impl LiveMetrics {
             .insert(worker, (Instant::now(), sample));
     }
 
-    pub fn worker_disconnected(&self, worker: Uuid) {
+    pub fn clear_worker_sample(&self, worker: Uuid) {
         self.resources.lock().unwrap().remove(&worker);
     }
 
@@ -293,6 +294,7 @@ fn push_snapshot(
         gpu_checkpoint_handoff: checkpoint.handoff,
         output_tokens_per_second: rates.and_then(|sample| sample.output_tokens_per_second),
         prefill_tokens_per_second: rates.and_then(|sample| sample.prefill_tokens_per_second),
+        prompt_tokens_per_second: rates.and_then(|sample| sample.prompt_tokens_per_second),
         worker_id,
         worker,
     });

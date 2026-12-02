@@ -1,3 +1,4 @@
+use crate::engine::metrics::TokenCounters;
 use inferic_protocol::{Report, WorkerResources};
 use std::time::Duration;
 use tokio::{
@@ -9,7 +10,7 @@ use tokio::{
 pub async fn sample(
     reports: &mpsc::Sender<Report>,
     client: reqwest::Client,
-    mut benchmarking: watch::Receiver<bool>,
+    mut serving: watch::Receiver<bool>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -17,16 +18,16 @@ pub async fn sample(
     let mut last_counters = None;
     loop {
         timer.tick().await;
-        if benchmarking.has_changed().unwrap_or(false) {
+        if serving.has_changed().unwrap_or(false) {
             last_counters = None;
         }
-        let benchmarking_now = *benchmarking.borrow_and_update();
+        let serving_now = *serving.borrow_and_update();
         let (cpu, memory, gpu, counters) = tokio::join!(
             tokio::fs::read_to_string("/proc/stat"),
             tokio::fs::read_to_string("/proc/meminfo"),
             gpu(),
             async {
-                if benchmarking_now {
+                if !serving_now {
                     None
                 } else {
                     crate::engine::metrics::throughput_counters(&client)
@@ -48,9 +49,12 @@ pub async fn sample(
             .map_or((None, None, None), |(gpu, used, total)| {
                 (Some(gpu), Some(used), Some(total))
             });
-        let counters = counters.filter(|_| !benchmarking.has_changed().unwrap_or(false));
-        let [output_tokens_per_second, prefill_tokens_per_second] =
-            token_rates(last_counters, counters);
+        let counters = counters.filter(|_| !serving.has_changed().unwrap_or(false));
+        let [
+            output_tokens_per_second,
+            prompt_tokens_per_second,
+            prefill_tokens_per_second,
+        ] = token_rates(last_counters.as_ref(), counters.as_ref());
         last_counters = counters;
         let sample = WorkerResources {
             cpu_percent,
@@ -61,6 +65,7 @@ pub async fn sample(
             vram_total_bytes,
             output_tokens_per_second,
             prefill_tokens_per_second,
+            prompt_tokens_per_second,
         };
         if matches!(
             reports.try_send(Report::Resources { sample }),
@@ -71,22 +76,13 @@ pub async fn sample(
     }
 }
 
-type Counters = (Instant, [Option<f64>; 2]);
+type Counters = (Instant, TokenCounters);
 
-fn token_rates(previous: Option<Counters>, current: Option<Counters>) -> [Option<f64>; 2] {
+fn token_rates(previous: Option<&Counters>, current: Option<&Counters>) -> [Option<f64>; 3] {
     let Some(((before, old), (now, new))) = previous.zip(current) else {
-        return [None; 2];
+        return [None; 3];
     };
-    let seconds = (now - before).as_secs_f64();
-    if seconds == 0.0
-        || new
-            .iter()
-            .zip(old)
-            .any(|(new, old)| new.zip(old).is_some_and(|(new, old)| new < old))
-    {
-        return [None; 2];
-    }
-    std::array::from_fn(|i| new[i].zip(old[i]).map(|(new, old)| (new - old) / seconds))
+    new.rates_since(old, (*now - *before).as_secs_f64())
 }
 
 pub(crate) fn cpu_ticks(text: &str) -> Option<(u64, u64)> {
@@ -181,30 +177,5 @@ mod tests {
             Some((75., 536870912, 1073741824))
         );
         assert_eq!(gpu_values("N/A, 512, 1024"), None);
-    }
-}
-
-#[cfg(test)]
-mod throughput_tests {
-    use super::*;
-
-    #[test]
-    fn rates_preserve_zero_and_break_on_missing_data_and_counter_resets() {
-        let before = Instant::now();
-        let now = before + Duration::from_secs(5);
-        let baseline = Some((before, [Some(10.0), Some(20.0)]));
-        assert_eq!(
-            token_rates(baseline, Some((now, [Some(10.0), Some(45.0)]))),
-            [Some(0.0), Some(5.0)]
-        );
-        assert_eq!(token_rates(baseline, None), [None; 2]);
-        assert_eq!(
-            token_rates(baseline, Some((now, [Some(1.0), Some(2.0)]))),
-            [None; 2]
-        );
-        assert_eq!(
-            token_rates(baseline, Some((now, [Some(15.0), None]))),
-            [Some(1.0), None]
-        );
     }
 }

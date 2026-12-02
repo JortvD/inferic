@@ -317,6 +317,7 @@ fn remember_startup(
             *resources = Some(inferic_protocol::WorkerResources {
                 output_tokens_per_second: None,
                 prefill_tokens_per_second: None,
+                prompt_tokens_per_second: None,
                 ..sample
             })
         }

@@ -130,6 +130,49 @@ fn request() -> Request<Body> {
 }
 
 #[tokio::test]
+async fn responses_translate_codex_effort_for_qwen() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_, mut commands) = worker(&app);
+    let router = public_router(app);
+    for (effort, expected) in [
+        ("minimal", "low"),
+        ("high", "xhigh"),
+        ("max", "xhigh"),
+        ("none", "none"),
+        ("low", "low"),
+        ("medium", "medium"),
+        ("xhigh", "xhigh"),
+    ] {
+        let body = json!({
+            "model": "inferic",
+            "stream": true,
+            "input": "say hello",
+            "reasoning": {"effort": effort, "summary": "auto"}
+        });
+        let (parts, _) = request().into_parts();
+        let response = router
+            .clone()
+            .oneshot(Request::from_parts(parts, Body::from(body.to_string())))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let Command::Infer { request, .. } = receive(&mut commands).await else {
+            panic!("expected inference");
+        };
+        assert_eq!(
+            request.unwrap()["reasoning"],
+            json!({"effort": expected, "summary": "auto"})
+        );
+        drop(response);
+        assert!(matches!(
+            receive(&mut commands).await,
+            Command::Cancel { .. }
+        ));
+    }
+}
+
+#[tokio::test]
 async fn request_retries_same_worker_when_transport_detaches_before_dispatch() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -1456,9 +1499,15 @@ async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
             terminal = Some(event);
         }
     }
+    let terminal = terminal.unwrap();
+    assert_eq!(terminal["type"], "response.failed");
+    assert_eq!(terminal["response"]["status"], "failed");
     assert_eq!(
-        terminal.unwrap()["message"],
-        "Nebius inference made no progress for ten minutes"
+        terminal["response"]["error"],
+        json!({
+            "code": "inferic_inference_failed",
+            "message": "Nebius inference made no progress for ten minutes"
+        })
     );
 }
 
@@ -1831,6 +1880,46 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("Inferic recovery works."));
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "requires the local Codex executable and loopback network access"]
+async fn real_codex_exec_displays_the_worker_rejection() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = public_router(app.clone());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let (mut worker, _events) = LoopbackWorker::attach(&app, address).await;
+    let mut codex = codex_command(&dir, address).await;
+    codex.args([
+        "-c",
+        "model_providers.inferic.stream_max_retries=0",
+        "--",
+        "Reply with OK.",
+    ]);
+    let child = codex.spawn().unwrap();
+    let Command::Infer { id, .. } = worker.receive().await else {
+        panic!("expected Codex request");
+    };
+    let message = "vLLM rejected the request: diagnostic fixture";
+    worker
+        .send(Report::Failed {
+            id: Some(id),
+            message: message.into(),
+            retryable: false,
+            checkpoint: false,
+        })
+        .await;
+    let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains(message), "{stderr}");
     server.abort();
 }
 

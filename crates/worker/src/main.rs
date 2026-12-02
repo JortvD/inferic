@@ -435,6 +435,17 @@ struct EngineInput<'a> {
     prefix: Vec<Chunk>,
 }
 
+#[derive(Debug)]
+struct EngineRejection(String);
+
+impl std::fmt::Display for EngineRejection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for EngineRejection {}
+
 impl Serialize for EngineInput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
         let mut object = serializer.serialize_map(None)?;
@@ -465,8 +476,9 @@ impl Inference {
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
             let checkpoint_failed = error.is::<checkpoint::Failure>();
-            let retryable =
-                !checkpoint_failed && !status.is_some_and(|status| status.is_client_error());
+            let retryable = !checkpoint_failed
+                && !error.is::<EngineRejection>()
+                && !status.is_some_and(|status| status.is_client_error());
             let message = if checkpoint_failed {
                 format!("{error:#}")
             } else {
@@ -826,14 +838,35 @@ async fn generate(
     mut ordinal: u64,
     writer: &mut checkpoint::Writer,
 ) -> Result<(u64, Frame, Option<f64>)> {
-    let mut response = storage::checked(
-        client
-            .post(engine::responses_url())
-            .json(&request)
-            .send()
-            .await?,
-    )
-    .await?;
+    let response = client
+        .post(engine::responses_url())
+        .json(&request)
+        .send()
+        .await?;
+    let status = response.status();
+    if status.is_client_error() {
+        let detail = response
+            .json::<Value>()
+            .await
+            .ok()
+            .and_then(|body| {
+                body["error"]["message"].as_str().map(|message| {
+                    message
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .take(512)
+                        .collect::<String>()
+                })
+            })
+            .filter(|message| !message.trim().is_empty());
+        let message = format!("vLLM returned HTTP {status}");
+        return Err(EngineRejection(match detail {
+            Some(detail) => format!("{message}: {detail}"),
+            None => message,
+        })
+        .into());
+    }
+    let mut response = storage::checked(response).await?;
     let mut decoder = SseDecoder::default();
     let mut decoded = Vec::new();
     let mut events = Vec::new();

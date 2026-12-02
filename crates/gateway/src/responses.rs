@@ -189,6 +189,14 @@ fn admit(
         return Err(error);
     }
     request["store"] = json!(false);
+    if let Some(effort) = request.pointer_mut("/reasoning/effort") {
+        // Qwen accepts low, medium, and xhigh when thinking is enabled.
+        match effort.as_str() {
+            Some("minimal") => *effort = json!("low"),
+            Some("high" | "max") => *effort = json!("xhigh"),
+            _ => {}
+        }
+    }
     let has_ready_worker = app.ready.borrow().is_some();
     if app.demand.load(Ordering::Acquire) == 0
         && !has_ready_worker
@@ -467,7 +475,14 @@ async fn run(
         Err(_) => "Failed",
     };
     if let Err(message) = result {
-        let error = json!({"type":"error","code":"inferic_inference_failed","message":message});
+        let error = json!({
+            "type": "response.failed",
+            "response": {
+                "id": response_id(id),
+                "status": "failed",
+                "error": { "code": "inferic_inference_failed", "message": message }
+            }
+        });
         if let Ok(Some(queued)) =
             tokio::time::timeout(Duration::from_secs(2), send(&output, &error)).await
         {

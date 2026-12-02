@@ -4,7 +4,7 @@ Use the normal operator install form and the Codex profile supplied with the rep
 
 ## Connectivity
 
-- Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. Confirm that the local dashboard redirects unauthenticated visitors to sign-in and that `/api/status` returns 200 after signing in. The public dashboard should be unavailable by default. If you enable it, repeat the sign-in check over HTTPS.
+- Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. Confirm that signed-out visitors see the homepage at `/` and that a protected page such as `/requests` redirects to sign-in and returns there after login. Confirm that `/api/status` returns 200 after signing in as an admin. The public dashboard should be unavailable by default. If you enable it, repeat the homepage and sign-in checks over HTTPS.
 - Confirm setup prepares the private checkpoint bucket. On the first inference request, confirm the GPU worker connects through the public hostname and progresses through model download and verification.
 - Run a Codex text prompt and an inline PNG prompt through the named tunnel. Ask Codex to read a local file and apply a small change. Confirm the edit happens once and the result is included in the next inference request. Use `/compact` from an interactive Codex session and confirm the session can continue.
 - During a controlled worker outage, confirm that SSE heartbeat comments reach the client every ten seconds and the original stream stays open.

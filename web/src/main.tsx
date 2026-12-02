@@ -1,12 +1,13 @@
 import { lazy, Suspense, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { apiFetch, errorMessage, post } from "./api";
-import { Dashboard } from "./dashboard";
 import { loginUrl, SignIn, type Session } from "./sign-in";
 import { Button, container, muted, Notice, Page } from "./ui";
 import { followDashboardLink, navigate, scrollToLocation, useLocation } from "./navigation";
 import "./style.css";
 
+const Home = lazy(() => import("./home"));
+const Dashboard = lazy(() => import("./dashboard").then(module => ({ default: module.Dashboard })));
 const WorkerDetails = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerDetails })));
 const WorkerHistory = lazy(() => import("./worker-history").then(module => ({ default: module.WorkerHistory })));
 const ApiKeys = lazy(() => import("./api-keys").then(module => ({ default: module.ApiKeys })));
@@ -53,7 +54,7 @@ function App() {
   if (legacy) return <LegacyRedirect target={legacy} />;
   if (pathname === "/signup") return <SignIn signup />;
   if (pathname === "/login") return <SignIn />;
-  return <SignedInApp pathname={pathname} />;
+  return <SessionApp pathname={pathname} />;
 }
 
 function LegacyRedirect({ target }: { target: string }) {
@@ -61,32 +62,38 @@ function LegacyRedirect({ target }: { target: string }) {
   return null;
 }
 
-function SignedInApp({ pathname }: { pathname: string }) {
-  const [session, setSession] = useState<Session | null>(null);
+function SessionApp({ pathname }: { pathname: string }) {
+  const [session, setSession] = useState<Session | null>();
   const [error, setError] = useState("");
-  const [signingOut, setSigningOut] = useState(false);
-  const [hideIneligible, setHideIneligible] = useState(false);
+  const [retry, setRetry] = useState(0);
 
   useEffect(() => {
-    const controller = new AbortController();
-    let pending = false;
-    function expired() { window.location.replace(loginUrl()); }
+    let pending: AbortController | undefined;
+    function expired() {
+      pending?.abort();
+      pending = undefined;
+      setSession(null);
+      setError("");
+    }
+
     async function refresh() {
       if (pending) return;
-      pending = true;
+      const request = new AbortController();
+      pending = request;
       try {
-        const response = await apiFetch("/api/auth/session", { signal: controller.signal });
+        const response = await apiFetch("/api/auth/session", { signal: request.signal });
+        if (request.signal.aborted) return;
         if (response.status === 401) { expired(); return; }
         if (!response.ok) throw new Error(`Could not check your session (HTTP ${response.status}).`);
         const user: Session = await response.json();
-        if (!controller.signal.aborted) {
+        if (!request.signal.aborted) {
           setSession(user);
           setError("");
         }
       } catch (error) {
-        if (!controller.signal.aborted) setError(errorMessage(error));
+        if (!request.signal.aborted) setError(errorMessage(error));
       } finally {
-        pending = false;
+        if (pending === request) pending = undefined;
       }
     }
     void refresh();
@@ -94,14 +101,36 @@ function SignedInApp({ pathname }: { pathname: string }) {
     window.addEventListener("focus", refresh);
     window.addEventListener("inferic-session-expired", expired);
     return () => {
-      controller.abort();
+      pending?.abort();
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
       window.removeEventListener("inferic-session-expired", expired);
     };
-  }, []);
+  }, [retry]);
 
-  if (!session) return <Page>{error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Checking your session…</p>}</Page>;
+  useEffect(() => {
+    if (session === null && pathname !== "/") window.location.replace(loginUrl());
+  }, [pathname, session]);
+
+  if (session) return <SignedInApp pathname={pathname} session={session} sessionError={error} />;
+  if (session === null && pathname === "/") {
+    return <Suspense fallback={<Page><p className={muted}>Loading Inferic…</p></Page>}><Home /></Suspense>;
+  }
+  if (error) return <Page>
+    <Notice tone="error">{error}</Notice>
+    <Button onClick={() => { setError(""); setRetry(retry + 1); }}>Retry</Button>
+  </Page>;
+  return <Page><p className={muted} role="status">{session === null ? "Opening sign in…" : "Checking your session…"}</p></Page>;
+}
+
+function SignedInApp({ pathname, session, sessionError }: {
+  pathname: string;
+  session: Session;
+  sessionError: string;
+}) {
+  const [logoutError, setLogoutError] = useState("");
+  const [signingOut, setSigningOut] = useState(false);
+  const [hideIneligible, setHideIneligible] = useState(false);
 
   const admin = session.role === "admin";
   const workerId = /^\/workers\/([^/]+)$/.exec(pathname)?.[1];
@@ -126,18 +155,19 @@ function SignedInApp({ pathname }: { pathname: string }) {
           <span className="max-w-24 truncate text-sm text-slate-600 sm:max-w-48" title={session.username}>{session.username}</span>
           <Button variant="plain" disabled={signingOut} onClick={async () => {
             setSigningOut(true);
+            setLogoutError("");
             try {
               await post("/api/auth/logout", {});
-              window.location.replace("/login");
+              window.location.replace("/");
             } catch (error) {
-              if ((await apiFetch("/api/auth/session").catch(() => null))?.status === 401) window.location.replace("/login");
-              else { setError(errorMessage(error)); setSigningOut(false); }
+              if ((await apiFetch("/api/auth/session").catch(() => null))?.status === 401) window.location.replace("/");
+              else { setLogoutError(errorMessage(error)); setSigningOut(false); }
             }
           }}>Sign out</Button>
         </div>
       </div>
     </header>
-    {error && <div className={container + " pt-4"}><Notice tone="error">{error}</Notice></div>}
+    {(logoutError || sessionError) && <div className={container + " pt-4"}><Notice tone="error">{logoutError || sessionError}</Notice></div>}
     <Suspense fallback={<main className={container + " py-8"}>Loading…</main>}>
       {!canAccess ? <Page><Notice tone="warning">Administrator access is required.</Notice></Page> :
         activeNav === "/settings" ? <Settings benchmarkId={benchmarkId} /> :

@@ -4,7 +4,7 @@ Run Codex against Qwen3.8-27B-FP8 on Nebius spot GPUs. Inferic runs the gateway 
 
 ## Quick start
 
-If someone already runs Inferic for you, sign in to their dashboard and skip to [Run Codex](#4-run-codex).
+If someone already runs Inferic for you, open their Inferic URL, select **Sign in**, and skip to [Run Codex](#4-run-codex).
 
 ### 1. Create your gateway configuration
 
@@ -30,7 +30,7 @@ docker compose up --build -d gateway
 
 Route the public HTTPS URL in `INFERIC_ORIGIN` to the gateway at `http://127.0.0.1:8780`. Preserve the request host and path, allow WebSocket upgrades for `/worker/*`, and disable response buffering and caching for `/v1/*` and `/worker/*`. Route all paths if you enable the public dashboard.
 
-Open [the local dashboard](http://127.0.0.1:8781) and sign in as **inferic**. Use the value of `INFERIC_DASHBOARD_KEY` in `.env` as the password.
+Open [the local Inferic homepage](http://127.0.0.1:8781), select **Sign in**, and sign in as **inferic**. Use the value of `INFERIC_DASHBOARD_KEY` in `.env` as the password.
 
 ### 3. Connect Nebius
 

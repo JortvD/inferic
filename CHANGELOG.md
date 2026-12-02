@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added a public homepage for signed-out visitors with an interactive explanation of spot GPUs and request recovery and a link to sign in.
 - The live dashboard now shows first model token latency at p50, p95, and p99, combines live and queued requests, and charts vLLM KV cache utilization. Chart headlines summarize the selected time window.
 - Added **Settings → Inference** for the context window and Codex auto-compaction. Automatic KV cache sizing defaults to a 262,144-token window and compaction at 229,376 tokens.
 

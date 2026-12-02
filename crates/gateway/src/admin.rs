@@ -133,6 +133,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/schedule", post(save_warm_schedule))
         .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/handoff", post(save_handoff))
+        .route("/api/worker/startup-warm", post(save_startup_warm))
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
@@ -362,6 +363,7 @@ async fn stop_worker(
     headers: HeaderMap,
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
+    let _admission = app.benchmark.lock().unwrap();
     let active = app.slot.lock().unwrap();
     let slot = active
         .as_ref()
@@ -376,6 +378,8 @@ async fn stop_worker(
                 "That worker is already shutting down.",
             )
         })?;
+    app.startup_warm.lock().unwrap().take();
+    app.wake.notify_one();
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -471,6 +475,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "paused": paused,
         "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
+        "startup_warm_timeout_seconds": *app.startup_warm_secs.lock().unwrap(),
         "allocation_timeout_seconds": *app.allocation_timeout_secs.lock().unwrap(),
         "handoff": *app.handoff.lock().unwrap(),
         "capacity": capacity,
@@ -980,6 +985,9 @@ async fn pause(
         let persist_pause = value.paused && !value.resume_on_restart;
         app.store.put("paused", &persist_pause).map_err(internal)?;
         app.paused.store(value.paused, Ordering::Release);
+        if value.paused {
+            app.startup_warm.lock().unwrap().take();
+        }
         app.demand.load(Ordering::Relaxed)
     };
     tracing::info!(
@@ -1014,6 +1022,34 @@ async fn settings(
         .put("idle_secs", &value.idle_seconds)
         .map_err(internal)?;
     *app.idle_secs.lock().unwrap() = value.idle_seconds;
+    app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StartupWarmTimeout {
+    startup_warm_timeout_seconds: u64,
+}
+
+async fn save_startup_warm(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(input): Json<StartupWarmTimeout>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let seconds = input.startup_warm_timeout_seconds;
+    if !(1..=3600).contains(&seconds) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "startup warm timeout must be 1 to 3600 seconds",
+        ));
+    }
+    let mut timeout = app.startup_warm_secs.lock().unwrap();
+    app.store
+        .put(crate::startup_warm::SETTING, &seconds)
+        .map_err(internal)?;
+    *timeout = seconds;
     app.wake.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }

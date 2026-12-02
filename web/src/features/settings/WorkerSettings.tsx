@@ -39,6 +39,27 @@ export default function WorkerSettings() {
           </Field>
         </SettingsForm>
         <SettingsForm
+          id="startup-warm-timeout"
+          title="Startup warm timeout"
+          endpoint="/api/worker/startup-warm"
+          version={String(status.startup_warm_timeout_seconds)}
+          refresh={refresh}
+          description="How long a worker warmed by Codex waits for its first request after becoming ready."
+          payload={(values) => ({ startup_warm_timeout_seconds: Number(values.get("warm")) })}
+        >
+          <Field label="Startup warm timeout (seconds)">
+            <Input
+              type="number"
+              name="warm"
+              min={1}
+              max={3600}
+              step={1}
+              defaultValue={status.startup_warm_timeout_seconds}
+              required
+            />
+          </Field>
+        </SettingsForm>
+        <SettingsForm
           id="allocation-timeout"
           title="Allocation timeout"
           endpoint="/api/worker/allocation-timeout"

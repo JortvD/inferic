@@ -15,6 +15,7 @@ mod request_timing;
 mod responses;
 mod runtime;
 mod serving;
+mod startup_warm;
 mod store;
 mod warm_schedule;
 mod webhooks;
@@ -80,6 +81,9 @@ async fn main() -> Result<()> {
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(900);
+    let startup_warm_secs = store
+        .get(startup_warm::SETTING)?
+        .unwrap_or(startup_warm::DEFAULT_SECONDS);
     let allocation_timeout_secs = store
         .get(runtime::ALLOCATION_TIMEOUT_SETTING)?
         .unwrap_or(runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS);
@@ -120,6 +124,8 @@ async fn main() -> Result<()> {
         checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
+        startup_warm_secs: Mutex::new(startup_warm_secs),
+        startup_warm: Mutex::default(),
         allocation_timeout_secs: Mutex::new(allocation_timeout_secs),
         handoff: Mutex::new(handoff),
         warm_schedule: Mutex::new(warm_schedule),

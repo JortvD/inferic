@@ -10,6 +10,9 @@ use tokio::sync::watch;
 
 pub(crate) fn evaluate(app: &App, limits: Option<Limits>) -> anyhow::Result<Status> {
     let status = app.store.evaluate_budget(Timestamp::now(), limits)?;
+    if status.blocked {
+        app.startup_warm.lock().unwrap().take();
+    }
     if app.budget.send_if_modified(|gate| {
         if *gate == status.gate {
             return false;

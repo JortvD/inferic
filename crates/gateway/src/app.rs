@@ -45,6 +45,8 @@ pub(crate) struct App {
     pub(crate) checkpoints_ready: AtomicBool,
     pub(crate) staging_requested: AtomicBool,
     pub(crate) idle_secs: Mutex<u64>,
+    pub(crate) startup_warm_secs: Mutex<u64>,
+    pub(crate) startup_warm: Mutex<Option<crate::startup_warm::Warm>>,
     pub(crate) allocation_timeout_secs: Mutex<u64>,
     pub(crate) handoff: Mutex<HandoffSettings>,
     pub(crate) warm_schedule: Mutex<crate::warm_schedule::Schedule>,
@@ -69,7 +71,22 @@ impl App {
 
     pub(crate) fn needs_worker(&self) -> bool {
         let budget_blocked = self.budget.borrow().blocked();
-        !budget_blocked && (self.demand.load(Ordering::Acquire) > 0 || self.scheduled_worker())
+        !budget_blocked
+            && (self.demand.load(Ordering::Acquire) > 0
+                || self.scheduled_worker()
+                || (!self.paused.load(Ordering::Acquire) && self.startup_warm_active()))
+    }
+
+    pub(crate) fn startup_warm_active(&self) -> bool {
+        self.startup_warm_deadline()
+            .is_some_and(|deadline| deadline > tokio::time::Instant::now())
+    }
+
+    pub(crate) fn startup_warm_deadline(&self) -> Option<tokio::time::Instant> {
+        self.startup_warm
+            .lock()
+            .unwrap()
+            .map(|warm| warm.deadline(*self.startup_warm_secs.lock().unwrap()))
     }
 
     pub(crate) fn current_worker_id(&self) -> Option<Uuid> {

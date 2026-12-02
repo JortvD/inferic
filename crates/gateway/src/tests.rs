@@ -33,7 +33,7 @@ use uuid::Uuid;
 mod chat_completions;
 mod loopback_gateway;
 
-const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+pub(super) const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CONTEXT_REJECTION: &str = concat!(
     "vLLM returned HTTP 400 Bad Request: This model's maximum context length is 65536 tokens. ",
     "However, your prompt contains at least 65537 input tokens, which exceeds this limit ",
@@ -113,6 +113,8 @@ fn app_with_store(store: store::Store) -> Shared {
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(900),
+        startup_warm_secs: Mutex::new(crate::startup_warm::DEFAULT_SECONDS),
+        startup_warm: Mutex::default(),
         allocation_timeout_secs: Mutex::new(crate::runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS),
         handoff: Mutex::default(),
         warm_schedule: Mutex::new(

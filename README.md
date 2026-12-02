@@ -82,6 +82,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 25 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. Drain and export can total up to 55 seconds. |
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
+| Change how long a worker warmed by Codex waits for its first prompt | **Settings → Worker → Startup warm timeout**. Defaults to five minutes after readiness. |
 | Set price and placement rules | **Settings → GPU placement** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
@@ -116,6 +117,8 @@ The gateway sends an HTTPS POST with a JSON body containing `version` (currently
 Delivery runs concurrently across destinations with a five-second timeout per attempt. Connection errors, timeouts, HTTP 408, 429, and 5xx retry for up to 24 hours with backoff and applicable `Retry-After` headers. The gateway supports 32 destinations and queues up to 128 events per destination. Delivery status appears in Settings and queue overflow or expiry appears in gateway diagnostics.
 
 ## Persistent Codex profile
+
+The dashboard’s copied Codex command calls `POST /v1/warm` with its API key using `curl` in the background. Codex opens immediately and can send a prompt while the worker is still starting. Once the first prompt is accepted, the standard idle timeout applies.
 
 For repeated use or `codex exec`, copy [`inferic.config.toml`](deploy/inferic.config.toml) and [`inferic.models.json`](deploy/inferic.models.json) into your Codex configuration directory, normally `~/.codex`. In the profile, set `model_catalog_json` to the catalog’s absolute path and `base_url` to the inference URL from your dashboard.
 

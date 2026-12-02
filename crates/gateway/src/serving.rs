@@ -196,9 +196,11 @@ fn admit(
         && !has_ready_worker
         && app.current_worker_id().is_none()
         && !app.scheduled_worker()
+        && !app.startup_warm_active()
     {
         reservation.cold_start_request = Some(id);
     }
+    app.startup_warm.lock().unwrap().take();
     let demand = Demand::new(app.clone(), id, permit, policy, api);
     drop(reservation);
     let admitted = Instant::now();

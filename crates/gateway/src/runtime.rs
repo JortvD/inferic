@@ -413,7 +413,7 @@ async fn open_slot(
         return Ok(None);
     }
     let scheduled = app.scheduled_worker();
-    if !is_current(&installed, cloud) || (app.demand.load(Ordering::Acquire) == 0 && !scheduled) {
+    if !is_current(&installed, cloud) || !app.needs_worker() {
         return Ok(None);
     }
     let capacity = app.capacity.lock().unwrap().worker;
@@ -433,7 +433,7 @@ async fn open_slot(
         *app.handoff.lock().unwrap(),
         bootstrap,
     )?;
-    let trigger = if scheduled {
+    let trigger = if scheduled || app.startup_warm_active() {
         None
     } else {
         reservation.cold_start_request
@@ -839,6 +839,16 @@ async fn run_gpu(
                     if !boot_completed && Instant::now() >= boot_deadline {
                         return Err(anyhow!("worker did not become ready"));
                     }
+                    let _admission = app.benchmark.lock().unwrap();
+                    {
+                        let mut warm = app.startup_warm.lock().unwrap();
+                        if let Some(starting @ crate::startup_warm::Warm::Starting(_)) = *warm {
+                            if starting.deadline(0) <= Instant::now() && !app.scheduled_worker() {
+                                return Ok("Startup warm request expired before the worker became ready");
+                            }
+                            *warm = Some(crate::startup_warm::Warm::Ready(Instant::now()));
+                        }
+                    }
                     allocated = true;
                     boot_completed = true;
                     reconnect_deadline = None;
@@ -968,6 +978,9 @@ async fn run_gpu(
             if demand > 0 || reservation.current.is_some() || app.scheduled_worker() {
                 *since = Instant::now();
                 None
+            } else if let Some(deadline) = app.startup_warm_deadline() {
+                idle_deadline = Some(deadline);
+                (Instant::now() >= deadline).then_some("Worker reached the startup warm timeout")
             } else {
                 let last_active = reservation
                     .idle_since
@@ -976,6 +989,13 @@ async fn run_gpu(
                 idle_deadline = Some(last_active + limit);
                 (last_active.elapsed() >= limit).then_some("Worker reached the idle timeout")
             }
+        } else if demand == 0
+            && !app.scheduled_worker()
+            && app
+                .startup_warm_deadline()
+                .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            Some("Startup warm request expired before the worker became ready")
         } else {
             None
         };
@@ -1422,11 +1442,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) async fn open_loopback_launch(
-        app: &Shared,
-        offer: &Offer,
-        reports: mpsc::UnboundedSender<SlotEvent>,
-    ) -> SlotRecord {
+    fn loopback_installation(offer: &Offer) -> Arc<installer::Installation> {
         let provider = Arc::new(OfferScan {
             placement: inferic_provider::Placement {
                 offer: offer.clone(),
@@ -1445,11 +1461,19 @@ pub(crate) mod tests {
             )
             .unwrap(),
         );
-        let cloud = Arc::new(installer::Installation {
+        Arc::new(installer::Installation {
             provider,
             artifacts,
             bucket_project: "fixture".into(),
-        });
+        })
+    }
+
+    pub(crate) async fn open_loopback_launch(
+        app: &Shared,
+        offer: &Offer,
+        reports: mpsc::UnboundedSender<SlotEvent>,
+    ) -> SlotRecord {
+        let cloud = loopback_installation(offer);
         *app.installed.lock().await = Some(cloud.clone());
         // The socket fixture exercises launch bookkeeping without uploading bootstrap artifacts.
         let manifest = app.manifest.lock().unwrap().take();
@@ -1666,6 +1690,92 @@ pub(crate) mod tests {
         assert!(!app.paused.load(Ordering::Acquire));
         let (frames, _receiver) = mpsc::unbounded_channel();
         assert!(!worker.register(Uuid::new_v4(), frames));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn authenticated_startup_warm_coalesces_and_expires_after_readiness() {
+        use axum::{
+            body::Body,
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let mut request = instance_request();
+        let offer = Offer {
+            project_id: request.launch.project_id.clone(),
+            region: "loopback".into(),
+            platform: "fixture".into(),
+            preset: "fixture".into(),
+            gpu: "fixture".into(),
+            count: 1,
+            vram_gb_per_gpu: 141,
+            gpu_hour_microusd: 3_600_000,
+        };
+        let router = crate::http::public_router(app.clone());
+        let unauthenticated = Request::post("/v1/warm").body(Body::empty()).unwrap();
+        assert_eq!(
+            router
+                .clone()
+                .oneshot(unauthenticated)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let warm = || {
+            Request::post("/v1/warm")
+                .header("authorization", format!("Bearer {}", crate::tests::TOKEN))
+                .body(Body::empty())
+                .unwrap()
+        };
+        assert_eq!(
+            router.clone().oneshot(warm()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        *app.installed.lock().await = Some(loopback_installation(&offer));
+        assert_eq!(
+            router.clone().oneshot(warm()).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert!(app.needs_worker());
+        let first = app.startup_warm_deadline().unwrap();
+        tokio::time::advance(Duration::from_secs(30)).await;
+        assert_eq!(
+            router.oneshot(warm()).await.unwrap().status(),
+            StatusCode::ACCEPTED
+        );
+        assert_eq!(app.startup_warm_deadline(), Some(first));
+
+        *app.startup_warm_secs.lock().unwrap() = 35;
+        request.id = Uuid::new_v4();
+        let project = SlowProvider::default();
+        let (reports, mut events) = mpsc::unbounded_channel();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(request.id, commands));
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(90), &mut run)
+                .await
+                .is_err()
+        );
+        reports.send(SlotEvent::Connected(worker)).unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(34), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .unwrap()
+                .unwrap(),
+            "Worker reached the startup warm timeout"
+        );
+        assert!(!app.needs_worker());
     }
 
     #[tokio::test(start_paused = true)]

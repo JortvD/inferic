@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Warm a GPU in the background when the generated Codex command starts. Workers warmed this way wait five minutes after readiness for a first request by default.
+
 - Set daily and monthly UTC spending limits for managed GPU time. Inferic blocks new inference at either limit, lets active requests finish, and releases its workers before accepting requests again.
 - Configure multiple signed HTTPS webhooks with independent subscriptions to spending, worker lifecycle, checkpoint, and inference health events. Deliveries retry in the background and survive gateway restarts.
 

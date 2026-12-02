@@ -83,6 +83,7 @@ export interface GatewayStatus {
   paused: boolean;
   requests: number;
   idle_seconds: number;
+  startup_warm_timeout_seconds: number;
   allocation_timeout_seconds: number;
   handoff: HandoffSettings;
   inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };

@@ -13,6 +13,7 @@ pub(crate) type ApiError = (StatusCode, Json<Value>);
 pub(crate) fn public_router(app: Shared) -> Router {
     Router::new()
         .route("/v1/models", get(responses::models))
+        .route("/v1/warm", post(crate::startup_warm::request))
         .route("/v1/chat/completions", post(chat::completions))
         .route("/v1/responses", post(responses::responses))
         .route("/v1/responses/{id}/events", get(responses::resume))

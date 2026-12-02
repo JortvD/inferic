@@ -99,6 +99,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/keys", get(api_keys).post(create_api_key))
         .route("/api/keys/{id}", post(edit_api_key))
         .route("/api/keys/codex", post(create_codex_api_key))
+        .route("/api/keys/revoke-batch", post(revoke_api_keys))
         .route("/api/keys/{id}/revoke", post(revoke_api_key))
         .route("/api/requests", get(request_history))
         .route("/api/costs", get(costs))
@@ -122,6 +123,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/worker/spot-penalty", post(save_spot_penalty))
         .route("/api/workers", get(workers))
+        .route("/api/workers/history", get(filtered_workers))
         .route("/api/workers/{id}", get(worker_history))
         .route("/api/workers/{id}/stop", post(stop_worker))
         .route("/api/workers/{id}/resources", get(worker_resources))
@@ -242,9 +244,9 @@ struct WorkerHistoryQuery {
 }
 
 #[derive(Serialize)]
-struct WorkerListing {
+struct WorkerListing<T> {
     #[serde(flatten)]
-    page: store::WorkerPage,
+    page: T,
     placement_notes: Vec<String>,
     current_worker: Option<store::WorkerRecord>,
 }
@@ -252,13 +254,77 @@ struct WorkerListing {
 async fn workers(
     State(app): State<Shared>,
     Query(query): Query<WorkerHistoryQuery>,
-) -> Result<Json<WorkerListing>, ApiError> {
+) -> Result<Json<WorkerListing<store::WorkerPage>>, ApiError> {
     let page = app.store.workers(query.before).map_err(internal)?;
     let placement_notes = if query.before.is_none() {
         app.status.lock().unwrap().attempts.clone()
     } else {
         Vec::new()
     };
+    Ok(Json(WorkerListing {
+        page,
+        placement_notes,
+        current_worker: current_worker(&app)?,
+    }))
+}
+
+#[derive(Deserialize)]
+struct WorkerPageQuery {
+    before: Option<i64>,
+    snapshot: Option<i64>,
+    page: Option<u32>,
+    page_size: Option<u32>,
+    status: Option<String>,
+    gpu: Option<String>,
+    region: Option<String>,
+    preempted: Option<bool>,
+    started_from: Option<String>,
+    started_to: Option<String>,
+}
+
+async fn filtered_workers(
+    State(app): State<Shared>,
+    Query(query): Query<WorkerPageQuery>,
+) -> Result<Json<WorkerListing<store::WorkerHistoryPage>>, ApiError> {
+    let page_size = query.page_size.unwrap_or(25);
+    if !(1..=MAX_PAGE_SIZE).contains(&page_size) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Choose between 1 and 100 workers per page.",
+        ));
+    }
+    if query.status.as_deref().is_some_and(|state| {
+        !matches!(
+            state,
+            "allocating" | "booting" | "ready" | "draining" | "releasing" | "released" | "failed"
+        )
+    }) {
+        return Err(api_error(StatusCode::BAD_REQUEST, "Invalid worker status."));
+    }
+    let (started_from, started_until) =
+        date_range(query.started_from.as_deref(), query.started_to.as_deref())?;
+    let filters = store::WorkerFilters {
+        state: query.status,
+        gpu: query.gpu,
+        region: query.region,
+        preempted: query.preempted,
+        started_from,
+        started_until,
+    };
+    let store_app = app.clone();
+    let page = tokio::task::spawn_blocking(move || {
+        store_app.store.find_workers(
+            query.page.unwrap_or(1),
+            page_size,
+            query.snapshot,
+            query.before,
+            filters,
+        )
+    })
+    .await
+    .map_err(|error| internal(error.into()))?
+    .map_err(internal)?;
+    let placement_notes = app.status.lock().unwrap().attempts.clone();
     Ok(Json(WorkerListing {
         page,
         placement_notes,
@@ -554,6 +620,40 @@ async fn revoke_api_key(
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RevokeKeys {
+    ids: Vec<Uuid>,
+}
+
+async fn revoke_api_keys(
+    State(app): State<Shared>,
+    Extension(principal): Extension<Principal>,
+    headers: HeaderMap,
+    Json(batch): Json<RevokeKeys>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    if batch.ids.is_empty() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Select at least one API key.",
+        ));
+    }
+    let revoked = tokio::task::spawn_blocking(move || {
+        app.store.revoke_api_keys(&batch.ids, principal.owner())
+    })
+    .await
+    .map_err(|error| internal(error.into()))?
+    .map_err(internal)?;
+    if !revoked {
+        return Err(api_error(
+            StatusCode::NOT_FOUND,
+            "One or more API keys were not found.",
+        ));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
 struct RequestQuery {
     response_id: Option<String>,
     page: Option<u32>,
@@ -587,6 +687,21 @@ fn request_date(value: Option<&str>) -> Result<Option<i64>, ApiError> {
         .transpose()
 }
 
+fn date_range(
+    from: Option<&str>,
+    to: Option<&str>,
+) -> Result<(Option<i64>, Option<i64>), ApiError> {
+    let from = request_date(from)?;
+    let to = request_date(to)?;
+    if from.zip(to).is_some_and(|(from, to)| from > to) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "The end date must be on or after the start date.",
+        ));
+    }
+    Ok((from, to.map(|date| date + 86_400)))
+}
+
 async fn request_history(
     State(app): State<Shared>,
     Extension(principal): Extension<Principal>,
@@ -606,17 +721,8 @@ async fn request_history(
                 .ok_or_else(|| api_error(StatusCode::BAD_REQUEST, "Invalid response ID."))
         })
         .transpose()?;
-    let started_from = request_date(query.started_from.as_deref())?;
-    let started_to = request_date(query.started_to.as_deref())?;
-    if started_from
-        .zip(started_to)
-        .is_some_and(|(from, to)| from > to)
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "The end date must be on or after the start date.",
-        ));
-    }
+    let (started_from, started_until) =
+        date_range(query.started_from.as_deref(), query.started_to.as_deref())?;
     if query.min_attempts == Some(0) {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
@@ -633,7 +739,7 @@ async fn request_history(
     let filters = Filters {
         id,
         started_from,
-        started_until: started_to.map(|date| date + 86_400),
+        started_until,
         status: query.status,
         key: query.key,
         recovered: query.recovered,

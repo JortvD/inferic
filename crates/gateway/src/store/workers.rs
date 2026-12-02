@@ -3,7 +3,7 @@ use crate::worker::SlotRecord;
 use anyhow::Result;
 use inferic_protocol::{PhaseStatus, WorkerPhase};
 use inferic_provider::Offer;
-use rusqlite::{OptionalExtension, Row, Transaction, params};
+use rusqlite::{OptionalExtension, Row, Transaction, named_params, params};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -18,7 +18,7 @@ type CleanupEntry = (SlotRecord, bool, Option<String>, u64);
 const PAGE_SIZE: usize = 20;
 const FIELDS: &str =
     "id, offer, model, revision, state, started_at, ready_ms, ended_at, instance_id, outcome,
-     EXISTS(SELECT 1 FROM spot_worker_entries WHERE worker_id=spot_workers.id AND level='preemption')";
+     EXISTS(SELECT 1 FROM spot_worker_entries WHERE worker_id=spot_workers.id AND level='preemption') AS spot_preempted";
 
 #[derive(Serialize)]
 pub struct WorkerRecord {
@@ -39,6 +39,31 @@ pub struct WorkerRecord {
 pub struct WorkerPage {
     workers: Vec<WorkerRecord>,
     next_before: Option<i64>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct WorkerHistoryPage {
+    workers: Vec<WorkerRecord>,
+    total: u32,
+    page: u32,
+    snapshot: i64,
+    gpus: Vec<WorkerGpu>,
+    regions: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct WorkerGpu {
+    platform: String,
+    name: String,
+}
+
+pub(crate) struct WorkerFilters {
+    pub state: Option<String>,
+    pub gpu: Option<String>,
+    pub region: Option<String>,
+    pub preempted: Option<bool>,
+    pub started_from: Option<i64>,
+    pub started_until: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -524,6 +549,72 @@ impl Store {
         Ok(WorkerPage {
             workers,
             next_before: None,
+        })
+    }
+
+    pub(crate) fn find_workers(
+        &self,
+        page: u32,
+        page_size: u32,
+        snapshot: Option<i64>,
+        before: Option<i64>,
+        filters: WorkerFilters,
+    ) -> Result<WorkerHistoryPage> {
+        let db = self.0.lock().unwrap();
+        let newest = db.query_row(
+            "SELECT coalesce(max(sequence), 0) FROM spot_workers",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?;
+        let snapshot = snapshot.unwrap_or(newest).clamp(0, newest);
+        let matching = format!(
+            "SELECT * FROM (
+                SELECT {FIELDS}, sequence FROM spot_workers
+                WHERE sequence <= :snapshot AND (:before IS NULL OR sequence < :before)
+                  AND (:state IS NULL OR state = :state)
+                  AND (:gpu IS NULL OR json_extract(offer, '$.platform') = :gpu)
+                  AND (:region IS NULL OR json_extract(offer, '$.region') = :region)
+                  AND (:started_from IS NULL OR started_at >= :started_from)
+                  AND (:started_until IS NULL OR started_at < :started_until)
+            ) WHERE (:preempted IS NULL OR spot_preempted = :preempted)"
+        );
+        let bindings = named_params! {
+            ":snapshot": snapshot, ":before": before, ":state": filters.state,
+            ":gpu": filters.gpu, ":region": filters.region, ":preempted": filters.preempted,
+            ":started_from": filters.started_from, ":started_until": filters.started_until,
+        };
+        let total: u32 = db.query_row(
+            &format!("SELECT count(*) FROM ({matching})"),
+            bindings,
+            |row| row.get(0),
+        )?;
+        let page = page.clamp(1, total.div_ceil(page_size).max(1));
+        let offset = (page - 1) * page_size;
+        let workers = db
+            .prepare(&format!(
+                "{matching} ORDER BY sequence DESC LIMIT {page_size} OFFSET {offset}"
+            ))?
+            .query_map(bindings, read_worker)?
+            .collect::<rusqlite::Result<_>>()?;
+        let gpus = db
+            .prepare(
+                "SELECT json_extract(offer, '$.platform') AS platform,
+                        coalesce(min(nullif(json_extract(offer, '$.gpu'), '')), json_extract(offer, '$.platform')) AS name
+                 FROM spot_workers GROUP BY platform ORDER BY name COLLATE NOCASE, platform",
+            )?
+            .query_map([], |row| Ok(WorkerGpu { platform: row.get(0)?, name: row.get(1)? }))?
+            .collect::<rusqlite::Result<_>>()?;
+        let regions = db
+            .prepare("SELECT DISTINCT json_extract(offer, '$.region') AS region FROM spot_workers ORDER BY region")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(WorkerHistoryPage {
+            workers,
+            total,
+            page,
+            snapshot,
+            gpus,
+            regions,
         })
     }
 

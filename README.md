@@ -78,6 +78,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | --- | --- |
 | See whether a worker is serving or starting | **Dashboard** for live charts and spot offers, **Workers** for GPU details and startup progress |
 | Stop the current worker | **Workers → Current worker → Stop worker**. Active requests may be interrupted. Pending demand or a warm schedule can launch a replacement. |
+| Find past workers | **Workers → Worker history**. Filter by status, GPU, region, spot preemption, and UTC start date. |
 | Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 25 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. Drain and export can total up to 55 seconds. |
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
@@ -86,7 +87,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
 | Set the model context window and when Codex compacts | **Settings → Inference**. Automatic values use the worker KV cache budget. |
 | Improve cost estimates | **Settings → Worker → Cloud cost rates** for disk, object storage, and transfer rates |
-| Manage credentials for a client | **Keys** to generate a named key, see its usage and estimated cost, or revoke it |
+| Manage credentials for a client | **Keys** to generate a key, check its usage and estimated cost, or select keys and choose **Revoke selected**. Administrators can filter by owner. |
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Gateway admission and worker capacity limits are configurable from the same **Worker** settings.
 

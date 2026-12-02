@@ -10,6 +10,7 @@ pub(crate) mod timelines;
 mod worker_resources;
 mod workers;
 pub use workers::{WorkerDetail, WorkerEnd, WorkerPage, WorkerRecord};
+pub(crate) use workers::{WorkerFilters, WorkerHistoryPage};
 
 use aes_gcm::{
     Aes256Gcm, KeyInit, Nonce,

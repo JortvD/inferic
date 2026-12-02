@@ -1,8 +1,9 @@
-import { useLocation } from "./navigation";
+import { navigate, useLocation } from "./navigation";
 import { lazy, Suspense, useEffect, useState } from "react";
 import { apiFetch, errorMessage, post } from "./api";
 import { elapsed, formatPrice } from "./format";
-import { Actions, Badge, Button, Card, DataTable, Facts, link, muted, Notice, Page, PageHeading } from "./ui";
+import { defaultPageSize, Pagination, readPage } from "./pagination";
+import { Actions, Badge, Button, Card, DataTable, Facts, Field, Input, link, muted, Notice, Page, PageHeading, Select } from "./ui";
 
 const WorkerResourcesCharts = lazy(() => import("./live-overview").then(module => ({ default: module.WorkerResourcesCharts })));
 
@@ -37,7 +38,11 @@ interface Entry {
 
 interface WorkerPage {
   workers: Worker[];
-  next_before: number | null;
+  page: number;
+  total: number;
+  snapshot: number;
+  gpus: { platform: string; name: string }[];
+  regions: string[];
   placement_notes?: string[];
   current_worker: Worker | null;
 }
@@ -84,8 +89,8 @@ function timestamp(time: number | null) {
 }
 
 function useWorkerHistory<T>(endpoint: string) {
-  const [data, setData] = useState<T | null>(null);
-  const [error, setError] = useState("");
+  const [result, setResult] = useState<{ endpoint: string; data: T }>();
+  const [failure, setFailure] = useState<{ endpoint: string; message: string }>();
   useEffect(() => {
     const controller = new AbortController();
     let pending = false;
@@ -95,16 +100,17 @@ function useWorkerHistory<T>(endpoint: string) {
       try {
         const response = await apiFetch(endpoint, { cache: "no-store", signal: controller.signal });
         if (!response.ok) {
-          const message = response.status === 404 ? "Worker not found." : `Could not load worker history (HTTP ${response.status}).`;
-          throw new Error(message);
+          const body = await response.json().catch(() => null);
+          const fallback = response.status === 404 ? "Worker not found." : `Could not load worker history (HTTP ${response.status}).`;
+          throw new Error(body?.error?.message ?? fallback);
         }
         const result: T = await response.json();
         if (!controller.signal.aborted) {
-          setData(result);
-          setError("");
+          setResult({ endpoint, data: result });
+          setFailure(undefined);
         }
       } catch (error) {
-        if (!controller.signal.aborted) setError(errorMessage(error));
+        if (!controller.signal.aborted) setFailure({ endpoint, message: errorMessage(error) });
       } finally {
         pending = false;
       }
@@ -116,7 +122,11 @@ function useWorkerHistory<T>(endpoint: string) {
       window.clearInterval(interval);
     };
   }, [endpoint]);
-  return { data, error };
+  return {
+    data: result?.endpoint === endpoint ? result.data : null,
+    latest: result?.data,
+    error: failure?.endpoint === endpoint ? failure.message : "",
+  };
 }
 
 function WorkerStatus({ state }: { state: string }) {
@@ -125,14 +135,99 @@ function WorkerStatus({ state }: { state: string }) {
   return <Badge tone={tone}>{labels[state] ?? state}</Badge>;
 }
 
+const filterNames = ["status", "gpu", "region", "preempted", "started_from", "started_to"] as const;
+
+function WorkerFilters({ applied, options, apply }: {
+  applied: URLSearchParams;
+  options?: WorkerPage;
+  apply: (filters: URLSearchParams) => void;
+}) {
+  const [error, setError] = useState("");
+  const status = applied.get("status") ?? "";
+  const gpu = applied.get("gpu") ?? "";
+  const region = applied.get("region") ?? "";
+  return <form className="mb-4 space-y-3" onSubmit={event => {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    const filters = new URLSearchParams();
+    for (const name of filterNames) {
+      const value = String(form.get(name) ?? "");
+      if (value) filters.set(name, value);
+    }
+    const from = filters.get("started_from");
+    const to = filters.get("started_to");
+    if (from && to && from > to) {
+      setError("The end date must be on or after the start date.");
+      return;
+    }
+    setError("");
+    apply(filters);
+  }}>
+    <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+      <Field label="Status"><Select name="status" defaultValue={status}>
+        <option value="">All statuses</option>
+        {status && !Object.hasOwn(labels, status) && <option value={status}>{status}</option>}
+        {Object.entries(labels).map(([state, label]) => <option key={state} value={state}>{label}</option>)}
+      </Select></Field>
+      <Field label="GPU"><Select name="gpu" defaultValue={gpu}>
+        <option value="">All GPUs</option>
+        {gpu && !options?.gpus.some(item => item.platform === gpu) && <option key={gpu} value={gpu}>{gpu}</option>}
+        {options?.gpus.map(option => <option key={option.platform} value={option.platform}>{option.name}</option>)}
+      </Select></Field>
+      <Field label="Region"><Select name="region" defaultValue={region}>
+        <option value="">All regions</option>
+        {region && !options?.regions.includes(region) && <option key={region} value={region}>{region}</option>}
+        {options?.regions.map(value => <option key={value} value={value}>{value}</option>)}
+      </Select></Field>
+      <Field label="Spot preemption"><Select name="preempted" defaultValue={applied.get("preempted") ?? ""}>
+        <option value="">Any</option><option value="true">Yes</option><option value="false">No</option>
+      </Select></Field>
+      <Field label="Started from (UTC)"><Input type="date" name="started_from" defaultValue={applied.get("started_from") ?? ""} /></Field>
+      <Field label="Started to (UTC)"><Input type="date" name="started_to" defaultValue={applied.get("started_to") ?? ""} /></Field>
+    </div>
+    {error && <Notice tone="error">{error}</Notice>}
+    <Actions>
+      <Button compact type="submit">Apply filters</Button>
+      <Button compact variant="plain" onClick={event => {
+        event.currentTarget.form?.reset();
+        setError("");
+        apply(new URLSearchParams());
+      }}>Clear filters</Button>
+    </Actions>
+  </form>;
+}
+
 export function WorkerHistory() {
-  const before = useLocation().searchParams.get("before");
-  const endpoint = before ? "/api/workers?before=" + encodeURIComponent(before) : "/api/workers";
-  const { data, error } = useWorkerHistory<WorkerPage>(endpoint);
+  const { searchParams } = useLocation();
+  const { page: requestedPage, pageSize } = readPage(searchParams);
+  const before = searchParams.get("before");
+  const pinned = searchParams.has("snapshot");
+  const applied = new URLSearchParams();
+  for (const name of filterNames) {
+    const value = searchParams.get(name);
+    if (value) applied.set(name, value);
+  }
+  const query = new URLSearchParams(applied);
+  for (const name of ["before", "snapshot"]) {
+    const value = searchParams.get(name);
+    if (value) query.set(name, value);
+  }
+  query.set("page", String(requestedPage));
+  query.set("page_size", String(pageSize));
+  const { data, latest, error } = useWorkerHistory<WorkerPage>(`/api/workers/history?${query}`);
   const workers = data?.workers;
-  const current = data?.current_worker;
+  const current = latest?.current_worker;
   const [stopping, setStopping] = useState<string | null>(null);
   const [stopError, setStopError] = useState("");
+
+  function go(filters: URLSearchParams, size: number, page = 1, keepBefore = false, snapshot?: number) {
+    const params = new URLSearchParams(filters);
+    if (keepBefore && before) params.set("before", before);
+    if (snapshot != null) params.set("snapshot", String(snapshot));
+    if (page !== 1) params.set("page", String(page));
+    if (size !== defaultPageSize) params.set("page_size", String(size));
+    navigate(params.size ? `/workers?${params}` : "/workers", { scroll: false });
+  }
 
   async function stopWorker(id: string) {
     if (!window.confirm("Stop this worker? Active requests may be interrupted. Pending requests or a warm schedule can start a replacement.")) return;
@@ -149,7 +244,8 @@ export function WorkerHistory() {
   const history = <div className="space-y-3">
     {error && <Notice tone="error">{error}</Notice>}
     {!data && !error && <p className={muted}>Loading workers…</p>}
-    {workers?.length === 0 && <p className={muted}>Worker history appears when Inferic attempts a spot launch.</p>}
+    {workers?.length === 0 && <p className={muted}>{applied.size || before ?
+      "No workers match these filters." : "Worker history appears when Inferic attempts a spot launch."}</p>}
     {!!workers?.length && <DataTable label="Worker history" columns={["Worker", "Region", "Status", "Launch quote", "Started"]}>
       {workers.map(worker => <tr key={worker.id}>
         <td className="whitespace-nowrap">
@@ -191,20 +287,21 @@ export function WorkerHistory() {
         ["Started", timestamp(current.started_at)],
       ]} />
     </Card>}
-    {data && !current && <Card title="Current worker"><p className={muted}>No inference worker is active.</p></Card>}
+    {latest && !current && <Card title="Current worker"><p className={muted}>No inference worker is active.</p></Card>}
     <Card title="Worker history" titleId="worker-history-title">
+      <WorkerFilters key={applied.toString()} applied={applied} options={latest} apply={filters => go(filters, pageSize)} />
+      {(before || pinned) && <div className="mb-3"><Button compact variant="plain" onClick={() => go(applied, pageSize)}>Latest workers</Button></div>}
       {history}
-      {(before || data?.next_before) && <nav className="mt-4 flex flex-wrap items-center gap-5 border-t border-slate-100 pt-4 text-sm" aria-label="Worker history pages">
-        {before && <a className={link} href="/workers">Latest workers</a>}
-        {data?.next_before && <a className={link} href={"/workers?before=" + data.next_before}>Older workers</a>}
-      </nav>}
+      <Pagination label="Worker history pages" item="workers" page={data?.page ?? requestedPage} pageSize={pageSize} total={data?.total}
+        onPage={page => go(applied, pageSize, page, true, data?.snapshot)}
+        onPageSize={size => go(applied, size, 1, true)} />
     </Card>
-    {!!data?.placement_notes?.length && <details className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs sm:px-6">
+    {!!latest?.placement_notes?.length && <details className="rounded-xl border border-slate-200 bg-white px-4 py-3.5 shadow-xs sm:px-6">
       <summary className="cursor-pointer text-sm font-semibold text-slate-950">
-        Recent placement diagnostics <span className="ml-1 font-normal text-slate-600">({data.placement_notes.length})</span>
+        Recent placement diagnostics <span className="ml-1 font-normal text-slate-600">({latest.placement_notes.length})</span>
       </summary>
       <ul className="mt-3 divide-y divide-slate-100 text-sm text-slate-700">
-        {data.placement_notes.map((note, index) =>
+        {latest.placement_notes.map((note, index) =>
           <li key={index} className="py-2 first:pt-0 last:pb-0 [overflow-wrap:anywhere]">{note}</li>)}
       </ul>
     </details>}

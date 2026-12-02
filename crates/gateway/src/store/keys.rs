@@ -9,6 +9,8 @@ use uuid::Uuid;
 
 const CODEX_LIFETIME: i64 = 30 * 24 * 60 * 60;
 const INACTIVE_AT: &str = "(coalesce(last_used_at, created_at) + 86400)";
+const REVOKE: &str = "UPDATE api_keys SET revoked_at=coalesce(revoked_at, ?1)
+                       WHERE id=?2 AND (?3 IS NULL OR owner=?3)";
 pub(super) const ACTIVE: &str = "revoked_at IS NULL
     AND (expires_at IS NULL OR expires_at>?1)
     AND (revoke_on_inactive=0 OR coalesce(last_used_at, created_at) + 86400>?1)";
@@ -291,10 +293,28 @@ impl Store {
     }
 
     pub fn revoke_api_key(&self, id: Uuid, owner: Option<&str>) -> Result<bool> {
-        Ok(self.0.lock().unwrap().execute(
-            "UPDATE api_keys SET revoked_at=coalesce(revoked_at, ?) WHERE id=? AND (?3 IS NULL OR owner=?3)",
-            params![now() as i64, id.to_string(), owner],
-        )? == 1)
+        Ok(self
+            .0
+            .lock()
+            .unwrap()
+            .execute(REVOKE, params![now() as i64, id.to_string(), owner])?
+            == 1)
+    }
+
+    pub fn revoke_api_keys(&self, ids: &[Uuid], owner: Option<&str>) -> Result<bool> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let revoked_at = now() as i64;
+        {
+            let mut revoke = tx.prepare(REVOKE)?;
+            for id in ids {
+                if revoke.execute(params![revoked_at, id.to_string(), owner])? != 1 {
+                    return Ok(false);
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(true)
     }
 }
 

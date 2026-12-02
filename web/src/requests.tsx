@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { apiFetch, errorMessage } from "./api";
 import { useCosts } from "./costs";
+import { keyLabel } from "./format";
 import { navigate, useLocation } from "./navigation";
 import { duration, RequestRows, useRequestPage } from "./recent-requests";
 import { RequestTimeline } from "./request-timeline";
@@ -43,7 +44,7 @@ function requestUrl(params: URLSearchParams, pageSize: number) {
   return params.size ? "/requests?" + params.toString() : "/requests";
 }
 
-type KeyOption = { id: string; name: string };
+type KeyOption = { id: string; name: string; kind: string; created_at: number };
 
 function RequestFilters({ applied, admin, keys, keysError, pageSize }: {
   applied: URLSearchParams;
@@ -95,7 +96,7 @@ function RequestFilters({ applied, admin, keys, keysError, pageSize }: {
         <option value="">All keys</option>
         {applied.has("key") && !keys.some(key => key.id === applied.get("key")) &&
           <option value={applied.get("key")!}>Selected key</option>}
-        {keys.map(key => <option key={key.id} value={key.id}>{key.name}</option>)}
+        {keys.map(key => <option key={key.id} value={key.id}>{keyLabel(key)}</option>)}
       </Select></Field>
       <Field label="Recovered">{bool("recovered")}</Field>
     </div>

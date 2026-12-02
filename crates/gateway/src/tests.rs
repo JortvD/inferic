@@ -581,6 +581,7 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
         "/api/status",
         "/api/metrics",
         "/api/workers",
+        "/api/workers/history",
         "/api/benchmarks",
         "/api/worker/placement",
         "/api/users",
@@ -676,6 +677,88 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
     let (_, bob_keys, _) = call(&router, origin, "/api/keys", Some(&users[1]), None).await;
     assert_eq!(bob_keys[0]["id"], opt_in["id"]);
     assert_eq!(bob_keys[0]["revoke_on_inactive"], true);
+
+    let batch = "/api/keys/revoke-batch";
+    for inaccessible in [opt_in["id"].clone(), json!(Uuid::new_v4())] {
+        assert_eq!(
+            call(
+                &router,
+                origin,
+                batch,
+                Some(&users[0]),
+                Some(json!({"ids":[quick["id"], inaccessible]}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        assert!(
+            app.store
+                .authenticate_api_key(quick["key"].as_str().unwrap())
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            batch,
+            Some(&users[0]),
+            Some(json!({"ids":[]}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post(batch)
+                .header("host", host)
+                .header("cookie", &users[0])
+                .header("origin", "https://other.example.test")
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"ids":[quick["id"]]}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for _ in 0..2 {
+        assert_eq!(
+            call(
+                &router,
+                origin,
+                batch,
+                Some(&users[0]),
+                Some(json!({"ids":[quick["id"]]}))
+            )
+            .await
+            .0,
+            StatusCode::NO_CONTENT
+        );
+    }
+    assert_eq!(
+        call(
+            &router,
+            origin,
+            batch,
+            Some(&admin),
+            Some(json!({"ids":[quick["id"], opt_in["id"]]}))
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    for key in [&quick, &opt_in] {
+        assert!(
+            app.store
+                .authenticate_api_key(key["key"].as_str().unwrap())
+                .unwrap()
+                .is_none()
+        );
+    }
 
     let alice_request = Uuid::new_v4();
     assert!(app.store.admit_request(alice_request, key_id).unwrap());
@@ -2398,6 +2481,113 @@ fn spot_worker_history_paginates_without_repeating_rows() {
     assert_eq!(next["workers"].as_array().unwrap().len(), 1);
     assert_eq!(next["workers"][0]["id"], ids[0]);
     assert!(next["next_before"].is_null());
+}
+
+#[tokio::test]
+async fn worker_history_filters_the_full_history_before_paging() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let db = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
+    let launch = |platform: &str, region: &str, started: i64, preempted: bool| {
+        let id = Uuid::new_v4();
+        let slot = SlotRecord {
+            id,
+            project: "project-demo".into(),
+            staging: false,
+        };
+        let offer = inferic_provider::Offer {
+            project_id: slot.project.clone(),
+            region: region.into(),
+            platform: platform.into(),
+            preset: "1gpu".into(),
+            gpu: platform.into(),
+            count: 1,
+            vram_gb_per_gpu: 80,
+            gpu_hour_microusd: 500_000,
+        };
+        app.store
+            .start_spot_worker(id, &slot, "Nebius", &offer, None)
+            .unwrap();
+        if preempted {
+            app.store
+                .worker_log(id, "preemption", "Fixture preemption", None, None)
+                .unwrap();
+            app.store
+                .worker_releasing(id, "Preempted", store::WorkerEnd::Failed)
+                .unwrap();
+            app.store.finish_spot_worker(id).unwrap();
+        }
+        db.execute(
+            "UPDATE spot_workers SET started_at=?1 WHERE id=?2",
+            rusqlite::params![started, id.to_string()],
+        )
+        .unwrap();
+        id.to_string()
+    };
+    let earliest = 1_767_225_600; // 2026-01-01 00:00:00 UTC
+    let oldest = launch("h100", "eu-north1", earliest, true);
+    let newest = launch("h100", "eu-north1", earliest + 86_399, true);
+    launch("h100", "eu-north1", earliest + 86_400, true);
+    launch("h200", "eu-north1", earliest, true);
+    launch("h100", "eu-west1", earliest, true);
+    let allocating = launch("h100", "eu-north1", earliest, false);
+
+    let router = admin_router(app.clone());
+    let request = |path: String| {
+        let router = router.clone();
+        async move {
+            router
+                .oneshot(
+                    Request::get(path)
+                        .header("host", "127.0.0.1:8781")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        }
+    };
+    let filters = "status=failed&gpu=h100&region=eu-north1&preempted=true&started_from=2026-01-01&started_to=2026-01-01";
+    let url = format!("/api/workers/history?page_size=1&{filters}");
+    let response = request(url.clone()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let first: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(first["total"], 2);
+    assert_eq!(first["page"], 1);
+    assert_eq!(first["workers"][0]["id"], newest);
+    assert_eq!(
+        first["gpus"],
+        json!([{"platform":"h100","name":"h100"},{"platform":"h200","name":"h200"}])
+    );
+    assert_eq!(first["regions"], json!(["eu-north1", "eu-west1"]));
+
+    launch("h100", "eu-north1", earliest, true);
+    let snapshot = first["snapshot"].as_i64().unwrap();
+    let response = request(format!("{url}&page=999&snapshot={snapshot}")).await;
+    let next: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(next["total"], 2);
+    assert_eq!(next["page"], 2);
+    assert_eq!(next["workers"][0]["id"], oldest);
+
+    let response = request("/api/workers/history?status=allocating&preempted=false".into()).await;
+    let running: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(running["total"], 1);
+    assert_eq!(running["workers"][0]["id"], allocating);
+
+    let response = request(format!("{url}&before=2")).await;
+    let legacy: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), 65_536).await.unwrap()).unwrap();
+    assert_eq!(legacy["total"], 1);
+    assert_eq!(legacy["workers"][0]["id"], oldest);
+    assert_eq!(
+        request("/api/workers/history?started_from=2026-01-02&started_to=2026-01-01".into())
+            .await
+            .status(),
+        StatusCode::BAD_REQUEST
+    );
 }
 
 #[test]

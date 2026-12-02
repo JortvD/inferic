@@ -11,3 +11,9 @@ export function elapsed(milliseconds: number) {
   return seconds < 60 ? `${seconds.toFixed(1)} s` : `${Math.floor(seconds / 60)}m ${Math.round(seconds % 60)}s`;
 }
 
+const keyCreated = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeStyle: "medium" });
+
+export function keyLabel(key: { name: string; kind: string; created_at: number }) {
+  return key.kind === "codex" ? `${key.name} · ${keyCreated.format(key.created_at * 1000)}` : key.name;
+}
+

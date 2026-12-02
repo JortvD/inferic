@@ -1,4 +1,4 @@
-use crate::checkpoint::Storage;
+use crate::{checkpoint::Storage, storage::verify_file_digest};
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream};
 use inferic_protocol::{GpuCheckpoint, GpuFile, Transfer, WORKER_MESSAGE_LIMIT};
@@ -144,10 +144,17 @@ pub async fn import(
             async move {
                 ensure!(valid_path(&file.path), "invalid cache block path");
                 let destination = blocks.join(&file.path);
-                if let Ok(metadata) = fs::metadata(&destination).await
-                    && metadata.len() == file.object.bytes as u64
+                if verify_file_digest(&destination, file.object.bytes as u64, &file.object.sha256)
+                    .await?
                 {
                     return Ok(file.object.bytes);
+                }
+                // Keep invalid blocks out of the cache even when fetching a
+                // replacement fails and inference falls back to recomputation.
+                match fs::remove_file(&destination).await {
+                    Ok(()) => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(error.into()),
                 }
                 let parent = destination.parent().unwrap();
                 fs::create_dir_all(parent).await?;
@@ -203,4 +210,104 @@ fn valid_path(path: &str) -> bool {
                     .bytes()
                     .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        http::StatusCode,
+        routing::{get, post},
+    };
+    use inferic_protocol::{CheckpointObject, WorkerConfig, WorkerMode};
+    use serde_json::json;
+    use sha2::{Digest, Sha256};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering::Relaxed},
+    };
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn import_repairs_same_size_corruption_and_reuses_verified_blocks() {
+        let root = std::env::temp_dir().join(format!("inferic-cache-{}", Uuid::new_v4()));
+        let blocks = root.join("blocks");
+        let relative = "fixture_r0/a/b/c.bin";
+        let destination = blocks.join(relative);
+        fs::create_dir_all(destination.parent().unwrap())
+            .await
+            .unwrap();
+        fs::create_dir_all(blocks.join("fixture")).await.unwrap();
+        fs::write(blocks.join("fixture/config.json"), "{}")
+            .await
+            .unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let downloads = Arc::new(AtomicUsize::new(0));
+        let object_downloads = downloads.clone();
+        let router = Router::new()
+            .route(
+                "/worker/{id}/checkpoint",
+                post(
+                    move || async move { Json(json!({"url": format!("http://{address}/object")})) },
+                ),
+            )
+            .route(
+                "/object",
+                get(move || async move {
+                    if object_downloads.fetch_add(1, Relaxed) == 0 {
+                        (StatusCode::OK, "right")
+                    } else {
+                        (StatusCode::NOT_FOUND, "")
+                    }
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let config = WorkerConfig {
+            origin: format!("http://{address}"),
+            id: Uuid::new_v4(),
+            token: "fixture".into(),
+            mode: WorkerMode::Infer,
+            release: String::new(),
+            image: String::new(),
+            model: String::new(),
+            revision: String::new(),
+            context: 1,
+            capacity: Default::default(),
+            bootstrap: None,
+        };
+        let (reports, _receiver) = tokio::sync::mpsc::channel(16);
+        let storage = Storage::new(&config, Uuid::new_v4(), reports).unwrap();
+        let checkpoint = GpuCheckpoint {
+            worker: Uuid::new_v4(),
+            files: vec![GpuFile {
+                path: relative.into(),
+                object: CheckpointObject {
+                    key: "object".into(),
+                    bytes: 5,
+                    sha256: hex::encode(Sha256::digest(b"right")),
+                },
+            }],
+        };
+        let load = || import(&root, &storage, Uuid::new_v4(), &checkpoint, |_| {});
+
+        fs::write(&destination, b"wrong").await.unwrap();
+        let repaired = load().await.unwrap();
+        assert_eq!((repaired.files, repaired.bytes), (1, 5));
+        assert_eq!(fs::read(&destination).await.unwrap(), b"right");
+        assert_eq!(downloads.load(Relaxed), 1);
+
+        load().await.unwrap();
+        assert_eq!(downloads.load(Relaxed), 1);
+
+        fs::write(&destination, b"wrong").await.unwrap();
+        assert!(load().await.is_err());
+        assert_eq!(downloads.load(Relaxed), 2);
+        assert!(!fs::try_exists(&destination).await.unwrap());
+
+        server.abort();
+        fs::remove_dir_all(&root).await.unwrap();
+    }
 }

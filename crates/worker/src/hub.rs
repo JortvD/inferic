@@ -2,7 +2,6 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, MODEL, REVISION};
 use reqwest::{Client, StatusCode, Url, header};
-use sha2::{Digest, Sha256};
 use std::{
     path::Path,
     sync::atomic::{AtomicU64, Ordering::Relaxed},
@@ -238,29 +237,14 @@ async fn copy(
 }
 
 pub async fn verify_file(path: &Path, artifact: &Artifact) -> Result<bool> {
-    let path = path.to_owned();
-    let expected = artifact.sha256.clone();
-    let size = artifact.bytes;
-    tokio::task::spawn_blocking(move || {
-        let mut file = match std::fs::File::open(path) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-            Err(error) => return Err(error.into()),
-        };
-        if file.metadata()?.len() != size {
-            return Ok(false);
-        }
-        let mut hash = Sha256::new();
-        std::io::copy(&mut file, &mut hash)?;
-        Ok(hex::encode(hash.finalize()) == expected)
-    })
-    .await?
+    crate::storage::verify_file_digest(path, artifact.bytes, &artifact.sha256).await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use axum::{Router, body::Bytes, http::HeaderMap, routing::get};
+    use sha2::{Digest, Sha256};
 
     #[test]
     fn ram_downloads_use_faultics_parallel_limits() {

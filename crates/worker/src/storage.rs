@@ -14,6 +14,25 @@ use tokio::{
     io::{AsyncReadExt, AsyncSeekExt, SeekFrom},
 };
 
+pub async fn verify_file_digest(path: &Path, size: u64, expected: &str) -> Result<bool> {
+    let path = path.to_owned();
+    let expected = expected.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let mut file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if file.metadata()?.len() != size {
+            return Ok(false);
+        }
+        let mut hash = Sha256::new();
+        std::io::copy(&mut file, &mut hash)?;
+        Ok(hex::encode(hash.finalize()) == expected)
+    })
+    .await?
+}
+
 pub async fn bootstrap(
     config: &super::Config,
 ) -> Result<Option<inferic_protocol::BootstrapArtifacts>> {

@@ -72,7 +72,8 @@ export function ClientQuickStart({
   }
 
   return (
-    <div className="space-y-2">
+    <div className="space-y-1">
+      <h3 className="text-xs font-medium text-slate-600">{client.name}</h3>
       <CopyBox
         label={`Copy ${client.name} command`}
         copied={!!message}
@@ -97,7 +98,7 @@ export function ClientQuickStart({
             aria-label={`${client.name} command preview`}
             className={copyTextStyle + " whitespace-pre-wrap py-1.5 [overflow-wrap:anywhere]"}
           >
-            {client.preview}
+            {client.preview(gateway)}
           </pre>
         )}
       </CopyBox>

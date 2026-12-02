@@ -2,12 +2,15 @@ import type { InferenceLimits } from "@/features/gateway/types";
 
 import { codexCommand, shellQuote } from "./codexCommand";
 
+function claudeOrigin(gateway: string) {
+  return gateway.replace(/\/v1\/?$/, "");
+}
+
 function claudeCommand(gateway: string, key: string, limits: InferenceLimits) {
-  const origin = gateway.replace(/\/v1\/?$/, "");
   return [
     "(",
     "  unset ANTHROPIC_API_KEY CLAUDE_CODE_USE_BEDROCK CLAUDE_CODE_USE_VERTEX CLAUDE_CODE_USE_FOUNDRY",
-    `  export ANTHROPIC_BASE_URL=${shellQuote(origin)} ANTHROPIC_AUTH_TOKEN=${shellQuote(key)}`,
+    `  export ANTHROPIC_BASE_URL=${shellQuote(claudeOrigin(gateway))} ANTHROPIC_AUTH_TOKEN=${shellQuote(key)}`,
     "  export ANTHROPIC_DEFAULT_OPUS_MODEL=inferic ANTHROPIC_DEFAULT_SONNET_MODEL=inferic",
     "  export ANTHROPIC_DEFAULT_HAIKU_MODEL=inferic CLAUDE_CODE_SUBAGENT_MODEL=inferic",
     "  export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1",
@@ -53,12 +56,42 @@ function outputLimit(limits: InferenceLimits) {
 }
 
 export const clientCommands = [
-  { id: "codex", name: "Codex", preview: "codex -m inferic …", command: codexCommand },
-  { id: "claude-code", name: "Claude Code", preview: "claude --model inferic", command: claudeCommand },
-  { id: "opencode", name: "OpenCode", preview: "opencode --model inferic/inferic", command: openCodeCommand },
+  {
+    id: "codex",
+    name: "Codex",
+    preview: () =>
+      [
+        "export INFERIC_API_KEY=<generated key>",
+        "codex -m inferic \\",
+        "  -c 'model_provider=\"inferic\"' …",
+      ].join("\n"),
+    command: codexCommand,
+  },
+  {
+    id: "claude-code",
+    name: "Claude Code",
+    preview: (gateway) =>
+      [
+        `export ANTHROPIC_BASE_URL=${shellQuote(claudeOrigin(gateway))}`,
+        "export ANTHROPIC_AUTH_TOKEN=<generated key>",
+        "claude --model inferic",
+      ].join("\n"),
+    command: claudeCommand,
+  },
+  {
+    id: "opencode",
+    name: "OpenCode",
+    preview: () =>
+      [
+        "export INFERIC_API_KEY=<generated key>",
+        "export OPENCODE_CONFIG_CONTENT=…",
+        "opencode --model inferic/inferic",
+      ].join("\n"),
+    command: openCodeCommand,
+  },
 ] satisfies {
   id: string;
   name: string;
-  preview: string;
+  preview: (gateway: string) => string;
   command: (gateway: string, key: string, limits: InferenceLimits) => string;
 }[];

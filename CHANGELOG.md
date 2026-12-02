@@ -8,6 +8,7 @@
 - Offer Low, Medium, and Extra High reasoning in the Codex model picker. Extra High remains the default.
 - Save compatible KV for up to two recent sessions when a worker reaches its idle timeout or drains for planned migration.
 - Add Claude Code and OpenCode launch commands underneath Codex on the signed-in dashboard. Serve Claude Code through Anthropic-compatible Messages and token counting.
+- Show API URLs, including Claude Messages, in a separate dashboard card from the CLI commands. Preview key command lines and explain key creation beside the CLI card title.
 
 - Move inference to a better-value spot GPU once the replacement is ready. Planned migration is enabled by default with a 20% score-per-dollar improvement threshold, configurable in Worker settings.
 - Warm a GPU in the background when the generated Codex command starts. Workers warmed this way wait five minutes after readiness for a first request by default.

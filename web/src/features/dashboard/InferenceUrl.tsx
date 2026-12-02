@@ -7,21 +7,35 @@ import { clientCommands } from "./clientCommands";
 import { CopyBox, copyTextStyle } from "./CopyBox";
 
 export function InferenceUrl({ gateway }: { gateway: string }) {
-  const chat = gateway.replace(/\/+$/, "") + "/chat/completions";
+  const base = gateway.replace(/\/+$/, "");
 
   return (
-    <Card id="response-gateway" compact>
-      <div className="space-y-2">
-        <CopyUrl label="Inference base URL" url={gateway} />
-        <CopyUrl label="Chat Completions URL" url={chat} />
-        {clientCommands.map((client) => (
-          <ClientQuickStart key={client.name} gateway={gateway} client={client} />
-        ))}
-        <p className="text-xs text-slate-600">
-          Copy generates a key for the full command. It expires after 30 days or 24 hours of inactivity.
-        </p>
-      </div>
-    </Card>
+    <>
+      <Card id="response-gateway" title="API endpoints" titleId="inference-endpoints-title" compact>
+        <div className="space-y-2">
+          <CopyUrl label="Inference base URL" url={base} />
+          <CopyUrl label="Chat Completions URL" url={`${base}/chat/completions`} />
+          <CopyUrl label="Claude Messages URL" url={`${base}/messages`} />
+        </div>
+      </Card>
+      <Card
+        title="CLI quick start"
+        titleId="inference-cli-title"
+        titleAside={
+          <p className="text-xs text-slate-600">
+            Copy creates a new Inferic API key and includes it in the full command. The key expires after 30
+            days or 24 hours of inactivity, whichever comes first.
+          </p>
+        }
+        compact
+      >
+        <div className="space-y-3">
+          {clientCommands.map((client) => (
+            <ClientQuickStart key={client.id} gateway={base} client={client} />
+          ))}
+        </div>
+      </Card>
+    </>
   );
 }
 

@@ -98,7 +98,10 @@ impl Store {
             [], |row| row.get(0),
         )?;
         if !trigger_column {
-            upgrade.execute("ALTER TABLE request_timings ADD COLUMN triggered_worker_start INTEGER", [])?;
+            upgrade.execute(
+                "ALTER TABLE request_timings ADD COLUMN triggered_worker_start INTEGER",
+                [],
+            )?;
         }
         upgrade.execute(
             "UPDATE settings SET value='900' WHERE key='idle_secs' AND value='300'

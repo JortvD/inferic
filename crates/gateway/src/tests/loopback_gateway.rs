@@ -523,3 +523,67 @@ async fn client_reconnects_during_checkpoint_pressure_while_gateway_drains() {
     .await
     .expect("client should reconnect and finish with the gateway paused");
 }
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn cold_start_attribution_excludes_followers_schedule_and_replacement() {
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for scheduled in [false, true] {
+            let dir = TestDir::new();
+            let app = app(&dir);
+            if scheduled {
+                let utc = jiff::Timestamp::now().to_zoned(jiff::tz::TimeZone::UTC);
+                let hour = utc.hour();
+                let schedule: crate::warm_schedule::ScheduleSettings = serde_json::from_value(json!({
+                    "enabled": true, "timezone": "UTC", "weekdays": [1,2,3,4,5,6,7],
+                    "start": format!("{:02}:00", (hour + 23) % 24),
+                    "end": format!("{:02}:00", (hour + 1) % 24),
+                })).unwrap();
+                *app.warm_schedule.lock().unwrap() = schedule.build().unwrap();
+                assert!(app.scheduled_worker());
+            }
+            let gateway = LoopbackGateway::start(&app).await;
+            let response = || gateway.client.post(format!("http://{}/v1/responses", gateway.public))
+                .bearer_auth(TOKEN).json(&json!({"model":"inferic","stream":true,"input":"fixture"}));
+            let first = response().send().await.unwrap().error_for_status().unwrap();
+            let second = response().send().await.unwrap().error_for_status().unwrap();
+            let first_id = crate::store::timelines::parse_response_id(
+                first.headers()["inferic-response-id"].to_str().unwrap(),
+            ).unwrap();
+            let offer = inferic_provider::Offer {
+                project_id: "fixture".into(), region: "loopback".into(), platform: "fixture".into(),
+                preset: "fixture".into(), gpu: "fixture".into(), count: 1, vram_gb_per_gpu: 141,
+                gpu_hour_microusd: 3_600_000,
+            };
+            for replacement in [false, true] {
+                let (reports, mut events) = tokio::sync::mpsc::unbounded_channel();
+                let record = runtime::tests::open_loopback_launch(&app, &offer, reports).await;
+                app.slot.lock().unwrap().as_mut().unwrap().token = TOKEN.into();
+                let mut wire = LoopbackWorker::new(LoopbackWorker::connect(gateway.public, record.id, None).await);
+                assert!(matches!(wire.receive().await, Command::Artifacts { .. }));
+                wire.ready().await;
+                let Some(super::SlotEvent::Connected(ready)) = events.recv().await else {
+                    panic!("expected worker readiness");
+                };
+                app.ready.send_replace(Some(ready));
+                for _ in 0..2 {
+                    let command = wire.receive().await;
+                    let expected_attempt = if replacement { 2 } else { 1 };
+                    assert!(matches!(command, Command::Infer { attempt, .. } if attempt == expected_attempt));
+                }
+                let flagged = gateway.get("/api/requests?trigger=yes").await;
+                if scheduled {
+                    assert_eq!(flagged["total"], 0);
+                } else {
+                    assert_eq!(flagged["total"], 1);
+                    assert_eq!(flagged["requests"][0]["id"], first_id.to_string());
+                }
+                wire.disconnect(events).await;
+                app.slot.lock().unwrap().take();
+            }
+            drop((first, second));
+        }
+    })
+    .await
+    .expect("LoopbackWorker should exercise cold-start attribution");
+}

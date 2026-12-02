@@ -382,7 +382,11 @@ async fn open_slot(
         capacity,
         bootstrap,
     )?;
-    let trigger = if scheduled { None } else { reservation.cold_start_request };
+    let trigger = if scheduled {
+        None
+    } else {
+        reservation.cold_start_request
+    };
     app.store
         .start_spot_worker(id, &record, cloud.provider.name(), offer, trigger)?;
     reservation.cold_start_request = None;
@@ -1192,6 +1196,43 @@ pub(crate) mod tests {
             boot_disk_gib: 1,
             minimum_vram_gb: 1,
         }
+    }
+
+    pub(crate) async fn open_loopback_launch(
+        app: &Shared,
+        offer: &Offer,
+        reports: mpsc::UnboundedSender<SlotEvent>,
+    ) -> SlotRecord {
+        let provider = Arc::new(OfferScan {
+            placement: inferic_provider::Placement {
+                offer: offer.clone(),
+                subnet_id: "fixture".into(),
+            },
+            started: Default::default(),
+            ready: Default::default(),
+        });
+        let artifacts = Arc::new(
+            installer::ArtifactStore::new(
+                "fixture".into(),
+                "eu-north1".into(),
+                "storage.example.test".into(),
+                "fixture".into(),
+                "fixture".into(),
+            )
+            .unwrap(),
+        );
+        let cloud = Arc::new(installer::Installation {
+            provider,
+            artifacts,
+            bucket_project: "fixture".into(),
+        });
+        *app.installed.lock().await = Some(cloud.clone());
+        // The socket fixture exercises launch bookkeeping without uploading bootstrap artifacts.
+        let manifest = app.manifest.lock().unwrap().take();
+        let launch = open_slot(app, instance_request().launch, offer, reports, &cloud).await;
+        *app.manifest.lock().unwrap() = manifest;
+        *app.installed.lock().await = None;
+        launch.unwrap().unwrap().0
     }
 
     pub(crate) async fn serve_loopback_worker(

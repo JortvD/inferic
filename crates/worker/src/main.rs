@@ -510,7 +510,22 @@ impl Inference {
             let status = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
-            let checkpoint_failed = error.is::<checkpoint::Failure>();
+            let failure = error.downcast_ref::<checkpoint::Failure>();
+            let checkpoint_failed = failure.is_some();
+            if matches!(failure, Some(checkpoint::Failure::Save)) {
+                Phase::start(
+                    &self.reports,
+                    format!("request_save/{id}"),
+                    "Save request checkpoint",
+                    None,
+                    None,
+                )
+                .await
+                .failed(&anyhow::anyhow!(
+                    "Could not persist request checkpoint data."
+                ))
+                .await;
+            }
             let retryable = !checkpoint_failed
                 && !error.is::<EngineRejection>()
                 && !status.is_some_and(|status| status.is_client_error());
@@ -582,7 +597,7 @@ impl Inference {
         let load = async {
             self.load_request(id, request, input, batches)
                 .await
-                .context(checkpoint::Failure)
+                .context(checkpoint::Failure::Restore)
         };
         let ((request, (mut prefix, ordinal)), mut recovery) = tokio::try_join!(load, restore)?;
         prefix.extend(
@@ -596,7 +611,7 @@ impl Inference {
             writer
                 .replay(ordinal, tail)
                 .await
-                .context(checkpoint::Failure)?;
+                .context(checkpoint::Failure::Save)?;
             let finished = prefix
                 .last()
                 .is_some_and(|chunk| chunk.finish_reason.is_some());
@@ -652,8 +667,17 @@ impl Inference {
             if needs_backup {
                 match self.storage.put_request(id, request.clone()).await {
                     Ok(object) => self.reports.send(Report::InputSaved { id, object }).await?,
-                    Err(error) => {
-                        tracing::warn!(request = %id, %error, "input checkpoint was not saved")
+                    Err(_) => {
+                        Phase::start(
+                            &self.reports,
+                            format!("input_backup/{id}"),
+                            "Save request input",
+                            None,
+                            None,
+                        )
+                        .await
+                        .failed(&anyhow::anyhow!("Could not persist request input."))
+                        .await;
                     }
                 }
             }
@@ -946,7 +970,7 @@ async fn generate(
                             },
                         )
                         .await
-                        .context(checkpoint::Failure)?;
+                        .context(checkpoint::Failure::Save)?;
                     ordinal += 1;
                 }
                 Some("inferic.chat.completed") if api == InferenceApi::ChatCompletions => {

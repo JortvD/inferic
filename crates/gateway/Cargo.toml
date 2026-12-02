@@ -14,12 +14,15 @@ argon2 = "0.5.3"
 axum.workspace = true
 base64.workspace = true
 futures.workspace = true
+hmac.workspace = true
+hex.workspace = true
+httpdate = "1"
 flate2 = "1.1.11"
 inferic-artifacts.workspace = true
 inferic-installer.workspace = true
 inferic-protocol.workspace = true
 inferic-provider.workspace = true
-jiff = { version = "0.2.46", default-features = false, features = ["tzdb-zoneinfo", "tzdb-concatenated"] }
+jiff = { version = "0.2.46", default-features = false, features = ["serde", "tzdb-zoneinfo", "tzdb-concatenated"] }
 libc = "0.2"
 reqwest.workspace = true
 rusqlite.workspace = true

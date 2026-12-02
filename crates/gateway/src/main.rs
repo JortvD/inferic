@@ -1,6 +1,7 @@
 mod admin;
 mod app;
 mod benchmarks;
+mod budget;
 mod capacity;
 mod chat;
 mod dashboard_auth;
@@ -16,6 +17,7 @@ mod runtime;
 mod serving;
 mod store;
 mod warm_schedule;
+mod webhooks;
 mod worker;
 
 use anyhow::{Context, Result, ensure};
@@ -113,6 +115,7 @@ async fn main() -> Result<()> {
         admission: capacity::Limit::new(capacity.total_requests),
         active: capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(paused),
+        budget: watch::channel(Default::default()).0,
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
@@ -125,6 +128,9 @@ async fn main() -> Result<()> {
             ..Dashboard::default()
         }),
     });
+    budget::refresh(&app)?;
+    tokio::spawn(budget::monitor(app.clone()));
+    tokio::spawn(webhooks::run(app.clone()));
     tokio::spawn(runtime::supervise(app.clone(), install));
     tokio::spawn(metrics::sample(app.clone()));
     tokio::spawn(runtime::refresh_offers(app.clone()));

@@ -8,7 +8,18 @@ import { rates } from "@/features/costs/types";
 import { useCosts } from "@/features/costs/useCosts";
 import { formText } from "@/lib/forms";
 
-export default function CostRates() {
+import { SpendingLimits } from "./SpendingLimits";
+
+export default function CostSettings() {
+  return (
+    <div className="space-y-4">
+      <SpendingLimits />
+      <CostRates />
+    </div>
+  );
+}
+
+function CostRates() {
   const { report, error } = useCosts(1);
   const configured = report?.rates;
   if (!configured)

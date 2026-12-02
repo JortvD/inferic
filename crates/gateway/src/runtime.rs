@@ -221,6 +221,10 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
     if app.manifest.lock().unwrap().is_none() {
         return Ok(());
     }
+    if crate::budget::refresh(app)?.blocked {
+        state(app, "spending_limit", None);
+        return Ok(());
+    }
     if !app.checkpoints_ready.load(Ordering::Acquire) {
         cloud.artifacts.ensure_checkpoint_expiry(app.owner).await.context(
             "configure checkpoint expiry in Object Storage; grant the storage key lifecycle read and write permissions"
@@ -261,10 +265,17 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
         return Ok(());
     }
     if inventory.placements.is_empty() {
-        capacity_wait(app, "No eligible spot offers match the worker settings");
+        capacity_wait(
+            app,
+            "No eligible spot offers match the worker settings",
+            "no_eligible_offers",
+            false,
+            None,
+        );
         return Ok(());
     }
     let mut launch_failed = false;
+    let mut last_failed_worker = None;
     // Learn a fresh set on the next pass. One preset failure need not rule out its siblings.
     for candidate in inventory.placements {
         while app.store.cleanup_blocks_launch()? {
@@ -335,14 +346,23 @@ async fn tick(app: &Shared, pending_startup: &mut Option<installer::NebiusSetup>
             },
         )?;
         if let Err(error) = result {
-            launch_failed = true;
+            launch_failed |= !app.store.worker_was_ready(record.id)?;
+            last_failed_worker = Some(record.id);
             record_attempt(app, &placement, error.to_string());
         } else {
             return Ok(());
         }
     }
-    if launch_failed && app.needs_worker() {
-        capacity_wait(app, "Eligible offers did not produce a ready worker");
+    if (launch_failed || last_failed_worker.is_some()) && app.needs_worker() {
+        let (detail, reason) = if launch_failed {
+            (
+                "Eligible offers did not produce a ready worker",
+                "offers_exhausted",
+            )
+        } else {
+            ("The last ready worker was lost", "ready_worker_lost")
+        };
+        capacity_wait(app, detail, reason, launch_failed, last_failed_worker);
     }
     Ok(())
 }
@@ -389,6 +409,9 @@ async fn open_slot(
     // using the same installed-provider lock that the settings handler uses.
     let installed = app.installed.lock().await;
     let mut reservation = app.benchmark.lock().unwrap();
+    if crate::budget::check(app)?.blocked() {
+        return Ok(None);
+    }
     let scheduled = app.scheduled_worker();
     if !is_current(&installed, cloud) || (app.demand.load(Ordering::Acquire) == 0 && !scheduled) {
         return Ok(None);
@@ -488,6 +511,10 @@ async fn cleanup_pass(app: &Shared, cloud: &installer::Installation) -> Result<(
             if let Err(error) = result {
                 tracing::warn!(worker = %record.id, %error, "worker resources are still pending cleanup");
             }
+            // Cleanup retries indefinitely, since giving up could leave a billable VM.
+            // Alert after two minutes if the cleanup record is still pending.
+            record_spot(app.store.notify_overdue_cleanup(record.id));
+
         }).buffer_unordered(4);
     while pending.next().await.is_some() {}
     Ok(())
@@ -753,6 +780,11 @@ async fn run_gpu(
     let allocation_timeout_secs = *app.allocation_timeout_secs.lock().unwrap();
     let allocation_deadline = began + Duration::from_secs(allocation_timeout_secs);
     let boot_deadline = began + Duration::from_secs(WORKER_STARTUP_TIMEOUT_SECS);
+    if app.budget.borrow().blocked() {
+        return Ok("Worker released after spending limit");
+    }
+    // Let an in-flight create return its instance ID so cleanup can track it,
+    // even if the budget changes while Nebius is creating resources.
     let instance =
         match tokio::time::timeout_at(allocation_deadline, project.start_worker(&request)).await {
             Ok(result) => result?,
@@ -765,6 +797,17 @@ async fn run_gpu(
             }
         };
     record_spot(app.store.worker_allocated_id(request.id, &instance.id));
+    let mut allocated = instance.status == Status::Ready;
+    if allocated {
+        record_spot(
+            app.store
+                .worker_booting(request.id, began.elapsed().as_millis() as u64),
+        );
+        state(app, "booting", None);
+    }
+    if app.budget.borrow().blocked() {
+        return Ok("Worker released after spending limit");
+    }
     ensure!(
         !matches!(instance.status, Status::ProvisioningFailed),
         "{}",
@@ -772,7 +815,6 @@ async fn run_gpu(
             .diagnostic
             .unwrap_or_else(|| format!("{provider_name} rejected the launch"))
     );
-    let mut allocated = false;
     let mut reconnect_deadline = None;
     let mut reconnect_attempt = 0;
     let mut boot_completed = false;
@@ -791,6 +833,9 @@ async fn run_gpu(
         tokio::select! {
             event = events.recv() => match event {
                 Some(SlotEvent::Connected(worker)) => {
+                    if !boot_completed && app.budget.borrow().blocked() {
+                        return Ok("Worker released after spending limit");
+                    }
                     if !boot_completed && Instant::now() >= boot_deadline {
                         return Err(anyhow!("worker did not become ready"));
                     }
@@ -887,6 +932,10 @@ async fn run_gpu(
             _ = sleep(Duration::from_secs(1)) => {}
             _ = app.wake.notified() => {}
         }
+        let budget_blocked = app.budget.borrow().blocked();
+        if budget_blocked && !boot_completed {
+            return Ok("Worker released after spending limit");
+        }
         ensure!(
             allocated || Instant::now() < allocation_deadline,
             "{provider_name} did not allocate within {allocation_timeout_secs} seconds"
@@ -905,7 +954,15 @@ async fn run_gpu(
         let reservation = app.benchmark.lock().unwrap();
         let demand = app.demand.load(Ordering::Acquire);
         let mut idle_deadline = None;
-        let reason = if demand == 0 && app.paused.load(Ordering::Acquire) {
+        let reason = if budget_blocked {
+            // A benchmark does not keep a worker alive past the spending limit.
+            if demand == 0 {
+                Some("Worker released after spending limit")
+            } else {
+                state(app, "spending_limit_draining", None);
+                None
+            }
+        } else if demand == 0 && app.paused.load(Ordering::Acquire) {
             Some("Worker released after gateway pause")
         } else if let Some(since) = &mut idle_since {
             if demand > 0 || reservation.current.is_some() || app.scheduled_worker() {
@@ -978,7 +1035,20 @@ async fn observe_disconnected_vm(
     terminal.then_some(evidence)
 }
 
-fn capacity_wait(app: &Shared, detail: &str) {
+fn capacity_wait(
+    app: &Shared,
+    detail: &str,
+    reason: &str,
+    provisioning: bool,
+    worker: Option<Uuid>,
+) {
+    let _admission = app.benchmark.lock().unwrap();
+    if app.budget.borrow().blocked() {
+        return;
+    }
+    if app.needs_worker() && app.ready.borrow().is_none() {
+        record_spot(app.store.capacity_unavailable(reason, provisioning, worker));
+    }
     let mut status = app.status.lock().unwrap();
     status.state = "waiting_for_capacity".into();
     status.detail = Some(detail.into());
@@ -1491,6 +1561,42 @@ pub(crate) mod tests {
         app.demand.store(0, Ordering::Release);
         app.wake.notify_one();
         assert_eq!(run.await.unwrap(), "Worker released after gateway pause");
+        let (frames, _receiver) = mpsc::unbounded_channel();
+        assert!(!worker.register(Uuid::new_v4(), frames));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn spending_limit_releases_ready_worker_after_active_demand_drains() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let project = SlowProvider::default();
+        let request = instance_request();
+        let (send, mut events) = mpsc::unbounded_channel();
+        let (commands, _receiver) = mpsc::unbounded_channel();
+        let worker = Arc::new(worker::Worker::new(request.id, commands));
+        app.demand.store(1, Ordering::Release);
+        send.send(SlotEvent::Connected(worker.clone())).unwrap();
+        let run = run_gpu(&app, &project, "fixture", request, &mut events);
+        tokio::pin!(run);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .is_err()
+        );
+        app.budget.send_replace(crate::store::budget::Gate {
+            draining: true,
+            ..Default::default()
+        });
+        app.wake.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), &mut run)
+                .await
+                .is_err()
+        );
+        assert_eq!(app.status.lock().unwrap().state, "spending_limit_draining");
+        app.demand.store(0, Ordering::Release);
+        app.wake.notify_one();
+        assert_eq!(run.await.unwrap(), "Worker released after spending limit");
         let (frames, _receiver) = mpsc::unbounded_channel();
         assert!(!worker.register(Uuid::new_v4(), frames));
     }

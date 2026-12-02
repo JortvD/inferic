@@ -40,6 +40,7 @@ pub(crate) struct App {
     pub(crate) admission: Arc<Limit>,
     pub(crate) active: Arc<Limit>,
     pub(crate) paused: AtomicBool,
+    pub(crate) budget: watch::Sender<crate::store::budget::Gate>,
     pub(crate) installing: AtomicBool,
     pub(crate) checkpoints_ready: AtomicBool,
     pub(crate) staging_requested: AtomicBool,
@@ -62,11 +63,13 @@ impl App {
 
     fn scheduled_worker_at(&self, now: jiff::Timestamp) -> bool {
         !self.paused.load(Ordering::Acquire)
+            && !self.budget.borrow().blocked()
             && self.warm_schedule.lock().unwrap().status(now).active
     }
 
     pub(crate) fn needs_worker(&self) -> bool {
-        self.demand.load(Ordering::Acquire) > 0 || self.scheduled_worker()
+        let budget_blocked = self.budget.borrow().blocked();
+        !budget_blocked && (self.demand.load(Ordering::Acquire) > 0 || self.scheduled_worker())
     }
 
     pub(crate) fn current_worker_id(&self) -> Option<Uuid> {

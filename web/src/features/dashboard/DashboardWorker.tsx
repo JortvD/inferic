@@ -12,6 +12,8 @@ const labels: Record<string, string> = {
   unconfigured: "Setup required",
   idle: "Scaled to zero",
   looking_for_spot: "Comparing spot offers",
+  spending_limit_draining: "Finishing requests before budget shutdown",
+  spending_limit: "Spending limit reached",
   waiting_for_capacity: "Waiting for spot capacity",
   allocating: "Allocating worker",
   booting: "Starting worker",

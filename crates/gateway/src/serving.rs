@@ -82,6 +82,10 @@ fn admit(
 ) -> Result<Admitted, ApiError> {
     let key_id = authorize(&headers, &app)?;
     let mut reservation = app.benchmark.lock().unwrap();
+    let budget = crate::budget::check(&app).map_err(internal)?;
+    if budget.blocked() {
+        return Err(crate::budget::rejection(&budget));
+    }
     if let Some((id, _)) = &reservation.current {
         return Ok(Admitted::Response(crate::benchmarks::rejection(&app, *id)));
     }
@@ -388,6 +392,31 @@ impl Drop for Attempt {
     }
 }
 
+enum StreamError {
+    Budget(crate::store::budget::Gate),
+    Inference(String),
+}
+
+impl From<String> for StreamError {
+    fn from(message: String) -> Self {
+        Self::Inference(message)
+    }
+}
+
+impl From<&str> for StreamError {
+    fn from(message: &str) -> Self {
+        Self::Inference(message.into())
+    }
+}
+
+fn invalid_engine_request(message: &str) -> bool {
+    message
+        .strip_prefix("vLLM returned HTTP ")
+        .and_then(|status| status.split_ascii_whitespace().next())
+        .and_then(|code| code.parse::<u16>().ok())
+        .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
+}
+
 async fn run(
     mut demand: Demand,
     id: Uuid,
@@ -400,12 +429,25 @@ async fn run(
     let result = stream(&demand, request, &output, ingress, admitted, &mut timing).await;
     demand.outcome = match &result {
         Ok(outcome) => outcome,
-        Err(_) => "Failed",
+        Err(StreamError::Budget(_)) => "Budget blocked",
+        Err(StreamError::Inference(_)) => "Failed",
     };
-    if let Err(message) = result {
+    let health = match &result {
+        Ok("Completed" | "Incomplete") => Some(false),
+        Ok("Failed") => Some(true),
+        Err(StreamError::Inference(message)) if !invalid_engine_request(message) => Some(true),
+        _ => None,
+    };
+    if let Err(failure) = result {
+        let (message, budget_blocked) = match failure {
+            StreamError::Budget(gate) => (gate.message(), true),
+            StreamError::Inference(message) => (message, false),
+        };
         // The worker forwards vLLM validation errors as text on the control
         // connection, including workers running v0.1.1.
-        let code = if message.starts_with(
+        let code = if budget_blocked {
+            "inferic_spending_limit"
+        } else if message.starts_with(
             "vLLM returned HTTP 400 Bad Request: This model's maximum context length is ",
         ) {
             CONTEXT_LENGTH_EXCEEDED
@@ -437,7 +479,7 @@ async fn run(
     drop(demand);
     let persistence = tokio::task::spawn_blocking(move || {
         app.store
-            .end_with_timing(id, outcome, timing.output_tokens, Some(&timing))
+            .end_with_health(id, outcome, timing.output_tokens, Some(&timing), health)
     });
     match persistence.await {
         Ok(Ok(())) => {}
@@ -456,16 +498,18 @@ async fn stream(
     ingress: Instant,
     admitted: Instant,
     timing: &mut RequestTiming,
-) -> Result<&'static str, String> {
+) -> Result<&'static str, StreamError> {
     let app = &demand.app;
     let id = demand.id;
     let started = Instant::now();
     let mut deadline = started + DEADLINE;
     let mut recovery_started = None;
+    let mut budget = app.budget.subscribe();
     let _permit = tokio::select! {
+        gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
         permit = app.active.acquire() => permit.map_err(|_| "server shutting down".to_owned())?,
         _ = output.closed() => return Ok("Cancelled"),
-        _ = sleep_until(deadline) => return Err(timeout()),
+        _ = sleep_until(deadline) => return Err(timeout().into()),
     };
     let worker_wait_started = Instant::now();
     timing.gateway_queue_ms = Some(ms(worker_wait_started - admitted));
@@ -485,9 +529,10 @@ async fn stream(
         app.store
             .record_timeline(id, TimelineEvent::new(TimelineKind::WaitingForWorker));
         let worker = tokio::select! {
+            gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
             worker = wait_worker(&mut ready, previous_worker) => worker?,
             _ = output.closed() => return Ok("Cancelled"),
-            _ = sleep_until(deadline) => return Err(timeout()),
+            _ = sleep_until(deadline) => return Err(timeout().into()),
         };
         attempt_number += 1;
         let worker_id = worker.id;
@@ -496,7 +541,12 @@ async fn stream(
             mode: demand.policy,
             output_tokens: timing.output_tokens,
         };
-        let Some(mut attempt) = Attempt::open(
+        let admission = app.benchmark.lock().unwrap();
+        let gate = app.budget.borrow().clone();
+        if gate.blocked() {
+            return Err(StreamError::Budget(gate));
+        }
+        let attempt = Attempt::open(
             app,
             worker,
             id,
@@ -504,7 +554,9 @@ async fn stream(
             &journal,
             attempt_number,
             policy,
-        ) else {
+        );
+        drop(admission);
+        let Some(mut attempt) = attempt else {
             app.store.record_timeline(
                 id,
                 TimelineEvent::new(TimelineKind::DispatchUnavailable)
@@ -514,9 +566,10 @@ async fn stream(
             // The ready snapshot can outlive its transport. Wait for a new
             // publication before trying to dispatch against that snapshot again.
             tokio::select! {
+                gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
                 changed = ready.changed() => changed.map_err(|_| "server shutting down".to_owned())?,
                 _ = output.closed() => return Ok("Cancelled"),
-                _ = sleep_until(deadline) => return Err(timeout()),
+                _ = sleep_until(deadline) => return Err(timeout().into()),
             }
             continue;
         };
@@ -541,7 +594,7 @@ async fn stream(
             let event = tokio::select! {
                 event = attempt.frames.recv() => event,
                 _ = output.closed() => return Ok("Cancelled"),
-                _ = sleep_until(deadline) => return Err(timeout()),
+                _ = sleep_until(deadline) => return Err(timeout().into()),
             };
             let Some(event) = event else {
                 app.store.record_timeline(
@@ -657,7 +710,7 @@ async fn stream(
                         id,
                         record(TimelineKind::AttemptFailed).code("request_failed"),
                     );
-                    return Err(message);
+                    return Err(message.into());
                 }
                 WorkerEvent::Draining => {
                     app.store.record_timeline(
@@ -702,7 +755,7 @@ async fn stream(
                             id,
                             record(TimelineKind::AttemptFailed).code("request_retry_exhausted"),
                         );
-                        return Err(message);
+                        return Err(message.into());
                     }
                     local_retry_used = true;
                     previous_worker = None;

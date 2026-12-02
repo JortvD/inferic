@@ -1,10 +1,16 @@
-use super::{Store, now};
+use super::{
+    Store,
+    benchmarks::utc_ms,
+    now,
+    webhooks::{Event, capacity_restored, emit, once},
+};
 use crate::worker::SlotRecord;
 use anyhow::Result;
 use inferic_protocol::{PhaseStatus, WorkerPhase};
 use inferic_provider::Offer;
 use rusqlite::{OptionalExtension, Row, Transaction, named_params, params};
 use serde::Serialize;
+use serde_json::json;
 use uuid::Uuid;
 
 pub enum WorkerEnd {
@@ -301,8 +307,58 @@ impl Store {
                 .take(4000)
                 .collect();
         }
-        let db = self.0.lock().unwrap();
-        save_phase(&db, &id.to_string(), &update)
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = id.to_string();
+        save_phase(&tx, &id, &update)?;
+        let failure = match (
+            update.key.split('/').next().unwrap_or_default(),
+            update.status,
+        ) {
+            ("gpu_export", PhaseStatus::Failed) => {
+                Some((Event::CheckpointSaveFailed, "gpu_cache", "recompute_prefix"))
+            }
+            ("request_save", PhaseStatus::Failed) => Some((
+                Event::CheckpointSaveFailed,
+                "request_data",
+                "request_failed",
+            )),
+            ("input_backup", PhaseStatus::Failed) => Some((
+                Event::CheckpointSaveFailed,
+                "request_input",
+                "continue_without_backup",
+            )),
+            ("gpu_import", PhaseStatus::Skipped | PhaseStatus::Failed) => Some((
+                Event::CheckpointRestoreFailed,
+                "gpu_cache",
+                "recompute_prefix",
+            )),
+            ("request_restore", PhaseStatus::Failed) => Some((
+                Event::CheckpointRestoreFailed,
+                "request_data",
+                "request_failed",
+            )),
+            _ => None,
+        };
+        if let Some((event, checkpoint, action)) = failure
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM spot_workers WHERE id=? AND ended_at IS NULL)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            once(
+                &tx,
+                &format!("checkpoint:{id}:{}", update.key),
+                event,
+                json!({
+                    "worker_id":id,"checkpoint":checkpoint,"action":action
+                }),
+                utc_ms(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
     }
 
     pub fn worker_ready(&self, id: Uuid, elapsed_ms: u64) -> Result<()> {
@@ -315,7 +371,9 @@ impl Store {
         )? > 0 {
             super::costs::gpu_start(&tx, &id)?;
             entry(&tx, &id, "phase", "Worker passed readiness checks", Some(elapsed_ms), None)?;
+            emit(&tx, Event::WorkerReady, json!({"worker_id":id,"ready_ms":elapsed_ms}), utc_ms())?;
         }
+        capacity_restored(&tx, &id, utc_ms())?;
         lifecycle(
             &tx,
             &id,
@@ -338,7 +396,23 @@ impl Store {
     ) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
-        entry(&tx, &id.to_string(), level, message, elapsed_ms, bytes)?;
+        let id = id.to_string();
+        entry(&tx, &id, level, message, elapsed_ms, bytes)?;
+        if level == "preemption"
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM spot_workers WHERE id=? AND ended_at IS NULL)",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            once(
+                &tx,
+                &format!("spot:{id}"),
+                Event::SpotInterruption,
+                json!({"worker_id":id,"reason":"provider_confirmed"}),
+                utc_ms(),
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -360,11 +434,25 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn worker_was_ready(&self, id: Uuid) -> Result<bool> {
+        Ok(self.0.lock().unwrap().query_row(
+            "SELECT EXISTS(SELECT 1 FROM spot_workers WHERE id=? AND ready_ms IS NOT NULL)",
+            [id.to_string()],
+            |row| row.get(0),
+        )?)
+    }
+
     pub fn worker_releasing(&self, id: Uuid, outcome: &str, end: WorkerEnd) -> Result<()> {
         let failed = !matches!(end, WorkerEnd::Released);
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let id = id.to_string();
+        let lost = matches!(end, WorkerEnd::Failed)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM spot_workers WHERE id=? AND state='ready')",
+                [&id],
+                |r| r.get::<_, bool>(0),
+            )?;
         if tx.execute(
             "UPDATE spot_workers SET state='releasing', outcome=?, failed=? WHERE id=? AND state IN ('allocating', 'booting', 'ready', 'draining')",
             params![outcome, failed, id],
@@ -372,6 +460,9 @@ impl Store {
             entry(&tx, &id, if failed { "error" } else { "info" }, outcome, None, None)?;
             if matches!(end, WorkerEnd::Failed) {
                 super::spot_penalties::record(&tx, &id)?;
+            }
+            if lost {
+                emit(&tx, Event::WorkerLost, json!({"worker_id":id,"reason":"unexpected_worker_exit"}), utc_ms())?;
             }
             close_running_phases(&tx, &id, failed, outcome)?;
             lifecycle(&tx, &id, "release", "Release Nebius resources", PhaseStatus::Running, None)?;
@@ -498,6 +589,30 @@ impl Store {
         )?)
     }
 
+    pub(crate) fn notify_overdue_cleanup(&self, id: Uuid) -> Result<()> {
+        let mut db = self.0.lock().unwrap();
+        let tx = db.transaction()?;
+        let id = id.to_string();
+        let deadline = now().saturating_sub(120);
+        let pending: Option<bool> = tx.query_row(
+            "SELECT vm_gone FROM worker_cleanup JOIN spot_workers USING (id) WHERE id=? AND queued_at<=?",
+            params![id,deadline as i64], |r| r.get(0),
+        ).optional()?;
+        if let Some(vm_gone) = pending {
+            once(
+                &tx,
+                &format!("cleanup:{id}"),
+                Event::WorkerShutdownFailed,
+                json!({
+                    "worker_id":id,"reason":"cleanup_overdue","vm_confirmed_stopped":vm_gone,"retrying":true
+                }),
+                utc_ms(),
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn finish_spot_worker(&self, id: Uuid) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
@@ -515,6 +630,29 @@ impl Store {
         tx.execute("DELETE FROM worker_cleanup WHERE id=?", [&id])?;
         if finished > 0 {
             super::costs::worker_end(&tx, &id)?;
+            let stopped = tx.query_row(
+                "SELECT outcome, failed, EXISTS(SELECT 1 FROM spot_worker_entries WHERE worker_id=?1 AND level='preemption')
+                 FROM spot_workers WHERE id=?1 AND (instance_id IS NOT NULL OR ready_ms IS NOT NULL
+                     OR EXISTS(SELECT 1 FROM cost_worker WHERE id=?1 AND gpu_start IS NOT NULL))",
+                [&id], |r| Ok((r.get::<_,Option<String>>(0)?,r.get::<_,bool>(1)?,r.get::<_,bool>(2)?))
+            ).optional()?;
+            if let Some((outcome, failed, preempted)) = stopped {
+                let reason = match (outcome.as_deref(), failed, preempted) {
+                    (_, _, true) => "spot_interruption",
+                    (Some("Worker released after spending limit"), _, _) => "spending_limit",
+                    (Some("Worker released after gateway pause"), _, _) => "paused",
+                    (Some("Worker reached the idle timeout"), _, _) => "idle",
+                    (Some("Worker stopped by an administrator"), _, _) => "operator_stop",
+                    (_, true, _) => "worker_failure_or_restart",
+                    _ => "released",
+                };
+                emit(
+                    &tx,
+                    Event::WorkerStopped,
+                    json!({"worker_id":id,"reason":reason}),
+                    utc_ms(),
+                )?;
+            }
             lifecycle(
                 &tx,
                 &id,

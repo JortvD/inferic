@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Set daily and monthly UTC spending limits for managed GPU time. Inferic blocks new inference at either limit, lets active requests finish, and releases its workers before accepting requests again.
+- Configure multiple signed HTTPS webhooks with independent subscriptions to spending, worker lifecycle, checkpoint, and inference health events. Deliveries retry in the background and survive gateway restarts.
+
 - Add OpenAI-compatible Chat Completions with streaming and JSON replies that recover after worker interruptions. Copy the full endpoint URL from the signed-in dashboard.
 - Retry loading benchmark evidence after transient failures and disable Older while the next benchmark page loads.
 - Show estimated inference costs in dashboard metric tiles and display GPU memory, spot penalties, scores, and hourly prices in compact Offers rows.

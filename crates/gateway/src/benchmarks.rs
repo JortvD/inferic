@@ -34,6 +34,9 @@ fn eligible(app: &App, reservation: &Reservation) -> Result<Arc<Worker>, &'stati
     if reservation.current.is_some() {
         return Err("A benchmark already reserves the worker");
     }
+    if app.budget.borrow().blocked() {
+        return Err("A spending limit is blocking inference");
+    }
     if app.paused.load(Ordering::Acquire) {
         return Err("Inference is paused");
     }
@@ -74,6 +77,10 @@ pub async fn start(
     same_origin(&headers)?;
     let id = Uuid::new_v4();
     let mut reservation = app.benchmark.lock().unwrap();
+    let budget = crate::budget::check(&app).map_err(internal)?;
+    if budget.blocked() {
+        return Err(crate::budget::rejection(&budget));
+    }
     let worker =
         eligible(&app, &reservation).map_err(|reason| api_error(StatusCode::CONFLICT, reason))?;
     app.store

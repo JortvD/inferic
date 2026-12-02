@@ -12,6 +12,7 @@ pub(crate) enum Status {
     Incomplete,
     Failed,
     Cancelled,
+    BudgetBlocked,
     GatewayRestarted,
 }
 
@@ -23,6 +24,7 @@ impl Status {
             Self::Incomplete => "Incomplete",
             Self::Failed => "Failed",
             Self::Cancelled => "Cancelled",
+            Self::BudgetBlocked => "Budget blocked",
             Self::GatewayRestarted => "Gateway restarted",
         }
     }

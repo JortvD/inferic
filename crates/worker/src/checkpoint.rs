@@ -26,7 +26,10 @@ const BATCH_DELAY: Duration = Duration::from_millis(250);
 const OPERATION_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
-pub struct Failure;
+pub enum Failure {
+    Save,
+    Restore,
+}
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

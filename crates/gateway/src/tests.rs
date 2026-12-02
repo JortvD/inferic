@@ -108,6 +108,7 @@ fn app_with_store(store: store::Store) -> Shared {
         admission: crate::capacity::Limit::new(capacity.total_requests),
         active: crate::capacity::Limit::new(capacity.active_requests),
         paused: AtomicBool::new(paused),
+        budget: watch::channel(Default::default()).0,
         installing: AtomicBool::new(false),
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
@@ -1670,6 +1671,82 @@ async fn pause_rejects_new_requests_and_allows_queued_requests_to_run() {
     );
     assert_eq!(app.demand.load(Ordering::Acquire), 0);
     assert!(app.benchmark.lock().unwrap().idle_since.is_some());
+}
+
+#[tokio::test]
+async fn spending_limit_fences_queued_and_new_requests_while_active_inference_finishes() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let record = SlotRecord {
+        id: worker.id,
+        project: "project-fixture".into(),
+        staging: false,
+    };
+    let offer = inferic_provider::Offer {
+        project_id: record.project.clone(),
+        region: "eu-north1".into(),
+        platform: "gpu-h100-sxm".into(),
+        preset: "1gpu-16vcpu-200gb".into(),
+        gpu: "NVIDIA H100".into(),
+        count: 1,
+        vram_gb_per_gpu: 80,
+        gpu_hour_microusd: 3_600_000,
+    };
+    app.store
+        .start_spot_worker(worker.id, &record, "fixture", &offer, None)
+        .unwrap();
+    app.store.worker_ready(worker.id, 0).unwrap();
+    app.active.resize(1);
+    let public = public_router(app.clone());
+    let first = public.clone().oneshot(request()).await.unwrap();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected active inference");
+    };
+    let queued = public.clone().oneshot(request()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+
+    let budget = Request::post("/api/budget")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            r#"{"daily_microusd":1,"monthly_microusd":null}"#,
+        ))
+        .unwrap();
+    let saved = admin_router(app.clone()).oneshot(budget).await.unwrap();
+    assert_eq!(saved.status(), StatusCode::OK);
+    let blocked = public.oneshot(request()).await.unwrap();
+    assert_eq!(blocked.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value =
+        serde_json::from_slice(&to_bytes(blocked.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["error"]["code"], "inferic_spending_limit");
+    let body = tokio::time::timeout(
+        Duration::from_secs(2),
+        to_bytes(queued.into_body(), usize::MAX),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        sse_data(&body).last().unwrap()["response"]["error"]["code"],
+        "inferic_spending_limit"
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 1);
+
+    frame(
+        &worker,
+        id,
+        0,
+        None,
+        vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+    )
+    .await;
+    let body = to_bytes(first.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        sse_data(&body).last().unwrap()["type"],
+        "response.completed"
+    );
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    assert!(!app.needs_worker());
 }
 
 #[tokio::test]

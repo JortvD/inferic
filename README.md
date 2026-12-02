@@ -86,12 +86,34 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
 | Set the model context window and when Codex compacts | **Settings → Inference**. Automatic values use the worker KV cache budget. |
+| Limit GPU spending | **Settings → Costs → GPU spending limits** |
+| Send operational notifications | **Settings → Webhooks** |
 | Improve cost estimates | **Settings → Costs → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a key, check its usage and estimated cost, or select keys and choose **Revoke selected**. Administrators can filter by owner. |
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**.
 
 Before a planned restart, select **Settings → Worker → Drain for restart** and wait for **Paused**. Use **Drain and pause** to keep requests paused across restarts until you select **Allow launches**.
+
+## GPU spending limits
+
+Set either limit in **Settings → Costs → GPU spending limits**. Daily and monthly periods reset at midnight UTC at the start of the next day and month, respectively. Operators can leave either field blank to disable its limit. Estimates count recorded GPU allocation time, including idle time and shutdown, from the start of the current period. The dashboard identifies gaps in the estimate. Limits use known GPU spend and exclude disk, object storage, transfer, and other provider charges.
+
+At either limit, Inferic rejects new inference with HTTP 503 and code `inferic_spending_limit`. It releases queued requests from the queue, lets requests already running on the worker finish, and stops managed GPU workers. Spend can exceed the limit while requests finish or Nebius releases resources. When both limits allow inference again and cleanup is complete, the next request or active warm schedule can start a worker. Manual pause continues to apply.
+
+## Webhook notifications
+
+Add a destination in **Settings → Webhooks**, enter a public HTTPS URL, select its events, and save the signing secret in the receiver. Each destination can be enabled independently. You can rotate its secret at any time. Disabling, deleting, or changing the URL discards pending deliveries for that destination.
+
+Select spending warnings at 80%, limit hits, unblocking, changes to limits, or estimate coverage changes. Worker events include readiness, stop, confirmed spot interruption, exhausted provisioning attempts, unexpected loss, serving capacity and its recovery, and cleanup delayed for two minutes. Cleanup keeps retrying after an alert. Checkpoint events cover failed saves and restores that trigger fallback or fail a request. Aggregate inference health uses completed five-minute UTC windows with at least 20 eligible request outcomes. A 20% failure rate opens an incident, and two consecutive eligible windows below 10% close it. Client cancellations, invalid requests, and spending-limit rejections are excluded.
+
+The gateway sends an HTTPS POST with a JSON body containing `version` (currently `1`), `id`, `type`, `timestamp` (UTC), and `data`. Incident and recovery events share `data.incident_id`. To verify delivery:
+
+1. Read the Unix timestamp in seconds from `Inferic-Timestamp` and reject timestamps outside your replay tolerance.
+2. Compute HMAC-SHA256 with the signing secret as literal UTF-8 bytes over the timestamp as sent, a period, and the raw body bytes. Compare `sha256=<hex digest>` to `Inferic-Signature` using a constant-time comparison.
+3. Deduplicate using `Inferic-Event-Id`, which matches the body’s `id` and stays the same across retry attempts. Return a 2xx status after accepting the event.
+
+Delivery runs concurrently across destinations with a five-second timeout per attempt. Connection errors, timeouts, HTTP 408, 429, and 5xx retry for up to 24 hours with backoff and applicable `Retry-After` headers. The gateway supports 32 destinations and queues up to 128 events per destination. Delivery status appears in Settings and queue overflow or expiry appears in gateway diagnostics.
 
 ## Persistent Codex profile
 

@@ -104,6 +104,19 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/requests", get(request_history))
         .route("/api/costs", get(costs))
         .route("/api/costs/rates", post(save_cost_rates))
+        .route(
+            "/api/budget",
+            get(crate::budget::status).post(crate::budget::save),
+        )
+        .route(
+            "/api/webhooks",
+            get(crate::webhooks::list).post(crate::webhooks::create),
+        )
+        .route(
+            "/api/webhooks/{id}",
+            post(crate::webhooks::edit).delete(crate::webhooks::remove),
+        )
+        .route("/api/webhooks/{id}/rotate", post(crate::webhooks::rotate))
         .route("/api/requests/{id}/timeline", get(request_timeline))
         .route("/api/metrics", get(metrics::history))
         .route("/api/install", post(install))

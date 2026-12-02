@@ -1,5 +1,6 @@
 pub(crate) mod accounts;
 pub(crate) mod benchmarks;
+pub(crate) mod budget;
 mod checkpoints;
 pub(crate) mod costs;
 pub(crate) mod dashboard;
@@ -7,6 +8,7 @@ mod keys;
 pub(crate) mod request_history;
 pub(crate) mod spot_penalties;
 pub(crate) mod timelines;
+pub(crate) mod webhooks;
 mod worker_resources;
 mod workers;
 pub use workers::{WorkerDetail, WorkerEnd, WorkerPage, WorkerRecord};
@@ -114,6 +116,8 @@ impl Store {
         spot_penalties::upgrade(&upgrade)?;
         costs::upgrade(&upgrade)?;
         upgrade.execute_batch(checkpoints::SCHEMA)?;
+        upgrade.execute_batch(webhooks::SCHEMA)?;
+        budget::upgrade(&upgrade)?;
         upgrade.commit()?;
         let legacy: bool = db.query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name IN ('requests', 'frames') AND type='table')",
@@ -220,12 +224,24 @@ impl Store {
         self.end_with_timing(id, outcome, output_tokens, None)
     }
 
+    #[cfg(test)]
     pub fn end_with_timing(
         &self,
         id: Uuid,
         outcome: &str,
         output_tokens: u64,
         timing: Option<&crate::request_timing::RequestTiming>,
+    ) -> Result<()> {
+        self.end_with_health(id, outcome, output_tokens, timing, None)
+    }
+
+    pub(crate) fn end_with_health(
+        &self,
+        id: Uuid,
+        outcome: &str,
+        output_tokens: u64,
+        timing: Option<&crate::request_timing::RequestTiming>,
+        health: Option<bool>,
     ) -> Result<()> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
@@ -235,6 +251,9 @@ impl Store {
             |row| row.get(0),
         ).optional()?;
         if key_id.is_some() {
+            if let Some(failed) = health {
+                webhooks::inference_outcome(&tx, failed, benchmarks::utc_ms())?;
+            }
             costs::terminal(
                 &tx,
                 &id.to_string(),
@@ -246,6 +265,7 @@ impl Store {
                 "Completed" => "completed",
                 "Incomplete" => "incomplete",
                 "Cancelled" => "client_cancelled",
+                "Budget blocked" => "spending_limit",
                 _ => "inference_failed",
             };
             timelines::insert(
@@ -307,42 +327,46 @@ impl Store {
     }
 
     pub fn seal(&self, key: &[u8; 32], name: &str, value: &impl Serialize) -> Result<()> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let mut nonce = [0u8; 12];
-        OsRng.fill_bytes(&mut nonce);
-        let cipher =
-            Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("invalid config encryption key"))?;
-        let plain = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
-        let encrypted = cipher
-            .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
-            .map_err(|_| anyhow!("could not encrypt provider credentials"))?;
-        self.put(
-            name,
-            &STANDARD.encode([nonce.as_slice(), &encrypted].concat()),
-        )
+        self.put(name, &encrypt(key, value)?)
     }
 
     pub fn unseal<T: DeserializeOwned>(&self, key: &[u8; 32], name: &str) -> Result<Option<T>> {
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let Some(encoded) = self.get::<String>(name)? else {
-            return Ok(None);
-        };
-        let bytes = STANDARD
-            .decode(encoded)
-            .context("invalid encrypted provider record")?;
-        if bytes.len() < 12 {
-            return Err(anyhow!("invalid encrypted provider record"));
-        }
-        let (nonce, data) = bytes.split_at(12);
-        let cipher =
-            Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("invalid config encryption key"))?;
-        let plain = zeroize::Zeroizing::new(
-            cipher
-                .decrypt(Nonce::from_slice(nonce), data)
-                .map_err(|_| anyhow!("provider credentials could not be decrypted"))?,
-        );
-        Ok(Some(serde_json::from_slice(&plain)?))
+        self.get::<String>(name)?
+            .map(|encoded| decrypt(key, &encoded))
+            .transpose()
     }
+}
+
+fn encrypt(key: &[u8; 32], value: &impl Serialize) -> Result<String> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let mut nonce = [0u8; 12];
+    OsRng.fill_bytes(&mut nonce);
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("invalid config encryption key"))?;
+    let plain = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
+    let encrypted = cipher
+        .encrypt(Nonce::from_slice(&nonce), plain.as_slice())
+        .map_err(|_| anyhow!("could not encrypt gateway configuration"))?;
+    Ok(STANDARD.encode([nonce.as_slice(), &encrypted].concat()))
+}
+
+fn decrypt<T: DeserializeOwned>(key: &[u8; 32], encoded: &str) -> Result<T> {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let bytes = STANDARD
+        .decode(encoded)
+        .context("invalid encrypted configuration")?;
+    if bytes.len() < 12 {
+        return Err(anyhow!("invalid encrypted configuration"));
+    }
+    let (nonce, data) = bytes.split_at(12);
+    let cipher =
+        Aes256Gcm::new_from_slice(key).map_err(|_| anyhow!("invalid config encryption key"))?;
+    let plain = zeroize::Zeroizing::new(
+        cipher
+            .decrypt(Nonce::from_slice(nonce), data)
+            .map_err(|_| anyhow!("gateway configuration could not be decrypted"))?,
+    );
+    Ok(serde_json::from_slice(&plain)?)
 }
 
 pub fn now() -> u64 {

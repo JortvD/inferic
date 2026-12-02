@@ -12,6 +12,8 @@ const NebiusSettings = lazy(() => import("./NebiusSettings"));
 
 const CostRates = lazy(() => import("./CostRates"));
 
+const WebhookSettings = lazy(() => import("./WebhookSettings"));
+
 const Users = lazy(() => import("@/features/users/UsersPage"));
 
 export const settingsGroups = [
@@ -57,7 +59,18 @@ export const settingsGroups = [
         id: "costs",
         Page: CostRates,
         label: "Costs",
-        description: "Set the cloud rates used in inference cost estimates.",
+        description: "Set GPU spending limits and the cloud rates used in cost estimates.",
+      },
+    ],
+  },
+  {
+    title: "Notifications",
+    entries: [
+      {
+        id: "webhooks",
+        Page: WebhookSettings,
+        label: "Webhooks",
+        description: "Send signed notifications to public HTTPS endpoints.",
       },
     ],
   },

@@ -66,7 +66,7 @@ export function RequestFilters({
         <Field label="Status">
           <Select {...input("status")}>
             <option value="">All statuses</option>
-            {["Running", "Completed", "Incomplete", "Failed", "Cancelled", "Gateway restarted"].map(
+            {["Running", "Completed", "Incomplete", "Failed", "Cancelled", "Budget blocked", "Gateway restarted"].map(
               (status) => (
                 <option key={status} value={status.toLowerCase().replace(" ", "_")}>
                   {status}

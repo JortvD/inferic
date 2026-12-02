@@ -587,3 +587,65 @@ async fn cold_start_attribution_excludes_followers_schedule_and_replacement() {
     .await
     .expect("LoopbackWorker should exercise cold-start attribution");
 }
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn worker_resources_survive_release_and_gateway_restart() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let RunningWorker {
+            wire: mut worker,
+            id,
+            lifecycle,
+            ..
+        } = gateway.start_worker(&app).await;
+        let resources = |cpu| Report::Resources {
+            sample: inferic_protocol::WorkerResources {
+                cpu_percent: Some(cpu),
+                gpu_percent: Some(84.0),
+                ram_used_bytes: Some(14 << 30),
+                ram_total_bytes: Some(224 << 30),
+                vram_used_bytes: Some(40 << 30),
+                vram_total_bytes: Some(180 << 30),
+                output_tokens_per_second: Some(51.0),
+                prefill_tokens_per_second: None,
+            },
+        };
+        let path = format!("/api/workers/{id}/resources");
+        for (number, cpu) in [21.0, 37.0].into_iter().enumerate() {
+            worker.send(resources(cpu)).await;
+            while gateway.get(&path).await.as_array().unwrap().len() <= number {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        gateway.pause().await;
+        lifecycle.await.unwrap().unwrap();
+        app.store
+            .worker_releasing(id, "fixture ended", false)
+            .unwrap();
+        app.store.finish_spot_worker(id).unwrap();
+        let saved = gateway.get(&path).await;
+        assert_eq!(saved[0]["cpu_percent"], 21.0);
+        assert_eq!(saved[1]["cpu_percent"], 37.0);
+        assert_eq!(saved[1]["gpu_percent"], 84.0);
+        assert_eq!(saved[1]["ram_used_bytes"], 14_u64 << 30);
+        assert_eq!(saved[1]["vram_used_bytes"], 40_u64 << 30);
+        assert!(saved[1].get("output_tokens_per_second").is_none());
+        assert_eq!(
+            gateway.get(&format!("/api/workers/{id}")).await["worker"]["state"],
+            "released"
+        );
+
+        drop((worker, gateway, app));
+        let reopened = crate::store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+        let restarted = super::app_with_store(reopened);
+        let gateway = LoopbackGateway::start(&restarted).await;
+        assert_eq!(gateway.get(&path).await, saved);
+        assert_eq!(gateway.get(&format!("{path}?minutes=1")).await, saved);
+    })
+    .await
+    .expect("LoopbackWorker telemetry should survive release and restart");
+}

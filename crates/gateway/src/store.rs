@@ -6,6 +6,7 @@ mod keys;
 pub(crate) mod readiness;
 pub(crate) mod request_history;
 pub(crate) mod timelines;
+mod worker_resources;
 mod workers;
 pub use workers::{WorkerDetail, WorkerPage, WorkerRecord};
 
@@ -121,6 +122,7 @@ impl Store {
                 id TEXT PRIMARY KEY REFERENCES request_timings(id), numeric_json TEXT NOT NULL
             );",
         )?;
+        upgrade.execute_batch(worker_resources::SCHEMA)?;
         upgrade.execute_batch(timelines::SCHEMA)?;
         upgrade.execute_batch(readiness::SCHEMA)?;
         readiness::record_failed_probes(&upgrade, None)?;

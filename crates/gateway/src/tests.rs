@@ -74,6 +74,10 @@ fn test_manifest() -> artifacts::Manifest {
 pub(super) fn app(dir: &TestDir) -> Shared {
     let store = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
     store.seed_api_key(TOKEN, None).unwrap();
+    app_with_store(store)
+}
+
+fn app_with_store(store: store::Store) -> Shared {
     let capacity = crate::capacity::CapacitySettings::default();
     Arc::new(App {
         store,

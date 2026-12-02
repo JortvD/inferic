@@ -749,6 +749,11 @@ async fn worker_socket(app: Shared, id: Uuid, runner: Option<Uuid>, socket: WebS
                         }
                         Report::Resources { sample } => {
                             app.metrics.worker_sample(id, sample);
+                            record_spot(app.store.record_worker_resources(
+                                id,
+                                crate::store::benchmarks::utc_ms(),
+                                sample,
+                            ));
                         }
                         Report::Ready { context } => {
                             if context == artifacts::CONTEXT_LIMIT {

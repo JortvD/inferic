@@ -109,6 +109,7 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/gpu-scores", post(gpu_scores))
         .route("/api/workers", get(workers))
         .route("/api/workers/{id}", get(worker_history))
+        .route("/api/workers/{id}/resources", get(worker_resources))
         .route_service("/", ServeFile::new(format!("{web}/index.html")))
         .route_service("/benchmarks", ServeFile::new(format!("{web}/index.html")))
         .route_service(
@@ -259,6 +260,37 @@ async fn worker_history(
         .map_err(internal)?
         .map(Json)
         .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))
+}
+
+#[derive(Deserialize)]
+struct WorkerResourcesQuery {
+    minutes: Option<u16>,
+}
+
+async fn worker_resources(
+    State(app): State<Shared>,
+    Path(id): Path<Uuid>,
+    Query(query): Query<WorkerResourcesQuery>,
+) -> Result<impl IntoResponse, ApiError> {
+    if query
+        .minutes
+        .is_some_and(|minutes| !(1..=1440).contains(&minutes))
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Choose a range from 1 to 1440 minutes.",
+        ));
+    }
+    let samples =
+        tokio::task::spawn_blocking(move || app.store.worker_resources(id, query.minutes))
+            .await
+            .map_err(|error| internal(error.into()))?
+            .map_err(internal)?
+            .ok_or_else(|| api_error(StatusCode::NOT_FOUND, "spot worker not found"))?;
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(samples),
+    ))
 }
 
 async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {

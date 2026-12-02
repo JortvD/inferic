@@ -103,6 +103,7 @@ fn app_with_store(store: store::Store) -> Shared {
         checkpoints_ready: AtomicBool::new(true),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(900),
+        allocation_timeout_secs: Mutex::new(crate::runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS),
         warm_schedule: Mutex::new(
             crate::warm_schedule::ScheduleSettings::default()
                 .build()
@@ -3142,6 +3143,47 @@ async fn default_capacity_dispatches_160_and_keeps_32_queue_slots() {
         StatusCode::TOO_MANY_REQUESTS
     );
     drop(admitted);
+}
+
+#[tokio::test]
+async fn allocation_timeout_setting_validates_and_persists() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = admin_router(app);
+    let status = || Request::get("/api/status").body(Body::empty()).unwrap();
+    let response = router.clone().oneshot(status()).await.unwrap();
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(data["allocation_timeout_seconds"], 120);
+
+    for (seconds, expected) in [
+        (0, StatusCode::BAD_REQUEST),
+        (180, StatusCode::NO_CONTENT),
+        (541, StatusCode::BAD_REQUEST),
+    ] {
+        let request = Request::post("/api/worker/allocation-timeout")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({"allocation_timeout_seconds": seconds}).to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            router.clone().oneshot(request).await.unwrap().status(),
+            expected
+        );
+    }
+
+    let response = router.oneshot(status()).await.unwrap();
+    let data: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(data["allocation_timeout_seconds"], 180);
+    let reopened = store::Store::open(&dir.0.join("fixture.sqlite")).unwrap();
+    assert_eq!(
+        reopened
+            .get::<u64>(crate::runtime::ALLOCATION_TIMEOUT_SETTING)
+            .unwrap(),
+        Some(180)
+    );
 }
 
 #[tokio::test]

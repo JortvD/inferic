@@ -21,6 +21,9 @@ use tokio::{
 use uuid::Uuid;
 
 const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(60);
+pub(crate) const ALLOCATION_TIMEOUT_SETTING: &str = "allocation_timeout_secs";
+pub(crate) const DEFAULT_ALLOCATION_TIMEOUT_SECS: u64 = 120;
+pub(crate) const WORKER_STARTUP_TIMEOUT_SECS: u64 = 540;
 
 pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(
@@ -691,14 +694,17 @@ async fn run_gpu(
     events: &mut mpsc::UnboundedReceiver<SlotEvent>,
 ) -> Result<&'static str> {
     let began = Instant::now();
-    let allocation_deadline = began + Duration::from_secs(60);
-    let boot_deadline = began + Duration::from_secs(540);
+    let allocation_timeout_secs = *app.allocation_timeout_secs.lock().unwrap();
+    let allocation_deadline = began + Duration::from_secs(allocation_timeout_secs);
+    let boot_deadline = began + Duration::from_secs(WORKER_STARTUP_TIMEOUT_SECS);
     let instance =
         match tokio::time::timeout_at(allocation_deadline, project.start_worker(&request)).await {
             Ok(result) => result?,
             Err(error) => {
                 return Err(error).with_context(|| {
-                    format!("{provider_name} did not allocate within 60 seconds")
+                    format!(
+                        "{provider_name} did not allocate within {allocation_timeout_secs} seconds"
+                    )
                 });
             }
         };
@@ -829,7 +835,7 @@ async fn run_gpu(
         }
         ensure!(
             allocated || Instant::now() < allocation_deadline,
-            "{provider_name} did not allocate within 60 seconds"
+            "{provider_name} did not allocate within {allocation_timeout_secs} seconds"
         );
         ensure!(
             boot_completed || Instant::now() < boot_deadline,
@@ -1260,6 +1266,45 @@ pub(crate) mod tests {
         request.id = id;
         let project = SlowProvider(tokio::sync::Notify::new());
         run_gpu(&app, &project, "loopback", request, &mut events).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn worker_allocation_uses_the_timeout_at_launch() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        app.demand.store(1, Ordering::Release);
+        let project = SlowProvider(tokio::sync::Notify::new());
+        let (_send, mut events) = mpsc::unbounded_channel();
+        let run = run_gpu(&app, &project, "fixture", instance_request(), &mut events);
+        tokio::pin!(run);
+
+        assert!(
+            tokio::time::timeout(Duration::from_secs(119), &mut run)
+                .await
+                .is_err()
+        );
+        *app.allocation_timeout_secs.lock().unwrap() = 3;
+        let error = tokio::time::timeout(Duration::from_secs(2), &mut run)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "fixture did not allocate within 120 seconds"
+        );
+
+        let (_send, mut events) = mpsc::unbounded_channel();
+        let error = tokio::time::timeout(
+            Duration::from_secs(4),
+            run_gpu(&app, &project, "fixture", instance_request(), &mut events),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "fixture did not allocate within 3 seconds"
+        );
     }
 
     #[tokio::test(start_paused = true)]

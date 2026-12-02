@@ -110,6 +110,10 @@ fn dashboard_routes(app: Shared) -> Router {
         .route("/api/worker/pause", post(pause))
         .route("/api/worker/placement", get(placement).post(save_placement))
         .route("/api/worker/settings", post(settings))
+        .route(
+            "/api/worker/allocation-timeout",
+            post(save_allocation_timeout),
+        )
         .route("/api/worker/schedule", post(save_warm_schedule))
         .route("/api/worker/capacity", post(save_capacity))
         .route("/api/worker/gpu-scores", post(gpu_scores))
@@ -370,6 +374,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "paused": paused,
         "requests": requests,
         "idle_seconds": *app.idle_secs.lock().unwrap(),
+        "allocation_timeout_seconds": *app.allocation_timeout_secs.lock().unwrap(),
         "capacity": *app.capacity.lock().unwrap(),
     })))
 }
@@ -861,6 +866,34 @@ async fn settings(
         .map_err(internal)?;
     *app.idle_secs.lock().unwrap() = value.idle_seconds;
     app.wake.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AllocationTimeout {
+    allocation_timeout_seconds: u64,
+}
+
+async fn save_allocation_timeout(
+    State(app): State<Shared>,
+    headers: HeaderMap,
+    Json(value): Json<AllocationTimeout>,
+) -> Result<StatusCode, ApiError> {
+    same_origin(&headers)?;
+    let seconds = value.allocation_timeout_seconds;
+    let maximum = runtime::WORKER_STARTUP_TIMEOUT_SECS;
+    if !(1..=maximum).contains(&seconds) {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            format!("allocation timeout must be 1 to {maximum} seconds"),
+        ));
+    }
+    let mut timeout = app.allocation_timeout_secs.lock().unwrap();
+    app.store
+        .put(runtime::ALLOCATION_TIMEOUT_SETTING, &seconds)
+        .map_err(internal)?;
+    *timeout = seconds;
     Ok(StatusCode::NO_CONTENT)
 }
 

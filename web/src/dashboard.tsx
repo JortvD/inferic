@@ -115,6 +115,7 @@ export interface Status {
   paused: boolean;
   requests: number;
   idle_seconds: number;
+  allocation_timeout_seconds: number;
   capacity: CapacitySettings;
   gpu_scores: Record<string, number>;
   spot_penalty: SpotPenaltySettings;

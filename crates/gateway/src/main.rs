@@ -71,6 +71,9 @@ async fn main() -> Result<()> {
     let owner = store.get("owner")?.unwrap_or_else(Uuid::new_v4);
     store.put("owner", &owner)?;
     let idle_secs = store.get("idle_secs")?.unwrap_or(900);
+    let allocation_timeout_secs = store
+        .get(runtime::ALLOCATION_TIMEOUT_SETTING)?
+        .unwrap_or(runtime::DEFAULT_ALLOCATION_TIMEOUT_SECS);
     let paused = store.get("paused")?.unwrap_or(false);
     let manifest = store::cached_manifest(&store)?;
     let staging = if manifest.is_some() {
@@ -103,6 +106,7 @@ async fn main() -> Result<()> {
         checkpoints_ready: AtomicBool::new(false),
         staging_requested: AtomicBool::new(false),
         idle_secs: Mutex::new(idle_secs),
+        allocation_timeout_secs: Mutex::new(allocation_timeout_secs),
         warm_schedule: Mutex::new(warm_schedule),
         status: Mutex::new(Dashboard {
             staging,

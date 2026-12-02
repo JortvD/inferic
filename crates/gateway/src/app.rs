@@ -43,6 +43,7 @@ pub(crate) struct App {
     pub(crate) checkpoints_ready: AtomicBool,
     pub(crate) staging_requested: AtomicBool,
     pub(crate) idle_secs: Mutex<u64>,
+    pub(crate) allocation_timeout_secs: Mutex<u64>,
     pub(crate) warm_schedule: Mutex<crate::warm_schedule::Schedule>,
     pub(crate) status: Mutex<Dashboard>,
 }

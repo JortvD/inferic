@@ -59,6 +59,18 @@ export function WorkerSettings() {
             </label>
             <Button type="submit" disabled={working}>Save</Button>
           </form>
+          <form className="flex flex-wrap items-center gap-2" onSubmit={event => {
+            event.preventDefault();
+            const values = new FormData(event.currentTarget);
+            void act("/api/worker/allocation-timeout", { allocation_timeout_seconds: Number(values.get("allocation")) });
+          }}>
+            <label className="flex items-center gap-2 text-sm text-slate-700">Allocation timeout
+              <Input key={status.allocation_timeout_seconds} className="w-18 tabular-nums" type="number" name="allocation"
+                min="1" max="540" step="1" defaultValue={status.allocation_timeout_seconds} required />
+              <span>s</span>
+            </label>
+            <Button type="submit" disabled={working}>Save allocation timeout</Button>
+          </form>
           <Button disabled={working || !status.artifact_ready} onClick={() => void act("/api/worker/pause", { paused: !status.paused })}>
             {status.paused ? "Allow launches" : "Drain and pause"}
           </Button>

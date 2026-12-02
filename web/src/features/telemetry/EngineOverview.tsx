@@ -1,7 +1,8 @@
+import { formatCount } from "@/lib/format";
 import { Card } from "@/components/Card";
 import { MetricTiles } from "@/components/MetricTiles";
 
-import { count, percentage, rate } from "./format";
+import { percentage, rate } from "./format";
 import type { EngineCounters, EngineResources, LiveHistory } from "./types";
 
 export function EngineOverview({
@@ -38,20 +39,20 @@ export function EngineOverview({
           [
             "Engine batch",
             engine?.running != null || engine?.waiting != null
-              ? `${count(engine?.running)} running · ${count(engine?.waiting)} waiting · max ${count(engine?.max_num_seqs)}`
+              ? `${formatCount(engine?.running)} running · ${formatCount(engine?.waiting)} waiting · max ${formatCount(engine?.max_num_seqs)}`
               : "—",
           ],
           [
             "KV capacity",
-            engine?.kv_capacity_tokens != null ? count(engine.kv_capacity_tokens) + " tokens" : "—",
+            engine?.kv_capacity_tokens != null ? formatCount(engine.kv_capacity_tokens) + " tokens" : "—",
           ],
-          ["Engine preemptions", count(counters?.preemptions)],
+          ["Engine preemptions", formatCount(counters?.preemptions)],
           ["Queue / prefill p95", `${millis(timing?.queue_p95_ms)} / ${millis(timing?.prefill_p95_ms)}`],
           [
             "Finish reasons",
             counters?.finish_stop == null && counters?.finish_length == null && counters?.finish_abort == null
               ? "—"
-              : `${count(counters.finish_stop)} stop · ${count(counters.finish_length)} length · ${count(counters.finish_abort)} abort`,
+              : `${formatCount(counters.finish_stop)} stop · ${formatCount(counters.finish_length)} length · ${formatCount(counters.finish_abort)} abort`,
           ],
         ]}
       />

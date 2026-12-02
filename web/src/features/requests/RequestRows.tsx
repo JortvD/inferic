@@ -4,7 +4,7 @@ import { link } from "@/components/styles";
 import { CostValue } from "@/features/costs/CostValue";
 import type { Cost } from "@/features/costs/types";
 
-import { duration } from "./format";
+import { duration, formatResponseId } from "./format";
 import type { RequestTiming } from "./types";
 
 const date = new Intl.DateTimeFormat(undefined, {
@@ -16,7 +16,7 @@ const date = new Intl.DateTimeFormat(undefined, {
 });
 
 function requestHref(id: string) {
-  return `/requests?response_id=resp_${id.replaceAll("-", "")}#request-detail`;
+  return `/requests?response_id=${formatResponseId(id)}#request-detail`;
 }
 
 export function RequestRows({

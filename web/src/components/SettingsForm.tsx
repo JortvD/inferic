@@ -1,7 +1,8 @@
 import { useState } from "react";
 import type { ReactNode } from "react";
 
-import { errorMessage, post } from "@/lib/api";
+import { useAsyncAction } from "@/hooks/useAsyncAction";
+import { post } from "@/lib/api";
 
 import { Button } from "./Button";
 import { Card } from "./Card";
@@ -31,25 +32,17 @@ export function SettingsForm({
 }) {
   // Keep the form mounted when polling updates defaults while someone is editing.
   const [editVersion, setEditVersion] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  const { pending: busy, error, run } = useAsyncAction();
   const [saved, setSaved] = useState(false);
-  const [error, setError] = useState("");
 
-  async function save(fields: FormData) {
-    if (busy) return;
-    setBusy(true);
-    setSaved(false);
-    setError("");
-    try {
+  function save(fields: FormData) {
+    void run(async () => {
+      setSaved(false);
       await post(endpoint, payload(fields));
       await refresh?.();
       setEditVersion(null);
       setSaved(true);
-    } catch (problem) {
-      setError(errorMessage(problem));
-    } finally {
-      setBusy(false);
-    }
+    });
   }
 
   return (
@@ -62,7 +55,7 @@ export function SettingsForm({
         }}
         onSubmit={(event) => {
           event.preventDefault();
-          void save(new FormData(event.currentTarget));
+          save(new FormData(event.currentTarget));
         }}
       >
         {description && <p className={muted}>{description}</p>}

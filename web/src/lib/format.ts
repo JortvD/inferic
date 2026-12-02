@@ -22,3 +22,23 @@ const second = new Intl.DateTimeFormat(undefined, { dateStyle: "medium", timeSty
 export function formatDateTime(milliseconds: number, precision: "minute" | "second" = "minute") {
   return (precision === "second" ? second : minute).format(milliseconds);
 }
+
+const countFormat = new Intl.NumberFormat();
+
+export function formatCount(value: number | null | undefined) {
+  return value == null ? "—" : countFormat.format(value);
+}
+
+const byteUnits = [
+  { label: "B", divisor: 1 },
+  { label: "KiB", divisor: 2 ** 10 },
+  { label: "MiB", divisor: 2 ** 20 },
+  { label: "GiB", divisor: 2 ** 30 },
+  { label: "TiB", divisor: 2 ** 40 },
+] as const;
+
+export function byteUnit(bytes: number) {
+  if (bytes < 1024) return byteUnits[0];
+  const index = Math.min(Math.floor(Math.log2(bytes) / 10), byteUnits.length - 1);
+  return byteUnits[index] ?? byteUnits[0];
+}

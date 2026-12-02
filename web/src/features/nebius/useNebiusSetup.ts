@@ -1,6 +1,7 @@
 import { useState } from "react";
 
-import { errorMessage, post, readJson } from "@/lib/api";
+import { useAsyncAction } from "@/hooks/useAsyncAction";
+import { post, postJson } from "@/lib/api";
 
 import { downloadPublicKey, pem } from "./credentials";
 import type { Discovery, GatewayResult, SetupStep } from "./types";
@@ -27,43 +28,39 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
   const [access, setAccess] = useState("");
   const [secret, setSecret] = useState("");
   const [cap, setCap] = useState("");
-  const [working, setWorking] = useState(false);
   const [editing, setEditing] = useState(false);
-  const [error, setError] = useState("");
-  const [checking, setChecking] = useState(false);
   const [gatewayCheck, setGatewayCheck] = useState<GatewayResult | null>(null);
-  const [checkError, setCheckError] = useState("");
+  const { pending: working, error, run, clearError } = useAsyncAction();
+  const { pending: checking, error: checkError, run: runGatewayCheck } = useAsyncAction();
 
   const active = artifactReady || (!editing && (configured || step === 4 || (busy && !working))) ? 4 : step;
   function goTo(next: SetupStep) {
-    setError("");
+    clearError();
     setStep(next);
   }
 
-  async function generatePublicKey() {
-    setWorking(true);
-    setError("");
-    try {
-      const pair =
-        keyPair ??
-        (await window.crypto.subtle.generateKey(
-          {
-            name: "RSASSA-PKCS1-v1_5",
-            modulusLength: 4096,
-            publicExponent: new Uint8Array([1, 0, 1]),
-            hash: "SHA-256",
-          },
-          true,
-          ["sign", "verify"],
-        ));
-      const publicKey = await window.crypto.subtle.exportKey("spki", pair.publicKey);
-      setKeyPair(pair);
-      downloadPublicKey(pem(publicKey, "PUBLIC KEY"));
-    } catch {
-      setError("Could not generate the key. Open Inferic on localhost or over HTTPS and try again.");
-    } finally {
-      setWorking(false);
-    }
+  function generatePublicKey() {
+    return run(async () => {
+      try {
+        const pair =
+          keyPair ??
+          (await window.crypto.subtle.generateKey(
+            {
+              name: "RSASSA-PKCS1-v1_5",
+              modulusLength: 4096,
+              publicExponent: new Uint8Array([1, 0, 1]),
+              hash: "SHA-256",
+            },
+            true,
+            ["sign", "verify"],
+          ));
+        const publicKey = await window.crypto.subtle.exportKey("spki", pair.publicKey);
+        setKeyPair(pair);
+        downloadPublicKey(pem(publicKey, "PUBLIC KEY"));
+      } catch {
+        throw new Error("Could not generate the key. Open Inferic on localhost or over HTTPS and try again.");
+      }
+    });
   }
 
   function clearCredentials() {
@@ -75,10 +72,8 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
     setSecret("");
   }
 
-  async function connect() {
-    setWorking(true);
-    setError("");
-    try {
+  function connect() {
+    return run(async () => {
       let input: string;
       if (useFile && file) {
         input = await file.text();
@@ -97,11 +92,10 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
       } else {
         return;
       }
-      const response = await post("/api/install/projects", {
+      const result = await postJson<Discovery>("/api/install/projects", {
         credentials: input,
         anchor_project: anchor.trim(),
       });
-      const result = await readJson<Discovery>(response);
       setDiscovery(result);
       setCredentials(input);
       if (discovery?.service_account_id !== result.service_account_id) {
@@ -116,18 +110,12 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
             : (result.projects[0]?.id ?? "")),
       );
       goTo(2);
-    } catch (error) {
-      setError(errorMessage(error));
-    } finally {
-      setWorking(false);
-    }
+    });
   }
 
-  async function install() {
-    if (!discovery || !credentials) return;
-    setWorking(true);
-    setError("");
-    try {
+  function install() {
+    return run(async () => {
+      if (!discovery || !credentials) return;
       await post("/api/install", {
         credentials,
         anchor_project: discovery.anchor_project,
@@ -140,38 +128,21 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
       setEditing(false);
       goTo(4);
       await refresh();
-    } catch (error) {
-      setError(errorMessage(error));
-    } finally {
-      setWorking(false);
-    }
+    });
   }
 
-  async function retry() {
-    setWorking(true);
-    setError("");
-    try {
+  function retry() {
+    return run(async () => {
       await post("/api/install/retry", {});
       await refresh();
-    } catch (error) {
-      setError(errorMessage(error));
-    } finally {
-      setWorking(false);
-    }
+    });
   }
 
-  async function checkGateway() {
-    setChecking(true);
-    setGatewayCheck(null);
-    setCheckError("");
-    try {
-      const response = await post("/api/install/check-gateway", {});
-      setGatewayCheck(await readJson<GatewayResult>(response));
-    } catch (error) {
-      setCheckError(errorMessage(error));
-    } finally {
-      setChecking(false);
-    }
+  function checkGateway() {
+    return runGatewayCheck(async () => {
+      setGatewayCheck(null);
+      setGatewayCheck(await postJson<GatewayResult>("/api/install/check-gateway", {}));
+    });
   }
 
   const storageProject = discovery?.projects.find((project) => project.id === bucket);
@@ -210,7 +181,7 @@ export function useNebiusSetup({ busy, configured, bucketProject, artifactReady,
       setAnchor,
       toggleSource: () => {
         setUseFile(!useFile);
-        setError("");
+        clearError();
       },
       connect,
       generatePublicKey,

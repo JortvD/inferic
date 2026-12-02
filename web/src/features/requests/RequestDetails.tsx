@@ -1,11 +1,10 @@
+import { formatCount } from "@/lib/format";
 import { Card } from "@/components/Card";
 import { muted } from "@/components/styles";
 
 import { duration } from "./format";
 import { RequestTimeline } from "./timeline/RequestTimeline";
 import type { RequestTiming } from "./types";
-
-const count = (value?: number | null) => (value == null ? "—" : value.toLocaleString());
 
 const timingFields = [
   ["Body read", "body_read_ms"],
@@ -53,7 +52,7 @@ export function RequestDetails({ detail, admin }: { detail: RequestTiming; admin
           ).map(([label, value]) => (
             <div key={label}>
               <dt className="text-xs text-slate-600">{label}</dt>
-              <dd className="text-sm">{typeof value === "string" ? value : count(value)}</dd>
+              <dd className="text-sm">{typeof value === "string" ? value : formatCount(value)}</dd>
             </div>
           ))}
         </dl>

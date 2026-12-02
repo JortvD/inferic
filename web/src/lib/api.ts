@@ -14,7 +14,7 @@ export function errorMessage(error: unknown) {
 
 // The gateway owns the JSON schema. Decode at the transport boundary so that
 // the rest of the application can work with typed responses.
-export function readJson<T>(response: Response): Promise<T> {
+function readJson<T>(response: Response): Promise<T> {
   return response.json() as Promise<T>;
 }
 
@@ -58,4 +58,8 @@ export async function post(path: string, payload: object) {
   });
   await requireSuccess(response, "Request failed");
   return response;
+}
+
+export async function postJson<T>(path: string, payload: object) {
+  return readJson<T>(await post(path, payload));
 }

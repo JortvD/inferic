@@ -1,7 +1,8 @@
+import { formatCount } from "@/lib/format";
 import { Card } from "@/components/Card";
 import { MetricTiles } from "@/components/MetricTiles";
 
-import { count, duration, formatBytes, percentage } from "./format";
+import { duration, formatBytes, percentage } from "./format";
 import type { LiveHistory } from "./types";
 
 export function GatewayOverview({ history, minutes }: { history: LiveHistory | undefined; minutes: number }) {
@@ -18,7 +19,9 @@ export function GatewayOverview({ history, minutes }: { history: LiveHistory | u
         stats={[
           [
             "Admitted",
-            latest && gateway ? `${count(latest.live_requests)} / ${count(gateway.admission_limit)}` : "—",
+            latest && gateway
+              ? `${formatCount(latest.live_requests)} / ${formatCount(gateway.admission_limit)}`
+              : "—",
           ],
           [
             "Oldest queued request",
@@ -27,11 +30,11 @@ export function GatewayOverview({ history, minutes }: { history: LiveHistory | u
           [
             "Outcomes",
             totals
-              ? `${count(totals.completed)} completed · ${count(totals.failed)} failed · ${count(totals.incomplete)} incomplete`
+              ? `${formatCount(totals.completed)} completed · ${formatCount(totals.failed)} failed · ${formatCount(totals.incomplete)} incomplete`
               : "—",
           ],
-          ["Active keys", count(totals?.active_keys)],
-          ["Stream reconnects", count(history?.stream_reconnects)],
+          ["Active keys", formatCount(totals?.active_keys)],
+          ["Stream reconnects", formatCount(history?.stream_reconnects)],
           [
             "Process",
             gateway

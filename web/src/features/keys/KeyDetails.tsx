@@ -1,9 +1,10 @@
+import { formatCount } from "@/lib/format";
 import type { ReactNode } from "react";
 
 import { CostValue } from "@/features/costs/CostValue";
 import type { Cost } from "@/features/costs/types";
 
-import { count, formatTime } from "./format";
+import { formatTime } from "./format";
 import type { ApiKey } from "./types";
 
 export function KeyDetails({ apiKey, cost }: { apiKey: ApiKey; cost: Cost | undefined }) {
@@ -12,10 +13,10 @@ export function KeyDetails({ apiKey, cost }: { apiKey: ApiKey; cost: Cost | unde
     ["Inactivity revocation", apiKey.revoke_on_inactive ? "After 24 hours" : "Off"],
     ["Last used", formatTime(apiKey.last_used_at)],
     ...(apiKey.revoked_at !== null ? [["Revoked", formatTime(apiKey.revoked_at)] as [string, string]] : []),
-    ["Requests", count.format(apiKey.requests)],
-    ["Completed", count.format(apiKey.completed)],
-    ["Failed", count.format(apiKey.failed)],
-    ["Output tokens", count.format(apiKey.output_tokens)],
+    ["Requests", formatCount(apiKey.requests)],
+    ["Completed", formatCount(apiKey.completed)],
+    ["Failed", formatCount(apiKey.failed)],
+    ["Output tokens", formatCount(apiKey.output_tokens)],
   ];
   return (
     <div className="space-y-3 px-3 py-3 sm:px-5">
@@ -43,7 +44,7 @@ export function KeyDetails({ apiKey, cost }: { apiKey: ApiKey; cost: Cost | unde
           </div>
           <div>
             <dt className="text-xs text-slate-600">Completed in period</dt>
-            <dd>{cost ? count.format(cost.completed) : "—"}</dd>
+            <dd>{formatCount(cost?.completed)}</dd>
           </div>
         </dl>
       </div>

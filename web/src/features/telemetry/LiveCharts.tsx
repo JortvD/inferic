@@ -1,5 +1,6 @@
+import { formatCount } from "@/lib/format";
 import type { ReactNode } from "react";
-import { compact, dollars, percentAxis, rate, seconds, wholeNumber } from "./format";
+import { compact, dollars, percentAxis, rate, seconds } from "./format";
 import { MetricChart } from "./MetricChart";
 import {
   checkpointLag,
@@ -67,7 +68,7 @@ export function LiveCharts({ visible, history }: { visible: Sample[]; history: L
           samples={visible}
           series={requests}
           format={(value) => rate.format(value)}
-          formatAxis={(value) => wholeNumber.format(value)}
+          formatAxis={formatCount}
           discrete
           step
         />

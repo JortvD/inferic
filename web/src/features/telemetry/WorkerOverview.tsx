@@ -4,9 +4,9 @@ import { Card } from "@/components/Card";
 import { MetricTiles } from "@/components/MetricTiles";
 import { link } from "@/components/styles";
 import type { GatewayStatus } from "@/features/gateway/types";
-import { formatPrice } from "@/lib/format";
+import { formatCount, formatPrice } from "@/lib/format";
 
-import { count, dollars, duration, percentage, usedMemory } from "./format";
+import { dollars, duration, percentage, usedMemory } from "./format";
 import type { LiveHistory, Sample } from "./types";
 
 export function WorkerOverview({
@@ -99,7 +99,7 @@ export function WorkerOverview({
           [
             "Spot interruptions (24h)",
             <>
-              {count(totals?.spot_interruptions_24h)}
+              {formatCount(totals?.spot_interruptions_24h)}
               {status.current_worker_penalty_percent != null && (
                 <> · {percentage(status.current_worker_penalty_percent)} offer penalty</>
               )}

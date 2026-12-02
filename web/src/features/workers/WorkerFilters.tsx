@@ -1,12 +1,8 @@
-import { useState } from "react";
-
-import { Actions } from "@/components/Actions";
-import { Button } from "@/components/Button";
+import { FilterForm } from "@/components/FilterForm";
 import { Field } from "@/components/Field";
-import { Input } from "@/components/Input";
-import { Notice } from "@/components/Notice";
 import { Select } from "@/components/Select";
-import { formQuery } from "@/lib/forms";
+import { StartDateRangeFields } from "@/components/StartDateRangeFields";
+import { validateStartDates } from "@/lib/forms";
 
 import { labels } from "./status";
 import type { WorkerPage } from "./types";
@@ -22,26 +18,11 @@ export function WorkerFilters({
   options: WorkerPage | undefined;
   apply: (filters: URLSearchParams) => void;
 }) {
-  const [error, setError] = useState("");
   const status = applied.get("status") ?? "";
   const gpu = applied.get("gpu") ?? "";
   const region = applied.get("region") ?? "";
   return (
-    <form
-      className="mb-4 space-y-3"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const filters = formQuery(new FormData(event.currentTarget), filterNames);
-        const from = filters.get("started_from");
-        const to = filters.get("started_to");
-        if (from && to && from > to) {
-          setError("The end date must be on or after the start date.");
-          return;
-        }
-        setError("");
-        apply(filters);
-      }}
-    >
+    <FilterForm compact names={filterNames} apply={apply} validate={validateStartDates}>
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
         <Field label="Status">
           <Select name="status" defaultValue={status}>
@@ -91,30 +72,8 @@ export function WorkerFilters({
             <option value="false">No</option>
           </Select>
         </Field>
-        <Field label="Started from (UTC)">
-          <Input type="date" name="started_from" defaultValue={applied.get("started_from") ?? ""} />
-        </Field>
-        <Field label="Started to (UTC)">
-          <Input type="date" name="started_to" defaultValue={applied.get("started_to") ?? ""} />
-        </Field>
+        <StartDateRangeFields filters={applied} />
       </div>
-      {error && <Notice tone="error">{error}</Notice>}
-      <Actions>
-        <Button compact type="submit">
-          Apply filters
-        </Button>
-        <Button
-          compact
-          variant="plain"
-          onClick={(event) => {
-            event.currentTarget.form?.reset();
-            setError("");
-            apply(new URLSearchParams());
-          }}
-        >
-          Clear filters
-        </Button>
-      </Actions>
-    </form>
+    </FilterForm>
   );
 }

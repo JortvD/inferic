@@ -11,3 +11,9 @@ export function formQuery(form: FormData, names: readonly string[]) {
   }
   return query;
 }
+
+export function validateStartDates(filters: URLSearchParams) {
+  const from = filters.get("started_from");
+  const to = filters.get("started_to");
+  return from && to && from > to ? "The end date must be on or after the start date." : "";
+}

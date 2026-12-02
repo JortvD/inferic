@@ -1,9 +1,10 @@
+import { byteUnit, formatDateTime } from "@/lib/format";
 import { useState } from "react";
 
 import { Notice } from "@/components/Notice";
 import { usePolling } from "@/hooks/usePolling";
 
-import { byteUnit, formatBytes, historyTime, percentAxis, rate } from "./format";
+import { formatBytes, percentAxis, rate } from "./format";
 import { MetricChart } from "./MetricChart";
 import { cpu, gpu, ram, ranges, vram } from "./series";
 import { TimeRange } from "./TimeRange";
@@ -56,7 +57,9 @@ export default function WorkerResourcesCharts({ workerId, active }: { workerId: 
             Worker resources
           </h2>
           {latest && (
-            <p className="text-xs text-slate-600">Last sample {historyTime.format(latest.timestamp_ms)}</p>
+            <p className="text-xs text-slate-600">
+              Last sample {formatDateTime(latest.timestamp_ms, "second")}
+            </p>
           )}
         </div>
         <TimeRange minutes={minutes} setMinutes={setRange} options={workerRanges} />

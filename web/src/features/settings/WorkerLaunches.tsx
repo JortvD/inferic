@@ -7,28 +7,22 @@ import { Card } from "@/components/Card";
 import { Notice } from "@/components/Notice";
 import { link, muted } from "@/components/styles";
 import type { GatewayStatus } from "@/features/gateway/types";
-import { errorMessage, post } from "@/lib/api";
+import { useAsyncAction } from "@/hooks/useAsyncAction";
+import { post } from "@/lib/api";
 
 import type { Refresh } from "./layout";
 
 export function WorkerLaunches({ status, refresh }: { status: GatewayStatus; refresh: Refresh }) {
-  const [working, setWorking] = useState(false);
+  const { pending: working, error, run } = useAsyncAction();
   const [message, setMessage] = useState("");
-  const [error, setError] = useState("");
 
-  async function changeLaunches(paused: boolean, restart = false) {
-    setWorking(true);
-    setError("");
-    setMessage("");
-    try {
+  function changeLaunches(paused: boolean, restart = false) {
+    void run(async () => {
+      setMessage("");
       await post("/api/worker/pause", restart ? { paused, resume_on_restart: true } : { paused });
       await refresh();
       setMessage(paused ? "Pause requested." : "Worker launches allowed.");
-    } catch (problem) {
-      setError(errorMessage(problem));
-    } finally {
-      setWorking(false);
-    }
+    });
   }
 
   return (
@@ -62,15 +56,12 @@ export function WorkerLaunches({ status, refresh }: { status: GatewayStatus; ref
           <Button
             variant={status.paused ? "primary" : "secondary"}
             disabled={working || !status.artifact_ready}
-            onClick={() => void changeLaunches(!status.paused)}
+            onClick={() => changeLaunches(!status.paused)}
           >
             {status.paused ? "Allow launches" : "Drain and pause"}
           </Button>
           {!status.paused && (
-            <Button
-              disabled={working || !status.artifact_ready}
-              onClick={() => void changeLaunches(true, true)}
-            >
+            <Button disabled={working || !status.artifact_ready} onClick={() => changeLaunches(true, true)}>
               Drain for restart
             </Button>
           )}

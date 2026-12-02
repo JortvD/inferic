@@ -1,9 +1,10 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useId, useRef } from "react";
 
 import { Button } from "@/components/Button";
 import { Notice } from "@/components/Notice";
 import { muted } from "@/components/styles";
-import { errorMessage, post } from "@/lib/api";
+import { useAsyncAction } from "@/hooks/useAsyncAction";
+import { post } from "@/lib/api";
 
 import { keyLabel } from "./format";
 import type { ApiKey } from "./types";
@@ -20,8 +21,7 @@ export function RevokeKeysDialog({ target, onClose, onRevoked }: RevokeKeysDialo
   const dialog = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const descriptionId = useId();
-  const [revoking, setRevoking] = useState(false);
-  const [error, setError] = useState("");
+  const { pending: revoking, error, run } = useAsyncAction();
   useEffect(() => {
     const element = dialog.current;
     if (element && !element.open) element.showModal();
@@ -30,20 +30,13 @@ export function RevokeKeysDialog({ target, onClose, onRevoked }: RevokeKeysDialo
   const key = "key" in target ? target.key : null;
   const ids = "ids" in target ? target.ids : [target.key.id];
 
-  async function revoke() {
-    if (revoking) return;
-    setRevoking(true);
-    setError("");
-    try {
+  function revoke() {
+    void run(async () => {
       if (key) await post(`/api/keys/${key.id}/revoke`, {});
       else await post("/api/keys/revoke-batch", { ids });
       onRevoked(ids);
       dialog.current?.close();
-    } catch (problem) {
-      setError(errorMessage(problem));
-    } finally {
-      setRevoking(false);
-    }
+    });
   }
 
   return (
@@ -75,13 +68,7 @@ export function RevokeKeysDialog({ target, onClose, onRevoked }: RevokeKeysDialo
         <Button disabled={revoking} onClick={() => dialog.current?.close()}>
           Cancel
         </Button>
-        <Button
-          variant="danger"
-          disabled={revoking}
-          onClick={() => {
-            void revoke();
-          }}
-        >
+        <Button variant="danger" disabled={revoking} onClick={revoke}>
           {revoking ? "Revoking…" : key ? "Revoke key" : "Revoke selected"}
         </Button>
       </div>

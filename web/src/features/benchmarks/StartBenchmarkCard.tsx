@@ -7,7 +7,7 @@ import { MetricTiles } from "@/components/MetricTiles";
 import { Notice } from "@/components/Notice";
 import { Select } from "@/components/Select";
 import { muted } from "@/components/styles";
-import { errorMessage, post, readJson } from "@/lib/api";
+import { errorMessage, postJson } from "@/lib/api";
 import { formatPrice } from "@/lib/format";
 import { navigate } from "@/lib/navigation";
 
@@ -24,8 +24,7 @@ export function StartBenchmarkCard({ data }: { data: Listing | undefined }) {
     setStarting(true);
     setError("");
     try {
-      const response = await post("/api/benchmarks", { mode });
-      const run = await readJson<{ id: string }>(response);
+      const run = await postJson<{ id: string }>("/api/benchmarks", { mode });
       navigate(`/settings/benchmarks/${run.id}`);
     } catch (error) {
       setError(errorMessage(error));

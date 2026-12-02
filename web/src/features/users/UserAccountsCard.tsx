@@ -1,40 +1,21 @@
-import { useState } from "react";
-
 import { Badge } from "@/components/Badge";
 import { Button } from "@/components/Button";
 import { Card } from "@/components/Card";
 import { DataTable } from "@/components/DataTable";
 import { Notice } from "@/components/Notice";
 import { muted } from "@/components/styles";
-import { errorMessage, post } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 
 import type { User } from "./types";
 
-export function UserAccountsCard({
-  users,
-  refresh,
-}: {
+interface UserAccountsCardProps {
   users: User[] | undefined;
-  refresh: () => Promise<void>;
-}) {
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState("");
+  working: boolean;
+  error: string;
+  onDisable: (username: string) => void;
+}
 
-  async function disable(username: string) {
-    if (!window.confirm(`Disable ${username} and revoke their API keys?`)) return;
-    setWorking(true);
-    setError("");
-    try {
-      await post(`/api/users/${encodeURIComponent(username)}/disable`, {});
-      await refresh();
-    } catch (problem) {
-      setError(errorMessage(problem));
-    } finally {
-      setWorking(false);
-    }
-  }
-
+export function UserAccountsCard({ users, working, error, onDisable }: UserAccountsCardProps) {
   return (
     <Card title="User accounts" titleId="users-title">
       {error && (
@@ -60,7 +41,8 @@ export function UserAccountsCard({
                     variant="danger-plain"
                     disabled={working}
                     onClick={() => {
-                      void disable(user.username);
+                      if (window.confirm(`Disable ${user.username} and revoke their API keys?`))
+                        onDisable(user.username);
                     }}
                   >
                     Disable account

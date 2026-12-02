@@ -8,7 +8,7 @@ import { Field } from "@/components/Field";
 import { Input } from "@/components/Input";
 import { Notice } from "@/components/Notice";
 import { Select } from "@/components/Select";
-import { errorMessage, post, readJson } from "@/lib/api";
+import { errorMessage, postJson } from "@/lib/api";
 import { formText } from "@/lib/forms";
 
 import type { Secret } from "./types";
@@ -47,12 +47,11 @@ export function KeyForm({ close, onSaved }: { close: () => void; onSaved: (value
     setPending(true);
     setError("");
     try {
-      const response = await post("/api/keys", {
+      const { key } = await postJson<{ key: unknown }>("/api/keys", {
         name,
         expires_at,
         revoke_on_inactive: values.has("revoke_on_inactive"),
       });
-      const { key } = await readJson<{ key: unknown }>(response);
       if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
       onSaved({ name, value: key });
     } catch (error) {

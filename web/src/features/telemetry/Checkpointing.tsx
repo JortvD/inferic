@@ -1,8 +1,9 @@
+import { formatCount } from "@/lib/format";
 import { Card } from "@/components/Card";
 import { MetricTiles } from "@/components/MetricTiles";
 import { link, muted } from "@/components/styles";
 
-import { count, formatBytes, rate, duration } from "./format";
+import { formatBytes, rate, duration } from "./format";
 import type { LiveHistory } from "./types";
 
 function relativeTime(at: number | null | undefined, now: number) {
@@ -49,14 +50,20 @@ export function Checkpointing({
               ? `Worker ${latest.worker_checkpoint_buffer_bytes == null ? "—" : formatBytes(latest.worker_checkpoint_buffer_bytes)} (peak ${formatBytes(totals.peak)}) · gateway ${formatBytes(latest.pending_checkpoint_bytes)}`
               : "—",
           ],
-          ["Inference stalled by checkpointing", checkpoint ? count(checkpoint.credit_wait_ms) + " ms" : "—"],
+          [
+            "Inference stalled by checkpointing",
+            checkpoint ? formatCount(checkpoint.credit_wait_ms) + " ms" : "—",
+          ],
           [
             "Upload",
             checkpoint
-              ? `${checkpoint.batches ? rate.format(checkpoint.upload_ms / checkpoint.batches) + " ms average" : "—"} · ${count(checkpoint.retries)} retries`
+              ? `${checkpoint.batches ? rate.format(checkpoint.upload_ms / checkpoint.batches) + " ms average" : "—"} · ${formatCount(checkpoint.retries)} retries`
               : "—",
           ],
-          ["Confirmed", totals ? `${count(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—"],
+          [
+            "Confirmed",
+            totals ? `${formatCount(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—",
+          ],
           [
             "Last confirmed / last failure",
             latest ? (
@@ -76,7 +83,7 @@ export function Checkpointing({
               "—"
             ) : (
               <a className={link} href="/requests?recovered=true">
-                {count(recovered)}
+                {formatCount(recovered)}
               </a>
             ),
           ],

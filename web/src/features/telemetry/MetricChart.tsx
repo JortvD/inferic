@@ -1,3 +1,4 @@
+import { formatDateTime } from "@/lib/format";
 import { useId } from "react";
 import {
   Area,
@@ -12,7 +13,7 @@ import {
 
 import { Card } from "@/components/Card";
 
-import { formatBytes, historyDate, historyTime, minuteTime, secondsTime } from "./format";
+import { formatBytes, historyDate, minuteTime, secondsTime } from "./format";
 import type { ChartPoint, ChartSummary, Series } from "./types";
 
 export function MetricChart({
@@ -144,7 +145,9 @@ export function MetricChart({
                 axisLine={false}
               />
               <Tooltip
-                labelFormatter={(value) => (historical ? historyTime : secondsTime).format(Number(value))}
+                labelFormatter={(value) =>
+                  historical ? formatDateTime(Number(value), "second") : secondsTime.format(Number(value))
+                }
                 formatter={(value, name) => [
                   format(Number(value)) + (unit === "%" ? "%" : unit ? " " + unit : ""),
                   name,

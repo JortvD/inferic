@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/Button";
 import type { InferenceLimits } from "@/features/gateway/types";
-import { errorMessage, post, readJson } from "@/lib/api";
+import { errorMessage, postJson } from "@/lib/api";
 
 import { codexCommand } from "./codexCommand";
 import { CopyBox, copyTextStyle } from "./CopyBox";
@@ -28,18 +28,19 @@ export function CodexQuickStart({ gateway }: { gateway: string }) {
     setMessage("");
     const command = manual
       ? Promise.resolve(manual)
-      : post("/api/keys/codex", {}).then(async (response) => {
-          const { key, inference } = await readJson<{ key: unknown; inference?: InferenceLimits }>(response);
-          if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
-          if (
-            !inference ||
-            !Number.isSafeInteger(inference.context_window) ||
-            !Number.isSafeInteger(inference.auto_compact_token_limit)
-          ) {
-            throw new Error("The gateway returned invalid inference settings.");
-          }
-          return codexCommand(gateway, key, inference);
-        });
+      : postJson<{ key: unknown; inference?: InferenceLimits }>("/api/keys/codex", {}).then(
+          ({ key, inference }) => {
+            if (typeof key !== "string" || !key) throw new Error("The gateway returned no key.");
+            if (
+              !inference ||
+              !Number.isSafeInteger(inference.context_window) ||
+              !Number.isSafeInteger(inference.auto_compact_token_limit)
+            ) {
+              throw new Error("The gateway returned invalid inference settings.");
+            }
+            return codexCommand(gateway, key, inference);
+          },
+        );
     try {
       if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
         // Keep the clipboard write in the click gesture while the gateway generates the key.

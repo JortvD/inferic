@@ -1,5 +1,3 @@
-import { useState } from "react";
-
 import { Badge } from "@/components/Badge";
 import { Button } from "@/components/Button";
 import { Card } from "@/components/Card";
@@ -7,7 +5,6 @@ import { DataTable } from "@/components/DataTable";
 import { Notice } from "@/components/Notice";
 import { muted } from "@/components/styles";
 import { useClock } from "@/hooks/useClock";
-import { errorMessage, post, readJson } from "@/lib/api";
 import { formatDateTime } from "@/lib/format";
 
 import { InviteLink } from "./InviteLink";
@@ -21,49 +18,33 @@ function inviteStatus(invite: Invite, now: number) {
 
 const tones = { Redeemed: "success", Pending: "active", Revoked: "neutral", Expired: "neutral" } as const;
 
+interface InvitationsCardProps {
+  invites: Invite[] | undefined;
+  url: string;
+  working: boolean;
+  error: string;
+  onCreate: () => void;
+  onRevoke: (id: string) => void;
+  onCloseLink: () => void;
+}
+
 export function InvitationsCard({
   invites,
-  refresh,
-}: {
-  invites: Invite[] | undefined;
-  refresh: () => Promise<void>;
-}) {
-  const [url, setUrl] = useState("");
-  const [working, setWorking] = useState(false);
-  const [error, setError] = useState("");
+  url,
+  working,
+  error,
+  onCreate,
+  onRevoke,
+  onCloseLink,
+}: InvitationsCardProps) {
   const now = useClock(15_000);
-
-  async function act(invite?: Invite) {
-    if (invite && !window.confirm("Revoke this signup link?")) return;
-    setWorking(true);
-    setError("");
-    try {
-      if (invite) await post(`/api/invites/${invite.id}/revoke`, {});
-      else {
-        const response = await post("/api/invites", {});
-        setUrl((await readJson<{ url: string }>(response)).url);
-      }
-      await refresh();
-    } catch (problem) {
-      setError(errorMessage(problem));
-    } finally {
-      setWorking(false);
-    }
-  }
 
   return (
     <Card
       title="Invitations"
       titleId="invitations-title"
       action={
-        <Button
-          compact
-          variant="primary"
-          disabled={working || !!url}
-          onClick={() => {
-            void act();
-          }}
-        >
+        <Button compact variant="primary" disabled={working || !!url} onClick={onCreate}>
           Create invite link
         </Button>
       }
@@ -73,7 +54,7 @@ export function InvitationsCard({
           <Notice tone="error">{error}</Notice>
         </div>
       )}
-      {url && <InviteLink url={url} onDone={() => setUrl("")} />}
+      {url && <InviteLink url={url} onDone={onCloseLink} />}
       {invites?.length ? (
         <DataTable label="Invitations" columns={["Created", "Expires", "Status", "Redeemed by", "Actions"]}>
           {invites.map((invite) => {
@@ -93,7 +74,7 @@ export function InvitationsCard({
                       variant="danger-plain"
                       disabled={working}
                       onClick={() => {
-                        void act(invite);
+                        if (window.confirm("Revoke this signup link?")) onRevoke(invite.id);
                       }}
                     >
                       Revoke link

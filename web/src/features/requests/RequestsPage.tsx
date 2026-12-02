@@ -10,9 +10,9 @@ import { useCosts } from "@/features/costs/useCosts";
 import type { KeyOption } from "@/features/keys/types";
 import { usePolling } from "@/hooks/usePolling";
 import { navigate, useLocation } from "@/lib/navigation";
-import { readPage } from "@/lib/pagination";
+import { pageUrl, pickQuery, readPage } from "@/lib/pagination";
 
-import { filterNames, requestParams, requestUrl } from "./filters";
+import { filterNames } from "./filters";
 import { RequestDetails } from "./RequestDetails";
 import { RequestFilters } from "./RequestFilters";
 import { RequestRows } from "./RequestRows";
@@ -21,8 +21,9 @@ import { useRequestPage } from "./useRequestPage";
 export default function RequestsPage({ admin }: { admin: boolean }) {
   const location = useLocation();
   const { page: requestedPage, pageSize } = readPage(location.searchParams);
-  const applied = requestParams(location.searchParams, admin, filterNames);
-  const query = requestParams(location.searchParams, admin, [...filterNames, "page", "snapshot"]);
+  const availableFilters = admin ? filterNames : filterNames.filter((name) => name !== "worker");
+  const applied = pickQuery(location.searchParams, availableFilters);
+  const query = pickQuery(location.searchParams, [...availableFilters, "page", "snapshot"]);
   query.set("page_size", String(pageSize));
   const queryString = query.toString();
   const exact = applied.has("response_id");
@@ -44,9 +45,8 @@ export default function RequestsPage({ admin }: { admin: boolean }) {
   function go(page: number) {
     if (!data) return;
     const next = new URLSearchParams(applied);
-    if (page > 1) next.set("page", String(page));
     next.set("snapshot", String(data.snapshot));
-    navigate(requestUrl(next, pageSize), { scroll: false });
+    navigate(pageUrl("/requests", next, pageSize, page), { scroll: false });
   }
 
   return (
@@ -85,7 +85,7 @@ export default function RequestsPage({ admin }: { admin: boolean }) {
           pageSize={pageSize}
           total={data?.total}
           onPage={go}
-          onPageSize={(size) => navigate(requestUrl(new URLSearchParams(applied), size), { scroll: false })}
+          onPageSize={(size) => navigate(pageUrl("/requests", applied, size), { scroll: false })}
         />
       </Card>
       {detail && <RequestDetails detail={detail} admin={admin} />}

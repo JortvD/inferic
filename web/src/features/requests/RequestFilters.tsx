@@ -1,18 +1,27 @@
 import { useState } from "react";
 
-import { Button } from "@/components/Button";
+import { FilterForm } from "@/components/FilterForm";
 import { Field } from "@/components/Field";
 import { Input } from "@/components/Input";
-import { Notice } from "@/components/Notice";
 import { Select } from "@/components/Select";
 import { keyLabel } from "@/features/keys/format";
 import type { KeyOption } from "@/features/keys/types";
-import { formQuery } from "@/lib/forms";
+import { StartDateRangeFields } from "@/components/StartDateRangeFields";
+import { validateStartDates } from "@/lib/forms";
 import { navigate } from "@/lib/navigation";
+import { pageUrl } from "@/lib/pagination";
 
-import { advanced, filterNames, requestUrl } from "./filters";
+import { advanced, filterNames } from "./filters";
 
 const uuid = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function validateRequestFilters(params: URLSearchParams) {
+  const id = params.get("response_id");
+  const worker = params.get("worker");
+  if (id && !/^resp_[0-9a-f]{32}$/.test(id)) return "Enter the full response ID beginning with resp_.";
+  if (worker && !uuid.test(worker)) return "Enter the full worker ID.";
+  return validateStartDates(params);
+}
 
 export function RequestFilters({
   applied,
@@ -28,7 +37,6 @@ export function RequestFilters({
   pageSize: number;
 }) {
   const [more, setMore] = useState(() => advanced.some((name) => applied.has(name)));
-  const [error, setError] = useState("");
   const [selectedKey, setSelectedKey] = useState(applied.get("key") ?? "");
   const input = (name: string) => ({
     name,
@@ -43,37 +51,18 @@ export function RequestFilters({
     </Select>
   );
   return (
-    <form
-      className="space-y-4"
-      onSubmit={(event) => {
-        event.preventDefault();
-        const params = formQuery(new FormData(event.currentTarget), filterNames);
-        const id = params.get("response_id");
-        const worker = params.get("worker");
-        const from = params.get("started_from");
-        const to = params.get("started_to");
-        const message =
-          id && !/^resp_[0-9a-f]{32}$/.test(id)
-            ? "Enter the full response ID beginning with resp_."
-            : worker && !uuid.test(worker)
-              ? "Enter the full worker ID."
-              : from && to && from > to
-                ? "The end date must be on or after the start date."
-                : "";
-        setError(message);
-        if (!message) navigate(requestUrl(params, pageSize), { scroll: false });
-      }}
+    <FilterForm
+      names={filterNames}
+      apply={(filters) => navigate(pageUrl("/requests", filters, pageSize), { scroll: false })}
+      validate={validateRequestFilters}
+      readError={keysError}
+      onClear={() => setSelectedKey("")}
     >
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         <Field label="Response ID">
           <Input {...input("response_id")} placeholder="resp_…" />
         </Field>
-        <Field label="Started from (UTC)">
-          <Input type="date" {...input("started_from")} />
-        </Field>
-        <Field label="Started to (UTC)">
-          <Input type="date" {...input("started_to")} />
-        </Field>
+        <StartDateRangeFields filters={applied} />
         <Field label="Status">
           <Select {...input("status")}>
             <option value="">All statuses</option>
@@ -126,25 +115,6 @@ export function RequestFilters({
           </Field>
         </div>
       </details>
-      {(error || keysError) && <Notice tone="error">{error || keysError}</Notice>}
-      <div className="flex items-center gap-2">
-        <Button type="submit" variant="primary">
-          Apply filters
-        </Button>
-        <Button
-          type="reset"
-          variant="plain"
-          onClick={(event) => {
-            event.preventDefault();
-            event.currentTarget.form?.reset();
-            setError("");
-            setSelectedKey("");
-            navigate(requestUrl(new URLSearchParams(), pageSize), { scroll: false });
-          }}
-        >
-          Clear filters
-        </Button>
-      </div>
-    </form>
+    </FilterForm>
   );
 }

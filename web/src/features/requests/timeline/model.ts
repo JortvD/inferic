@@ -61,6 +61,7 @@ export function records(timeline: Timeline, end: number) {
     lane: "launch",
   }));
   const waits = new Map<string, TimelinePoint>();
+  const currentWaits = new Map<string, number>();
   function close(reason: string, at: number) {
     const start = waits.get(reason);
     if (!start) return;
@@ -70,14 +71,18 @@ export function records(timeline: Timeline, end: number) {
   for (const point of points) {
     if (["dispatched", "retried", "replaced", "terminal"].includes(point.kind)) {
       for (const reason of waits.keys()) close(reason, point.at_ms);
+      currentWaits.clear();
     } else if (point.kind === "waiting_for_worker" && !waits.has("worker")) {
       waits.set("worker", point);
     } else if (point.kind === "wait_started" && point.code) {
+      // The interval keeps its first start, while the live timer shows the latest report.
       if (!waits.has(point.code)) waits.set(point.code, point);
+      currentWaits.set(point.code, point.at_ms);
     } else if (point.kind === "wait_ended" && point.code) {
       close(point.code, point.at_ms);
+      currentWaits.delete(point.code);
     }
   }
   for (const reason of waits.keys()) close(reason, end);
-  return { points, intervals };
+  return { points, intervals, currentWaits };
 }

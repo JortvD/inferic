@@ -6,7 +6,7 @@ import { PageHeading } from "@/components/PageHeading";
 import { Pagination } from "@/components/Pagination";
 import { muted } from "@/components/styles";
 import { navigate, useLocation } from "@/lib/navigation";
-import { defaultPageSize, readPage } from "@/lib/pagination";
+import { pageUrl, pickQuery, readPage } from "@/lib/pagination";
 
 import { CurrentWorkerCard } from "./CurrentWorkerCard";
 import type { WorkerPage } from "./types";
@@ -19,29 +19,31 @@ export default function WorkersPage() {
   const { page: requestedPage, pageSize } = readPage(searchParams);
   const before = searchParams.get("before");
   const pinned = searchParams.has("snapshot");
-  const applied = new URLSearchParams();
-  for (const name of filterNames) {
-    const value = searchParams.get(name);
-    if (value) applied.set(name, value);
-  }
-  const query = new URLSearchParams(applied);
-  for (const name of ["before", "snapshot"]) {
-    const value = searchParams.get(name);
-    if (value) query.set(name, value);
-  }
+  const applied = pickQuery(searchParams, filterNames);
+  const query = pickQuery(searchParams, [...filterNames, "before", "snapshot"]);
   query.set("page", String(requestedPage));
   query.set("page_size", String(pageSize));
   const { data, latest, error } = useWorkerHistory<WorkerPage>(`/api/workers/history?${query}`);
   const workers = data?.workers;
   const current = latest?.current_worker;
 
-  function go(filters: URLSearchParams, size: number, page = 1, keepBefore = false, snapshot?: number) {
+  function go(
+    filters: URLSearchParams,
+    size: number,
+    {
+      page = 1,
+      keepBefore = false,
+      snapshot,
+    }: {
+      page?: number;
+      keepBefore?: boolean;
+      snapshot?: number | undefined;
+    } = {},
+  ) {
     const params = new URLSearchParams(filters);
     if (keepBefore && before) params.set("before", before);
     if (snapshot != null) params.set("snapshot", String(snapshot));
-    if (page !== 1) params.set("page", String(page));
-    if (size !== defaultPageSize) params.set("page_size", String(size));
-    navigate(params.size ? `/workers?${params}` : "/workers", { scroll: false });
+    navigate(pageUrl("/workers", params, size, page), { scroll: false });
   }
 
   return (
@@ -80,8 +82,8 @@ export default function WorkersPage() {
           page={data?.page ?? requestedPage}
           pageSize={pageSize}
           total={data?.total}
-          onPage={(page) => go(applied, pageSize, page, true, data?.snapshot)}
-          onPageSize={(size) => go(applied, size, 1, true)}
+          onPage={(page) => go(applied, pageSize, { page, keepBefore: true, snapshot: data?.snapshot })}
+          onPageSize={(size) => go(applied, size, { keepBefore: true })}
         />
       </Card>
       {!!latest?.placement_notes?.length && (

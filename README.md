@@ -123,4 +123,6 @@ Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses 
 - `cargo test --locked real_codex_exec_recovers_with_inline_image_input -- --ignored` runs the local Codex CLI with simulated workers.
 - See the [live qualification checklist](deploy/qualification.md) for GPU and recovery checks.
 
-See [third-party notices](THIRD_PARTY_NOTICES.md) for the vLLM patches and bundled tokenizer.
+## License
+
+Inferic is licensed under the [Apache License 2.0](LICENSE). See [third-party notices](THIRD_PARTY_NOTICES.md) for the vLLM patches and bundled tokenizer.

@@ -203,6 +203,7 @@ async fn chat_json_assembles_tools_across_recovery() {
     let (first, mut commands) = worker(&app);
     let mut request = prompt();
     request["messages"] = json!([
+        {"role":"system","content":"Follow the fixture instructions."},
         {"role":"developer","content":"Use tools as needed."},
         {"role":"user","content":"Check this."},
         {"role":"assistant","tool_calls":[{"id":"call_prior","type":"function","function":{"name":"check","arguments":"{}"}}]},
@@ -222,7 +223,10 @@ async fn chat_json_assembles_tools_across_recovery() {
     };
     assert_eq!(request["stream"], true);
     assert_eq!(request["max_tokens"], 64);
-    assert_eq!(request["messages"][0]["role"], "system");
+    assert_eq!(
+        request["messages"][0],
+        json!({"role":"system","content":"Follow the fixture instructions.\n\nUse tools as needed."})
+    );
     assert_eq!(request["messages"][3]["tool_call_id"], "call_prior");
     frame(&first, id, 0, Some(chunk(vec![1], "{\"value\":")), vec![
         delta(json!({"tool_calls":[{"index":0,"id":"transient","type":"function","function":{"name":"check","arguments":"{\"value\":"}}]}), Value::Null),
@@ -271,6 +275,20 @@ async fn chat_json_assembles_tools_across_recovery() {
         json!({"name":"check","arguments":"{\"value\":true}"})
     );
     assert_eq!(body["usage"]["total_tokens"], 15);
+}
+
+#[test]
+fn chat_keeps_instruction_attribution_and_late_message_order() {
+    let mut request = prompt();
+    let messages = json!([
+        {"role":"system","content":"Initial instructions.","name":"fixture"},
+        {"role":"system","content":[{"type":"text","text":"More context."}]},
+        {"role":"user","content":"Check this."},
+        {"role":"system","content":"Later instructions."}
+    ]);
+    request["messages"] = messages.clone();
+    assert!(crate::chat::prepare(&mut request).is_ok());
+    assert_eq!(request["messages"], messages);
 }
 
 #[tokio::test]

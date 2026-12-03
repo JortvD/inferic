@@ -132,7 +132,7 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
         .and_then(Value::as_array_mut)
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| bad("messages must be a nonempty array"))?;
-    for message in messages {
+    for message in messages.iter_mut() {
         let role = message["role"]
             .as_str()
             .ok_or_else(|| bad("each message needs a role"))?;
@@ -173,6 +173,7 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
             message["role"] = json!("system");
         }
     }
+    merge_leading_instructions(messages);
     if fields
         .get("tools")
         .is_some_and(|value| !value.is_null() && !function_tools(value))
@@ -268,6 +269,34 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
         stream,
         include_usage,
     })
+}
+
+fn merge_leading_instructions(messages: &mut Vec<Value>) {
+    let leading = messages
+        .iter()
+        .take_while(|message| message["role"] == "system")
+        .count();
+    if leading < 2 {
+        return;
+    }
+
+    // Qwen accepts one leading system message. Limit the merge to plain text
+    // so attribution, content block metadata, and later roles stay intact.
+    let Some(text) = messages[..leading]
+        .iter()
+        .map(|message| {
+            let fields = message.as_object()?;
+            if fields.len() != 2 {
+                return None;
+            }
+            message["content"].as_str()
+        })
+        .collect::<Option<Vec<_>>>()
+    else {
+        return;
+    };
+    messages[0]["content"] = json!(text.join("\n\n"));
+    messages.drain(1..leading);
 }
 
 fn optional_bool(value: Option<&Value>) -> Option<bool> {

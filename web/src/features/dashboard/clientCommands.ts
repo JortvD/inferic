@@ -22,6 +22,7 @@ function claudeCommand(gateway: string, key: string, limits: InferenceLimits) {
 
 function openCodeCommand(gateway: string, key: string, limits: InferenceLimits) {
   const config = {
+    model: "inferic/inferic",
     providers: {
       inferic: {
         name: "Inferic",
@@ -46,7 +47,7 @@ function openCodeCommand(gateway: string, key: string, limits: InferenceLimits) 
     "(",
     `  export INFERIC_API_KEY=${shellQuote(key)}`,
     `  export OPENCODE_CONFIG_CONTENT=${shellQuote(JSON.stringify(config))}`,
-    "  opencode --model inferic/inferic",
+    "  opencode --standalone",
     ")",
   ].join("\n");
 }
@@ -80,12 +81,12 @@ export const clientCommands = [
   },
   {
     id: "opencode",
-    name: "OpenCode",
+    name: "OpenCode 2",
     preview: () =>
       [
         "export INFERIC_API_KEY=<generated key>",
         "export OPENCODE_CONFIG_CONTENT=…",
-        "opencode --model inferic/inferic",
+        "opencode --standalone",
       ].join("\n"),
     command: openCodeCommand,
   },

@@ -135,6 +135,8 @@ Select **Low**, **Medium**, or **Extra High** in Codex’s `/model` picker. Exis
 
 Install Claude Code or OpenCode 2, sign in to the Inferic dashboard, and copy its launch command from below the Codex command. Each copy creates an Inferic key that expires after 30 days or 24 hours of inactivity. The Claude Code command runs Qwen through Inferic’s Anthropic-compatible `/v1/messages` and `/v1/messages/count_tokens` routes. OpenCode uses Inferic’s Chat Completions API.
 
+The OpenCode 2 command starts the full-screen client with a private local OpenCode server for that launch. It selects Inferic as the default model for new sessions and reads the key from the launch environment.
+
 ## Benchmarks
 
 Open **Settings → Benchmarks** while a worker is idle and ready. Simple and Deep runs target 30 and 120 minutes, respectively. A run reserves the worker and restores the original serving profile after testing. The run page offers JSON summaries, CSV comparisons, and compressed JSON Lines evidence.

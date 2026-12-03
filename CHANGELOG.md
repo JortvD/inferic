@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix the dashboard launch command for OpenCode 2. Open the full-screen client with Inferic selected by default and a private server that can read the launch key.
+
 ## v0.2.0
 
 - Fix GPU worker startup on Linux by giving the checkpoint patch enough context for strict GNU patch application.

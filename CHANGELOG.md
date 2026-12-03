@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Fix the dashboard launch command for OpenCode 2. Open the full-screen client with Inferic selected by default and a private server that can read the launch key.
+- Let Claude Code retry inline system messages using its documented fallback. Identify unsupported roles and content by their position on both Messages endpoints.
 
 ## v0.2.0
 

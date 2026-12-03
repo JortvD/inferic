@@ -33,11 +33,28 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
         .as_array()
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| bad("messages must be a nonempty array"))?;
-    for message in messages {
-        if !matches!(message["role"].as_str(), Some("assistant" | "user"))
-            || !supported_content(&message["content"])
-        {
-            return Err(bad("unsupported Messages role or content"));
+    for (index, message) in messages.iter().enumerate() {
+        if !matches!(message["role"].as_str(), Some("assistant" | "user")) {
+            // Claude Code recognizes this shape and retries inline system entries
+            // as user content.
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                format!("messages.{index}.role: Input should be 'user' or 'assistant'"),
+            ));
+        }
+        let content = &message["content"];
+        if let Some(blocks) = content.as_array() {
+            if let Some(block) = blocks.iter().position(|block| !supported_block(block)) {
+                return Err(api_error(
+                    StatusCode::BAD_REQUEST,
+                    format!("messages.{index}.content.{block}: unsupported Messages content block"),
+                ));
+            }
+        } else if !content.is_string() {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                format!("messages.{index}.content: expected text or an array of content blocks"),
+            ));
         }
     }
     if request.get("system").is_some_and(|system| {
@@ -95,30 +112,27 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
     Ok(stream)
 }
 
-fn supported_content(value: &Value) -> bool {
-    value.is_string()
-        || value.as_array().is_some_and(|blocks| {
-            blocks.iter().all(|block| match block["type"].as_str() {
-                Some("text") => block["text"].is_string(),
-                Some("image") => inline_image(&block["source"]),
-                Some("tool_result") => {
-                    block["content"].is_null()
-                        || block["content"].is_string()
-                        || block["content"].as_array().is_some_and(|parts| {
-                            parts.iter().all(|part| match part["type"].as_str() {
-                                Some("text") => part["text"].is_string(),
-                                Some("image") => inline_image(&part["source"]),
-                                _ => false,
-                            })
-                        })
-                }
-                Some(
-                    "thinking" | "redacted_thinking" | "tool_use" | "tool_reference"
-                    | "tool_addition" | "tool_removal" | "compaction",
-                ) => true,
-                _ => false,
-            })
-        })
+fn supported_block(block: &Value) -> bool {
+    match block["type"].as_str() {
+        Some("text") => block["text"].is_string(),
+        Some("image") => inline_image(&block["source"]),
+        Some("tool_result") => {
+            block["content"].is_null()
+                || block["content"].is_string()
+                || block["content"].as_array().is_some_and(|parts| {
+                    parts.iter().all(|part| match part["type"].as_str() {
+                        Some("text") => part["text"].is_string(),
+                        Some("image") => inline_image(&part["source"]),
+                        _ => false,
+                    })
+                })
+        }
+        Some(
+            "thinking" | "redacted_thinking" | "tool_use" | "tool_reference" | "tool_addition"
+            | "tool_removal" | "compaction",
+        ) => true,
+        _ => false,
+    }
 }
 
 fn inline_image(source: &Value) -> bool {

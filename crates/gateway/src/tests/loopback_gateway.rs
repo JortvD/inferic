@@ -164,7 +164,7 @@ async fn real_claude_and_opencode_complete_tool_round_trips() {
             let origin = format!("http://{}", gateway.public);
             let mut cli = if api == InferenceApi::Messages {
                 let mut cli = tokio::process::Command::new("claude");
-                cli.args(["--model", "inferic", "--bare", "--allowedTools", "Read", "-p"])
+                cli.args(["--model", "inferic", "--allowedTools", "Read", "-p"])
                     .env("CLAUDE_CONFIG_DIR", dir.0.join("claude"))
                     .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
                     .env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "262144")
@@ -177,11 +177,12 @@ async fn real_claude_and_opencode_complete_tool_round_trips() {
                 cli
             } else {
                 let mut cli = tokio::process::Command::new("opencode");
-                cli.args(["--standalone", "run", "--model", "inferic/inferic"])
+                cli.args(["run", "--standalone"])
                     .env("INFERIC_API_KEY", TOKEN)
                     .env("OPENCODE_DISABLE_MODELS_FETCH", "1")
                     .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
                     .env("OPENCODE_CONFIG_CONTENT", json!({
+                        "model":"inferic/inferic",
                         "providers":{"inferic":{
                             "name":"Inferic","env":["INFERIC_API_KEY"],"package":"@opencode/ai/providers/openai-compatible",
                             "settings":{"baseURL":format!("{origin}/v1")},

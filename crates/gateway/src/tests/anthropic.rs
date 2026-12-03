@@ -19,6 +19,35 @@ fn prompt() -> Value {
 }
 
 #[tokio::test]
+async fn messages_reject_inline_system_roles_with_a_client_retry_error() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_, mut commands) = worker(&app);
+    let router = public_router(app);
+    for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+        let mut body = prompt();
+        body["system"] = json!([{"type":"text","text":"Static fixture instructions"}]);
+        body["messages"].as_array_mut().unwrap().push(json!({
+            "role":"system","content":[{"type":"text","text":"Fixture reminder"}]
+        }));
+        let reply = router.clone().oneshot(request(path, body)).await.unwrap();
+        assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(reply.into_body(), 1024).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&body).unwrap(),
+            json!({"type":"error","error":{
+                "type":"invalid_request_error",
+                "message":"messages.1.role: Input should be 'user' or 'assistant'"
+            }})
+        );
+    }
+    assert!(matches!(
+        commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
 async fn count_tokens_uses_the_worker_without_a_generation_checkpoint() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -135,6 +164,12 @@ async fn messages_cancel_on_disconnect_and_reject_external_images() {
         .await
         .unwrap();
     assert_eq!(denied.status(), StatusCode::BAD_REQUEST);
+    let body = to_bytes(denied.into_body(), 1024).await.unwrap();
+    let error = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!(
+        error["error"]["message"],
+        "messages.0.content.0: unsupported Messages content block"
+    );
     let mut body = prompt();
     body["stream"] = json!(true);
     let reply = router.oneshot(request("/v1/messages", body)).await.unwrap();

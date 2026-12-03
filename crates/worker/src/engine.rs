@@ -988,6 +988,10 @@ async fn start_engine(
             "VLLM_CACHE_ROOT=/inferic-runtime-cache",
             "-e",
             "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=/inferic-runtime-cache/flashinfer_autotune_cache",
+            "-e",
+            "TORCHINDUCTOR_CACHE_DIR=/inferic-runtime-cache/inductor_cache",
+            "-e",
+            "TRITON_CACHE_DIR=/inferic-runtime-cache/triton_cache",
         ]);
     }
     for mount in patch_mounts {

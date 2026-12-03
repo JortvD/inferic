@@ -16,10 +16,15 @@ use tokio::{
 };
 
 const MAX_ARCHIVE_BYTES: u64 = 1 << 30;
-const DIRECTORIES: &[&str] = &["torch_compile_cache", "flashinfer_autotune_cache"];
+const DIRECTORIES: &[&str] = &[
+    "torch_compile_cache",
+    "flashinfer_autotune_cache",
+    "inductor_cache",
+    "triton_cache",
+];
 const EXTRACT: &str = r#"
 import pathlib, shutil, sys, tarfile
-roots = {'torch_compile_cache', 'flashinfer_autotune_cache'}
+roots = set(sys.argv[3:])
 total = 0
 count = 0
 with tarfile.open(sys.argv[1], 'r|gz') as archive:
@@ -59,7 +64,7 @@ impl RuntimeCache {
     ) -> Option<Self> {
         let gpu = super::gpu_platform().await?;
         let fingerprint = serde_json::json!([
-            "runtime-cache-v2",
+            "runtime-cache-v3",
             config.image,
             config.revision,
             config.context,
@@ -293,6 +298,7 @@ async fn extract(archive: &Path, destination: &Path) -> Result<()> {
         .args(["-c", EXTRACT])
         .arg(archive)
         .arg(destination)
+        .args(DIRECTORIES)
         .kill_on_drop(true)
         .status()
         .await?;
@@ -358,12 +364,17 @@ mod tests {
         let work = root.join("work");
         assert!(!restored.download(&work).await.unwrap());
         let name = "torch_compile_cache/graph.py";
-        fs::create_dir_all(publishing.directory.join("torch_compile_cache"))
-            .await
-            .unwrap();
-        fs::write(publishing.directory.join(name), b"graph fixture")
-            .await
-            .unwrap();
+        let files = [
+            name,
+            "flashinfer_autotune_cache/tactics.json",
+            "inductor_cache/kernels/graph.py",
+            "triton_cache/hash/kernel.cubin",
+        ];
+        for file in files {
+            let path = publishing.directory.join(file);
+            fs::create_dir_all(path.parent().unwrap()).await.unwrap();
+            fs::write(path, file.as_bytes()).await.unwrap();
+        }
         assert!(
             publishing
                 .upload(&root.join("output.tar.gz"))
@@ -371,10 +382,12 @@ mod tests {
                 .unwrap()
         );
         assert!(restored.download(&work).await.unwrap());
-        assert_eq!(
-            fs::read(restored.directory.join(name)).await.unwrap(),
-            b"graph fixture"
-        );
+        for file in files {
+            assert_eq!(
+                fs::read(restored.directory.join(file)).await.unwrap(),
+                file.as_bytes()
+            );
+        }
 
         object.lock().unwrap().as_mut().unwrap().0 = "0".repeat(64);
         assert!(
@@ -387,7 +400,7 @@ mod tests {
         );
         assert_eq!(
             fs::read(restored.directory.join(name)).await.unwrap(),
-            b"graph fixture"
+            name.as_bytes()
         );
         server.abort();
         fs::remove_dir_all(root).await.unwrap();

@@ -12,6 +12,7 @@
 - Rank default GPU offers using memory-bandwidth scores. Keep operator overrides.
 - Use FP8 attention KV by default and account for its smaller footprint when sizing the model context.
 - Persist vLLM compilation and FlashInfer autotune caches in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.
+- Include Triton and Inductor kernel artifacts in the runtime cache when they are generated outside vLLM's model compile cache.
 - Offer Low, Medium, and Extra High reasoning in the Codex model picker. Extra High remains the default.
 - Save compatible KV for up to two recent sessions when a worker reaches its idle timeout or drains for planned migration.
 - Add Claude Code and OpenCode launch commands underneath Codex on the signed-in dashboard. Serve Claude Code through Anthropic-compatible Messages and token counting.

@@ -1007,6 +1007,7 @@ async fn start_engine(
         "--max-model-len",
         &context_limit,
         "--enable-prefix-caching",
+        "--enable-prompt-tokens-details",
         "--prefix-caching-hash-algo",
         "sha256",
         "--load-format",

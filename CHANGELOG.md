@@ -2,17 +2,16 @@
 
 ## Unreleased
 
-- Default to 16 active requests, 32 admitted requests, and a 4,096-token worker batch. Favor warm prompts and limit large prefill chunks.
+## v0.2.1
+
+- Default to 16 active requests, 32 admitted requests, 16 worker sequences, and a 4,096-token worker batch. Favor warm prompts and limit large prefill chunks.
 - Size the automatic GPU KV cache against a 95% engine memory target with a conservative fallback. Set the default B200 placement score to 2.30 and Codex auto-compaction to 131,072 tokens.
 - Reserve time for an acknowledged GPU checkpoint handoff. Retry failed session registration before acknowledging it, preserve export time with older drain settings, and retain shutdown notices during control reconnects.
 - Profile image memory when sizing the automatic KV cache and use the conservative budget after a confirmed CUDA out-of-memory exit.
-
 - Carry structured vLLM failures through the worker connection and return request IDs on inference responses for support and diagnostics.
-
 - Clarify Inferic’s spot inference goals and supported clients in the README, with separate guides for operations and API use.
 - Accept leading plain-text developer instructions on the Responses endpoint so Codex can send project instructions with its requests.
 - Reject unsupported tool and conversation layouts before starting inference. Report nested Messages content errors by position and label context overflow in the format Claude Code recognizes.
-
 - Fix the dashboard launch command for OpenCode 2. Open the full-screen client with Inferic selected by default and a private server that can read the launch key.
 - Let Claude Code retry inline system messages using its documented fallback. Identify unsupported roles and content by their position on both Messages endpoints.
 - Combine consecutive unnamed plain-text instructions at the start of Chat Completions requests so Qwen can render them.
@@ -35,13 +34,10 @@
 - Save compatible KV for up to two recent sessions when a worker reaches its idle timeout or drains for planned migration.
 - Add Claude Code and OpenCode launch commands underneath Codex on the signed-in dashboard. Serve Claude Code through Anthropic-compatible Messages and token counting.
 - Show API URLs, including Claude Messages, in a separate dashboard card from the CLI commands. Each card uses three equal-height columns on wide screens. CLI boxes show the harness name above a scrollable preview and its Copy button.
-
 - Move inference to a better-value spot GPU once the replacement is ready. Planned migration is enabled by default with a 20% score-per-dollar improvement threshold, configurable in Worker settings.
 - Warm a GPU in the background when the generated Codex command starts. Workers warmed this way wait five minutes after readiness for a first request by default.
-
 - Set daily and monthly UTC spending limits for managed GPU time. Inferic blocks new inference at either limit, lets active requests finish, and releases its workers before accepting requests again.
 - Configure multiple signed HTTPS webhooks with independent subscriptions to spending, worker lifecycle, checkpoint, and inference health events. Deliveries retry in the background and survive gateway restarts.
-
 - Add OpenAI-compatible Chat Completions with streaming and JSON replies that recover after worker interruptions. Copy the full endpoint URL from the signed-in dashboard.
 - Retry loading benchmark evidence after transient failures and disable Older while the next benchmark page loads.
 - Show estimated inference costs in dashboard metric tiles and display GPU memory, spot penalties, scores, and hourly prices in compact Offers rows.

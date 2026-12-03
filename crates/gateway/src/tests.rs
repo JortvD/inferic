@@ -14,7 +14,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_artifacts::MAX_CONTEXT_WINDOW;
-use inferic_protocol::{self as protocol, Command, Report};
+use inferic_protocol::{self as protocol, CONTEXT_LENGTH_EXCEEDED, Command, EngineError, Report};
 use protocol::{Chunk, Frame};
 use serde_json::{Value, json};
 use std::{
@@ -42,6 +42,18 @@ const CONTEXT_REJECTION: &str = concat!(
     "even without any output tokens. Please reduce the length of the input prompt. ",
     "(parameter=input_tokens, value=65537)"
 );
+
+fn assert_request_headers(response: &axum::response::Response, id: Uuid) {
+    let expected = id.simple().to_string();
+    assert_eq!(
+        response.headers()["x-request-id"].to_str().unwrap(),
+        expected
+    );
+    assert_eq!(
+        response.headers()["request-id"],
+        response.headers()["x-request-id"]
+    );
+}
 
 pub(super) struct TestDir(pub(super) std::path::PathBuf);
 
@@ -260,23 +272,35 @@ async fn vllm_context_rejection_is_a_terminal_context_error() {
     let app = app(&dir);
     let (worker, mut commands) = worker(&app);
     let router = public_router(app);
-    for (message, code) in [
-        (CONTEXT_REJECTION, "context_length_exceeded"),
+    for (message, code, engine_error) in [
+        (CONTEXT_REJECTION, CONTEXT_LENGTH_EXCEEDED, None),
         (
             "vLLM returned HTTP 400 Bad Request: Invalid image URL",
             "inferic_inference_failed",
+            None,
+        ),
+        (
+            "Fixture token limit",
+            CONTEXT_LENGTH_EXCEEDED,
+            Some(EngineError {
+                status: 400,
+                category: Some(CONTEXT_LENGTH_EXCEEDED.into()),
+                param: Some("input_tokens".into()),
+            }),
         ),
     ] {
         let response = router.clone().oneshot(request()).await.unwrap();
         let Command::Infer { id, .. } = receive(&mut commands).await else {
             panic!("expected inference");
         };
+        assert_request_headers(&response, id);
         deliver(
             &worker,
             id,
             WorkerEvent::Failed {
                 message: message.into(),
                 retryable: false,
+                engine_error,
             },
         )
         .await;
@@ -2268,11 +2292,21 @@ async fn real_codex_exec_displays_the_worker_rejection() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (mut worker, _events) = LoopbackWorker::attach(&app, address).await;
     let generic = "vLLM rejected the request: diagnostic fixture";
-    for (message, expected) in [
-        (generic, generic),
+    for (message, expected, engine_error) in [
+        (generic, generic, None),
         (
             CONTEXT_REJECTION,
             "ran out of room in the model's context window",
+            None,
+        ),
+        (
+            "Fixture token limit",
+            "ran out of room in the model's context window",
+            Some(EngineError {
+                status: 400,
+                category: Some(CONTEXT_LENGTH_EXCEEDED.into()),
+                param: Some("input_tokens".into()),
+            }),
         ),
     ] {
         let mut codex = codex_command(&dir, address).await;
@@ -2292,6 +2326,7 @@ async fn real_codex_exec_displays_the_worker_rejection() {
                 message: message.into(),
                 retryable: false,
                 checkpoint: false,
+                engine_error,
             })
             .await;
         let output = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
@@ -2376,12 +2411,15 @@ async fn invalid_request_gets_openai_shaped_error() {
     let request = Request::post("/v1/responses")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {TOKEN}"))
+        .header("x-request-id", "caller-supplied-fixture")
         .body(Body::from(
             r#"{"model":"wrong","stream":true,"input":"hello"}"#,
         ))
         .unwrap();
     let response = public_router(app).oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let id = Uuid::try_parse(response.headers()["x-request-id"].to_str().unwrap()).unwrap();
+    assert_request_headers(&response, id);
     let body = to_bytes(response.into_body(), 4096).await.unwrap();
     let json: Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(json["error"]["type"], "inferic_error");
@@ -3951,6 +3989,7 @@ async fn request_local_failure_retries_without_disturbing_its_sibling() {
         WorkerEvent::Failed {
             message: "temporary".into(),
             retryable: true,
+            engine_error: None,
         },
     )
     .await;
@@ -4137,6 +4176,7 @@ async fn opted_in_client_replays_live_and_terminal_events_under_the_same_key() {
     let Command::Infer { id, .. } = receive(&mut commands).await else {
         panic!("dispatch");
     };
+    assert_request_headers(&response, id);
     assert_eq!(
         router
             .clone()
@@ -4171,6 +4211,7 @@ async fn opted_in_client_replays_live_and_terminal_events_under_the_same_key() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+    assert_request_headers(&response, id);
     let mut resumed = response.into_body().into_data_stream();
     let missed = resumed.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&missed).contains("id: 2"));

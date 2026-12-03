@@ -1,6 +1,7 @@
 use super::{
-    CONTEXT_REJECTION, Command, LoopbackWorker, Report, Shared, StatusCode, TOKEN, TestDir, Uuid,
-    Value, app, chunk, codex_command, json, pending, public_router, sse_data, text_delta,
+    CONTEXT_LENGTH_EXCEEDED, Command, EngineError, LoopbackWorker, Report, Shared, StatusCode,
+    TOKEN, TestDir, Uuid, Value, app, chunk, codex_command, json, pending, public_router, sse_data,
+    text_delta,
 };
 use crate::{
     admin::dashboard_router, dashboard_auth::Auth, runtime, store::timelines::response_id,
@@ -181,9 +182,14 @@ async fn real_claude_surfaces_context_overflow_from_a_stream() {
                     worker
                         .send(Report::Failed {
                             id: Some(id),
-                            message: CONTEXT_REJECTION.into(),
+                            message: "Fixture token limit".into(),
                             retryable: false,
                             checkpoint: false,
+                            engine_error: Some(EngineError {
+                                status: 400,
+                                category: Some(CONTEXT_LENGTH_EXCEEDED.into()),
+                                param: Some("input_tokens".into()),
+                            }),
                         })
                         .await;
                 }
@@ -397,6 +403,7 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
                     message: "STALE ATTEMPT".into(),
                     retryable: false,
                     checkpoint: false,
+                    engine_error: None,
                 },
             ))
             .await;

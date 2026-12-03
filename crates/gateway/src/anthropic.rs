@@ -12,6 +12,7 @@ use axum::{
 use inferic_protocol::InferenceApi;
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
+use uuid::Uuid;
 
 pub(crate) const COUNTED: &str = "inferic.messages.counted";
 pub(crate) const COMPLETED: &str = "inferic.messages.completed";
@@ -208,7 +209,7 @@ pub(crate) fn authenticate(headers: &mut HeaderMap) {
     }
 }
 
-pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Value {
+pub(crate) fn error(id: Uuid, status: StatusCode, message: impl Into<String>) -> Value {
     let kind = match status {
         StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY => "invalid_request_error",
         StatusCode::UNAUTHORIZED => "authentication_error",
@@ -218,14 +219,17 @@ pub(crate) fn error(status: StatusCode, message: impl Into<String>) -> Value {
         StatusCode::SERVICE_UNAVAILABLE => "overloaded_error",
         _ => "api_error",
     };
-    json!({"type": "error", "error": {"type": kind, "message": message.into()}})
+    json!({
+        "type": "error", "error": {"type": kind, "message": message.into()},
+        "request_id": id.simple().to_string()
+    })
 }
 
-pub(crate) fn api_response((status, Json(body)): ApiError) -> Response {
+pub(crate) fn api_response(id: Uuid, (status, Json(body)): ApiError) -> Response {
     let message = body["error"]["message"]
         .as_str()
         .unwrap_or("Inferic could not admit the request");
-    (status, Json(error(status, message))).into_response()
+    (status, Json(error(id, status, message))).into_response()
 }
 
 pub(crate) fn useful(event: &Value) -> bool {
@@ -238,6 +242,7 @@ pub(crate) fn useful(event: &Value) -> bool {
 }
 
 pub(crate) async fn reply(
+    id: Uuid,
     mut receiver: mpsc::Receiver<Value>,
     stream: bool,
     count: bool,
@@ -317,6 +322,7 @@ pub(crate) async fn reply(
             Some("error") => {
                 let status = match event["error"]["type"].as_str() {
                     Some("invalid_request_error") => StatusCode::BAD_REQUEST,
+                    Some("rate_limit_error") => StatusCode::TOO_MANY_REQUESTS,
                     Some("overloaded_error") => StatusCode::SERVICE_UNAVAILABLE,
                     _ => StatusCode::BAD_GATEWAY,
                 };
@@ -329,6 +335,7 @@ pub(crate) async fn reply(
     (
         status,
         Json(error(
+            id,
             status,
             "worker closed the Messages response prematurely",
         )),

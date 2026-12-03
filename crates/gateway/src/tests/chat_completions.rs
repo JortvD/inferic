@@ -374,10 +374,12 @@ async fn chat_maps_upstream_rejections_in_json_and_after_sse_headers() {
             WorkerEvent::Failed {
                 message: CONTEXT_REJECTION.into(),
                 retryable: false,
+                engine_error: None,
             },
         )
         .await;
         let reply = reply.await.unwrap().unwrap();
+        assert_request_headers(&reply, id);
         assert_eq!(
             reply.status(),
             if stream {
@@ -394,6 +396,61 @@ async fn chat_maps_upstream_rejections_in_json_and_after_sse_headers() {
             serde_json::from_slice(&body).unwrap()
         };
         assert_eq!(error["error"]["code"], "context_length_exceeded");
+        assert!(
+            matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if cancelled == id)
+        );
+    }
+}
+
+#[tokio::test]
+async fn chat_preserves_structured_validation_status_and_parameter() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    for stream in [false, true] {
+        let mut body = prompt();
+        body["stream"] = json!(stream);
+        let reply = tokio::spawn(public_router(app.clone()).oneshot(chat_request(body)));
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected Chat dispatch");
+        };
+        deliver(
+            &worker,
+            id,
+            WorkerEvent::Failed {
+                message: "Fixture validation failure".into(),
+                retryable: false,
+                engine_error: Some(EngineError {
+                    status: 422,
+                    category: Some("UnprocessableEntityError".into()),
+                    param: Some("messages.0.content".into()),
+                }),
+            },
+        )
+        .await;
+        let reply = reply.await.unwrap().unwrap();
+        assert_request_headers(&reply, id);
+        assert_eq!(
+            reply.status(),
+            if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::UNPROCESSABLE_ENTITY
+            }
+        );
+        let body = to_bytes(reply.into_body(), 4096).await.unwrap();
+        let event: Value = if stream {
+            sse_data(&body).pop().unwrap()
+        } else {
+            serde_json::from_slice(&body).unwrap()
+        };
+        assert_eq!(
+            event["error"],
+            json!({
+                "type":"invalid_request_error","code":"inferic_inference_failed",
+                "message":"Fixture validation failure","param":"messages.0.content"
+            })
+        );
         assert!(
             matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if cancelled == id)
         );

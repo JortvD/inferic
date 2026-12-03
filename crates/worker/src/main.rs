@@ -17,8 +17,9 @@ mod telemetry;
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
-    CheckpointBatch, CheckpointObject, Chunk, Command, Frame, GpuCheckpoint, GuestExit,
-    InferenceApi, PendingFrame, Report, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+    CONTEXT_LENGTH_EXCEEDED, CheckpointBatch, CheckpointObject, Chunk, Command, EngineError, Frame,
+    GpuCheckpoint, GuestExit, InferenceApi, PendingFrame, Report, WORKER_CONFIG_PATH,
+    WorkerConfig as Config, WorkerMode,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
@@ -94,6 +95,7 @@ async fn main() -> Result<()> {
                     message: format!("{error:#}"),
                     retryable: false,
                     checkpoint: false,
+                    engine_error: None,
                 };
                 let _ = reports.try_send(report);
             }
@@ -491,11 +493,17 @@ struct EngineInput<'a> {
 }
 
 #[derive(Debug)]
-struct EngineRejection(String);
+struct EngineRejection {
+    message: String,
+    error: EngineError,
+}
 
 impl EngineRejection {
     fn new(status: reqwest::StatusCode, body: &Value) -> Self {
-        let detail = body["error"]["message"]
+        let body = &body["error"];
+        let param = error_label(&body["param"]);
+        let category = error_label(&body["type"]);
+        let detail = body["message"]
             .as_str()
             .map(|message| {
                 message
@@ -505,21 +513,55 @@ impl EngineRejection {
                     .collect::<String>()
             })
             .filter(|message| !message.trim().is_empty());
-        let message = format!("vLLM returned HTTP {status}");
-        Self(match detail {
-            Some(detail) => format!("{message}: {detail}"),
-            None => message,
-        })
+        let context_limit = status == reqwest::StatusCode::BAD_REQUEST
+            && (matches!(param.as_deref(), Some("input_tokens" | "input_text"))
+                || category.as_deref() == Some(CONTEXT_LENGTH_EXCEEDED)
+                || body["code"] == CONTEXT_LENGTH_EXCEEDED
+                // The pinned Anthropic adapter strips the parameter.
+                || detail.as_deref().is_some_and(|text| {
+                    text.starts_with("This model's maximum context length is ")
+                }));
+        let mut message = format!("vLLM returned HTTP {status}");
+        if let Some(detail) = detail {
+            message.push_str(": ");
+            message.push_str(&detail);
+        }
+        Self {
+            message,
+            error: EngineError {
+                status: status.as_u16(),
+                category: if context_limit {
+                    Some(CONTEXT_LENGTH_EXCEEDED.into())
+                } else {
+                    category
+                },
+                param,
+            },
+        }
     }
 }
 
 impl std::fmt::Display for EngineRejection {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+        formatter.write_str(&self.message)
     }
 }
 
 impl std::error::Error for EngineRejection {}
+
+fn error_label(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|label| {
+            !label.trim().is_empty()
+                && label.len() <= 128
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric()
+                        || matches!(byte, b'_' | b'.' | b'-' | b'[' | b']' | b' ')
+                })
+        })
+        .map(str::to_owned)
+}
 
 impl Serialize for EngineInput<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
@@ -550,6 +592,7 @@ impl Inference {
             let status = error
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
+            let rejection = error.downcast_ref::<EngineRejection>();
             let failure = error.downcast_ref::<checkpoint::Failure>();
             let checkpoint_failed = failure.is_some();
             if matches!(failure, Some(checkpoint::Failure::Save)) {
@@ -567,7 +610,7 @@ impl Inference {
                 .await;
             }
             let retryable = !checkpoint_failed
-                && !error.is::<EngineRejection>()
+                && rejection.is_none()
                 && !status.is_some_and(|status| status.is_client_error());
             let message = if checkpoint_failed {
                 format!("{error:#}")
@@ -584,6 +627,15 @@ impl Inference {
                     message,
                     retryable,
                     checkpoint: checkpoint_failed,
+                    engine_error: rejection.map(|rejection| rejection.error.clone()).or_else(
+                        || {
+                            status.map(|status| EngineError {
+                                status: status.as_u16(),
+                                category: None,
+                                param: None,
+                            })
+                        },
+                    ),
                 })
                 .await;
         }
@@ -609,6 +661,7 @@ impl Inference {
             let response = self
                 .client
                 .post(format!("{}/count_tokens", engine::messages_url()))
+                .header("x-request-id", id.simple().to_string())
                 .json(&body)
                 .send()
                 .await?;
@@ -1281,6 +1334,63 @@ async fn report_phase(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn engine_rejection_preserves_typed_context_and_validation_details() {
+        let context = EngineRejection::new(
+            reqwest::StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error":{"type":"BadRequestError","param":"input_tokens","message":"Fixture token limit"}}),
+        );
+        assert_eq!(
+            context.error,
+            EngineError {
+                status: 400,
+                category: Some(CONTEXT_LENGTH_EXCEEDED.into()),
+                param: Some("input_tokens".into()),
+            }
+        );
+        assert_eq!(
+            context.to_string(),
+            "vLLM returned HTTP 400 Bad Request: Fixture token limit"
+        );
+
+        let validation = EngineRejection::new(
+            reqwest::StatusCode::UNPROCESSABLE_ENTITY,
+            &serde_json::json!({"error":{"type":"UnprocessableEntityError","param":"messages.1.content","message":"Fixture\nerror"}}),
+        );
+        assert_eq!(validation.error.status, 422);
+        assert_eq!(
+            validation.error.category.as_deref(),
+            Some("UnprocessableEntityError")
+        );
+        assert_eq!(
+            validation.error.param.as_deref(),
+            Some("messages.1.content")
+        );
+        assert!(!validation.to_string().contains('\n'));
+    }
+
+    #[test]
+    fn engine_rejection_with_anthropic_envelope_classifies_context_without_param() {
+        let context = EngineRejection::new(
+            reqwest::StatusCode::BAD_REQUEST,
+            &serde_json::json!({"type":"error","error":{
+                "type":"invalid_request_error","message":"This model's maximum context length is 65536 tokens."
+            }}),
+        );
+        assert_eq!(
+            context.error.category.as_deref(),
+            Some(CONTEXT_LENGTH_EXCEEDED)
+        );
+        assert_eq!(context.error.param, None);
+        let unknown = EngineRejection::new(
+            reqwest::StatusCode::BAD_REQUEST,
+            &serde_json::json!({"error":{"type":"invalid\ncategory","param":"fixture/param"}}),
+        );
+        assert_eq!(unknown.error.category, None);
+        assert_eq!(unknown.error.param, None);
+        assert_eq!(unknown.error.status, 400);
+    }
 
     #[test]
     fn engine_input_preserves_original_body_and_replaces_the_internal_prefix() {

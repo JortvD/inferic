@@ -37,6 +37,8 @@ Omit `stream` for one JSON reply. Chat supports one choice, self-contained messa
 
 Inferic resumes generation within the original request when a worker disappears. Allow enough time for a replacement GPU to start. Streaming requests receive keepalive comments while waiting. A closed client connection cancels Chat generation.
 
+Inference responses include `X-Request-Id` and `Request-Id` with the same Inferic-generated identifier. Messages and token-count errors also include it as `request_id`. For an admitted request, this ID identifies its request timeline and stays stable if inference moves to another worker. Successful Responses stream reconnects return the original request ID and `Inferic-Response-Id`.
+
 When [upgrading](operations.md#update-inferic), drain the gateway for restart and deploy the gateway with its matching worker build.
 
 ## Responses API options

@@ -388,14 +388,14 @@ pub(crate) fn useful(event: &Value) -> bool {
         || choice["finish_reason"] == "tool_calls"
 }
 
-pub(crate) fn failure(message: &str, code: &str) -> Value {
-    // Recover the status from the existing worker failure message.
-    let status = message
-        .strip_prefix("vLLM returned HTTP ")
-        .and_then(|code| code.split_whitespace().next())
-        .and_then(|code| code.parse::<u16>().ok())
-        .and_then(|code| StatusCode::from_u16(code).ok())
-        .filter(StatusCode::is_client_error)
+pub(crate) fn failure(
+    message: &str,
+    code: &str,
+    upstream_status: Option<StatusCode>,
+    param: Option<&str>,
+) -> Value {
+    let status = upstream_status
+        .filter(|status| status.is_client_error() || *status == StatusCode::SERVICE_UNAVAILABLE)
         .unwrap_or_else(|| {
             if message == serving::timeout() {
                 StatusCode::GATEWAY_TIMEOUT
@@ -408,7 +408,12 @@ pub(crate) fn failure(message: &str, code: &str) -> Value {
     } else {
         "server_error"
     };
-    json!({"error":{"type":kind,"message":message,"code":code},"status":status.as_u16()})
+    let mut error =
+        json!({"error":{"type":kind,"message":message,"code":code},"status":status.as_u16()});
+    if let Some(param) = param {
+        error["error"]["param"] = json!(param);
+    }
+    error
 }
 
 pub(crate) async fn reply(mut receiver: mpsc::Receiver<Value>, options: Options) -> Response {

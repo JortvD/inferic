@@ -2,13 +2,22 @@ use crate::{app::Shared, chat, responses, worker};
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, HeaderValue, StatusCode},
+    response::Response,
     routing::{get, post},
 };
 use serde_json::{Value, json};
 use subtle::ConstantTimeEq;
+use uuid::Uuid;
 
 pub(crate) type ApiError = (StatusCode, Json<Value>);
+
+pub(crate) fn with_request_id(mut response: Response, id: Uuid) -> Response {
+    let value = HeaderValue::from_str(&id.simple().to_string()).expect("UUID is a header value");
+    response.headers_mut().insert("x-request-id", value.clone());
+    response.headers_mut().insert("request-id", value);
+    response
+}
 
 pub(crate) fn public_router(app: Shared) -> Router {
     Router::new()

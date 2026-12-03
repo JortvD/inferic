@@ -425,6 +425,17 @@ impl WaitKind {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct EngineError {
+    pub status: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+}
+
+pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
@@ -510,6 +521,8 @@ pub enum Report {
         retryable: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         checkpoint: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_error: Option<EngineError>,
     },
     StageProgress {
         step: StageStep,
@@ -534,5 +547,50 @@ impl Report {
             | Self::Failed { id: Some(id), .. } => Some(*id),
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn engine_error_is_additive_on_the_failure_report() {
+        let legacy = json!({
+            "type": "failed", "id": null, "message": "fixture", "retryable": false
+        });
+        let report: Report = serde_json::from_value(legacy.clone()).unwrap();
+        assert!(matches!(
+            report,
+            Report::Failed {
+                engine_error: None,
+                ..
+            }
+        ));
+        assert_eq!(serde_json::to_value(report).unwrap(), legacy);
+
+        let mut current = legacy;
+        current["engine_error"] = json!({
+            "status": 400, "category": CONTEXT_LENGTH_EXCEEDED, "param": "input_tokens"
+        });
+        let report: Report = serde_json::from_value(current.clone()).unwrap();
+        assert!(matches!(
+            &report,
+            Report::Failed { engine_error: Some(EngineError {status: 400, category: Some(category), param: Some(param)}), .. }
+                if category == CONTEXT_LENGTH_EXCEEDED && param == "input_tokens"
+        ));
+        assert_eq!(serde_json::to_value(report).unwrap(), current);
+
+        // The original tagged variant accepts unknown fields, so a newer
+        // worker can include metadata when attached to an older gateway.
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum LegacyReport {
+            Failed { message: String, retryable: bool },
+        }
+        let LegacyReport::Failed { message, retryable } = serde_json::from_value(current).unwrap();
+        assert_eq!(message, "fixture");
+        assert!(!retryable);
     }
 }

@@ -32,10 +32,12 @@ async fn messages_reject_inline_system_roles_with_a_client_retry_error() {
         }));
         let reply = router.clone().oneshot(request(path, body)).await.unwrap();
         assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        let request_id = reply.headers()["request-id"].to_str().unwrap().to_owned();
+        assert_request_headers(&reply, Uuid::try_parse(&request_id).unwrap());
         let body = to_bytes(reply.into_body(), 1024).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&body).unwrap(),
-            json!({"type":"error","error":{
+            json!({"type":"error","request_id":request_id,"error":{
                 "type":"invalid_request_error",
                 "message":"messages.1.role: Input should be 'user' or 'assistant'"
             }})
@@ -126,10 +128,12 @@ async fn messages_context_overflow_uses_the_client_error_shape() {
             WorkerEvent::Failed {
                 message: CONTEXT_REJECTION.into(),
                 retryable: false,
+                engine_error: None,
             },
         )
         .await;
         let response = response.await.unwrap().unwrap();
+        assert_request_headers(&response, id);
         assert_eq!(
             response.status(),
             if stream {
@@ -148,6 +152,7 @@ async fn messages_context_overflow_uses_the_client_error_shape() {
             text
         };
         let event: Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["request_id"], id.simple().to_string());
         assert_eq!(event["error"]["type"], "invalid_request_error");
         assert_eq!(
             event["error"]["message"],
@@ -157,6 +162,44 @@ async fn messages_context_overflow_uses_the_client_error_shape() {
             matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if cancelled == id)
         );
     }
+}
+
+#[tokio::test]
+async fn count_tokens_preserves_the_structured_rate_limit() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let reply =
+        tokio::spawn(public_router(app).oneshot(request("/v1/messages/count_tokens", prompt())));
+    let Command::Infer {
+        id,
+        api: InferenceApi::CountTokens,
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected token counting");
+    };
+    deliver(
+        &worker,
+        id,
+        WorkerEvent::Failed {
+            message: "Fixture rate limit".into(),
+            retryable: false,
+            engine_error: Some(EngineError {
+                status: 429,
+                category: Some("rate_limit_error".into()),
+                param: None,
+            }),
+        },
+    )
+    .await;
+    let reply = reply.await.unwrap().unwrap();
+    assert_request_headers(&reply, id);
+    assert_eq!(reply.status(), StatusCode::TOO_MANY_REQUESTS);
+    let body = to_bytes(reply.into_body(), 1024).await.unwrap();
+    let event: Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(event["error"]["type"], "rate_limit_error");
+    assert_eq!(event["request_id"], id.simple().to_string());
 }
 
 #[tokio::test]
@@ -188,6 +231,7 @@ async fn count_tokens_uses_the_worker_without_a_generation_checkpoint() {
     .await;
     let reply = reply.await.unwrap().unwrap();
     assert_eq!(reply.status(), StatusCode::OK);
+    assert_request_headers(&reply, id);
     let body = to_bytes(reply.into_body(), 1024).await.unwrap();
     assert_eq!(
         serde_json::from_slice::<Value>(&body).unwrap(),

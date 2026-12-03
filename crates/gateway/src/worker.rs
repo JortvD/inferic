@@ -16,9 +16,9 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
-    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GPU_CACHE_BLOCK_LIMIT,
-    GpuCheckpoint, GuestExit, PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind,
-    WorkerPhase,
+    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, EngineError,
+    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GuestExit, PendingFrame, PhaseStatus, Report,
+    WORKER_MESSAGE_LIMIT, WaitKind, WorkerPhase,
     control::{Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
@@ -226,6 +226,7 @@ pub(crate) enum WorkerEvent {
     Failed {
         message: String,
         retryable: bool,
+        engine_error: Option<EngineError>,
     },
 }
 
@@ -893,11 +894,21 @@ async fn worker_socket(
                             message,
                             retryable,
                             checkpoint,
+                            engine_error,
                         } => {
                             if checkpoint {
                                 app.metrics.checkpoint_failed();
                             }
-                            deliver(&worker, id, WorkerEvent::Failed { message, retryable }).await;
+                            deliver(
+                                &worker,
+                                id,
+                                WorkerEvent::Failed {
+                                    message,
+                                    retryable,
+                                    engine_error,
+                                },
+                            )
+                            .await;
                         }
                         Report::Draining { id } => {
                             deliver(&worker, id, WorkerEvent::Draining).await;

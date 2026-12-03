@@ -1,6 +1,6 @@
 use crate::{
     app::Shared,
-    http::{ApiError, api_error, invalid_request},
+    http::{ApiError, api_error, invalid_request, with_request_id},
     replay::{AttachError, EventStream},
     serving::{self, authorize},
     store::timelines::{parse_response_id, response_id},
@@ -11,11 +11,9 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode},
     response::Response,
 };
-use inferic_protocol::InferenceApi;
+use inferic_protocol::{CONTEXT_LENGTH_EXCEEDED, InferenceApi};
 use serde_json::{Value, json};
 use uuid::Uuid;
-
-pub(crate) const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 
 pub async fn models(
     State(app): State<Shared>,
@@ -65,7 +63,7 @@ pub async fn resume(
             ),
         })?;
     app.metrics.stream_reconnected();
-    Ok(sse_response(id, stream))
+    Ok(with_request_id(sse_response(id, stream), id))
 }
 
 pub async fn responses(State(app): State<Shared>, body: Request) -> Response {

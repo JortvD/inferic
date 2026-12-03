@@ -3,11 +3,11 @@ use crate::{
     app::Shared,
     capacity::Permit,
     chat,
-    http::{ApiError, api_error, internal},
+    http::{ApiError, api_error, internal, with_request_id},
     journal::Journal,
     replay::{EventStream, Replay},
     request_timing::{RequestTiming, ms, useful},
-    responses::{self, CONTEXT_LENGTH_EXCEEDED},
+    responses,
     store::timelines::{TimelineEvent, TimelineKind, response_id},
     worker::{Worker, WorkerEvent},
 };
@@ -20,7 +20,9 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use inferic_protocol::{Command, InferenceApi, checkpoints::Policy};
+use inferic_protocol::{
+    CONTEXT_LENGTH_EXCEEDED, Command, EngineError, InferenceApi, checkpoints::Policy,
+};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
@@ -52,6 +54,11 @@ impl Events {
 const DEADLINE: Duration = Duration::from_secs(600);
 
 pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Response {
+    let id = Uuid::new_v4();
+    with_request_id(serve_request(app, body, api, id).await, id)
+}
+
+async fn serve_request(app: Shared, body: Request, api: InferenceApi, id: Uuid) -> Response {
     let ingress = Instant::now();
     let messages = matches!(api, InferenceApi::Messages | InferenceApi::CountTokens);
     let mut headers = body.headers().clone();
@@ -61,19 +68,20 @@ pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Resp
     let Json(request) = match Json::<Value>::from_request(body, &app).await {
         Ok(request) => request,
         Err(error) if messages => {
-            return anthropic::api_response(api_error(error.status(), error.body_text()));
+            return anthropic::api_response(id, api_error(error.status(), error.body_text()));
         }
         Err(error) if api == InferenceApi::ChatCompletions => {
             return api_error(error.status(), error.body_text()).into_response();
         }
         Err(error) => return error.into_response(),
     };
-    match admit(app, headers, request, api, ingress, Instant::now()) {
+    match admit(app, headers, request, api, id, ingress, Instant::now()) {
         Ok(Admitted::Response(response)) if messages && !response.status().is_success() => {
             let (parts, _) = response.into_parts();
             let mut response = (
                 parts.status,
                 Json(anthropic::error(
+                    id,
                     parts.status,
                     "Inferic is temporarily unavailable",
                 )),
@@ -89,9 +97,9 @@ pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Resp
         Ok(Admitted::Response(response)) => response,
         Ok(Admitted::Chat(receiver, options)) => chat::reply(receiver, options).await,
         Ok(Admitted::Messages(receiver, stream)) => {
-            anthropic::reply(receiver, stream, api == InferenceApi::CountTokens).await
+            anthropic::reply(id, receiver, stream, api == InferenceApi::CountTokens).await
         }
-        Err(error) if messages => anthropic::api_response(error),
+        Err(error) if messages => anthropic::api_response(id, error),
         Err(error) => error.into_response(),
     }
 }
@@ -107,6 +115,7 @@ fn admit(
     headers: HeaderMap,
     mut request: Value,
     api: InferenceApi,
+    id: Uuid,
     ingress: Instant,
     body_read: Instant,
 ) -> Result<Admitted, ApiError> {
@@ -183,7 +192,6 @@ fn admit(
             "Inferic's inference queue is full",
         )
     })?;
-    let id = Uuid::new_v4();
     let (output, reply) = if let Some(options) = chat {
         let (sender, receiver) = mpsc::channel(64);
         (Events::Chat(sender), Admitted::Chat(receiver, options))
@@ -452,27 +460,47 @@ impl Drop for Attempt {
 
 enum StreamError {
     Budget(crate::store::budget::Gate),
-    Inference(String),
+    Inference {
+        message: String,
+        engine_error: Option<EngineError>,
+    },
 }
 
 impl From<String> for StreamError {
     fn from(message: String) -> Self {
-        Self::Inference(message)
+        Self::Inference {
+            message,
+            engine_error: None,
+        }
     }
 }
 
 impl From<&str> for StreamError {
     fn from(message: &str) -> Self {
-        Self::Inference(message.into())
+        message.to_owned().into()
     }
 }
 
-fn invalid_engine_request(message: &str) -> bool {
+fn engine_status(message: &str, engine_error: Option<&EngineError>) -> Option<StatusCode> {
+    if let Some(error) = engine_error {
+        return StatusCode::from_u16(error.status).ok();
+    }
+    // Older workers send only a diagnostic string.
     message
         .strip_prefix("vLLM returned HTTP ")
         .and_then(|status| status.split_ascii_whitespace().next())
         .and_then(|code| code.parse::<u16>().ok())
-        .is_some_and(|code| (400..500).contains(&code) && !matches!(code, 408 | 429))
+        .and_then(|code| StatusCode::from_u16(code).ok())
+}
+
+fn invalid_engine_request(status: Option<StatusCode>) -> bool {
+    status.is_some_and(|status| {
+        status.is_client_error()
+            && !matches!(
+                status,
+                StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+            )
+    })
 }
 
 async fn run(
@@ -488,39 +516,56 @@ async fn run(
     demand.outcome = match &result {
         Ok(outcome) => outcome,
         Err(StreamError::Budget(_)) => "Budget blocked",
-        Err(StreamError::Inference(_)) => "Failed",
+        Err(StreamError::Inference { .. }) => "Failed",
     };
     let health = match &result {
         Ok("Completed" | "Incomplete") => Some(false),
         Ok("Failed") => Some(true),
-        Err(StreamError::Inference(message)) if !invalid_engine_request(message) => Some(true),
+        Err(StreamError::Inference {
+            message,
+            engine_error,
+        }) if !invalid_engine_request(engine_status(message, engine_error.as_ref())) => Some(true),
         _ => None,
     };
     if let Err(failure) = result {
-        let (message, budget_blocked) = match failure {
-            StreamError::Budget(gate) => (gate.message(), true),
-            StreamError::Inference(message) => (message, false),
+        let (message, budget_blocked, engine_error) = match failure {
+            StreamError::Budget(gate) => (gate.message(), true, None),
+            StreamError::Inference {
+                message,
+                engine_error,
+            } => (message, false, engine_error),
         };
-        // The worker forwards vLLM validation errors as text on the control
-        // connection, including workers running v0.1.1.
+        let status = engine_status(&message, engine_error.as_ref());
+        let context_limit = match &engine_error {
+            Some(error) => error.category.as_deref() == Some(CONTEXT_LENGTH_EXCEEDED),
+            None => message.starts_with(
+                "vLLM returned HTTP 400 Bad Request: This model's maximum context length is ",
+            ),
+        };
         let code = if budget_blocked {
             "inferic_spending_limit"
-        } else if message.starts_with(
-            "vLLM returned HTTP 400 Bad Request: This model's maximum context length is ",
-        ) {
+        } else if context_limit {
             CONTEXT_LENGTH_EXCEEDED
         } else {
             "inferic_inference_failed"
         };
         let error = match demand.api {
-            InferenceApi::ChatCompletions => chat::failure(&message, code),
+            InferenceApi::ChatCompletions => chat::failure(
+                &message,
+                code,
+                status,
+                engine_error
+                    .as_ref()
+                    .and_then(|error| error.param.as_deref()),
+            ),
             InferenceApi::Messages | InferenceApi::CountTokens => anthropic::error(
-                if budget_blocked {
-                    StatusCode::SERVICE_UNAVAILABLE
-                } else if invalid_engine_request(&message) {
-                    StatusCode::BAD_REQUEST
-                } else {
-                    StatusCode::BAD_GATEWAY
+                id,
+                match status {
+                    _ if budget_blocked => StatusCode::SERVICE_UNAVAILABLE,
+                    Some(StatusCode::TOO_MANY_REQUESTS) => StatusCode::TOO_MANY_REQUESTS,
+                    Some(StatusCode::SERVICE_UNAVAILABLE) => StatusCode::SERVICE_UNAVAILABLE,
+                    status if invalid_engine_request(status) => StatusCode::BAD_REQUEST,
+                    _ => StatusCode::BAD_GATEWAY,
                 },
                 if code == CONTEXT_LENGTH_EXCEEDED {
                     format!("prompt is too long: {message}")
@@ -782,12 +827,16 @@ async fn stream(
                 WorkerEvent::Failed {
                     message,
                     retryable: false,
+                    engine_error,
                 } => {
                     app.store.record_timeline(
                         id,
                         record(TimelineKind::AttemptFailed).code("request_failed"),
                     );
-                    return Err(message.into());
+                    return Err(StreamError::Inference {
+                        message,
+                        engine_error,
+                    });
                 }
                 WorkerEvent::Draining => {
                     app.store.record_timeline(
@@ -822,6 +871,7 @@ async fn stream(
                 WorkerEvent::Failed {
                     retryable: true,
                     message,
+                    engine_error,
                 } => {
                     app.store.record_timeline(
                         id,
@@ -832,7 +882,10 @@ async fn stream(
                             id,
                             record(TimelineKind::AttemptFailed).code("request_retry_exhausted"),
                         );
-                        return Err(message.into());
+                        return Err(StreamError::Inference {
+                            message,
+                            engine_error,
+                        });
                     }
                     local_retry_used = true;
                     previous_worker = None;

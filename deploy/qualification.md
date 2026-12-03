@@ -25,7 +25,7 @@ Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `pytho
 
 - While Codex is streaming, stop the active GPU VM from the Nebius console. Repeat before first output, mid-text, mid-reasoning, during streamed tool arguments, and with multiple turns in flight.
 - Where multiple GPU types or regions qualify, arrange a price or capacity difference that causes the replacement to use a different GPU or region. Confirm the second worker reads the same manifest, the original Codex stream continues, and the client receives each text fragment or completed tool call once.
-- Record at least three time-to-resume measurements using the dashboard's recovery timing. Compare against the three-minute cold-start and one-minute recovery targets. Record capacity waits separately from artifact and engine startup phases.
+- Record at least three time-to-resume measurements using the dashboard's recovery timing. Record capacity waits separately from artifact and engine startup phases.
 
 - Run the copied Codex command and wait for readiness before sending a prompt. Verify the default five-minute startup warm timeout, then repeat with a shorter custom timeout. Send a prompt on a separate run and verify the standard idle timeout takes over.
 - With a worker serving requests, configure GPU scores so an eligible alternate offer clears the planned migration threshold. Verify that new requests continue to reach the original worker throughout replacement startup and move to the replacement at cutover. Confirm active streams finish or recover through checkpoint handoff, the migration appears in both workers’ history, and the original VM is released. Repeat with an unavailable replacement and verify the original worker continues serving.

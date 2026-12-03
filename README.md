@@ -13,7 +13,7 @@ You’ll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant wi
 Clone the release and create your configuration.
 
 ```bash
-git clone --branch v0.1.1 https://github.com/JortvD/inferic.git
+git clone --branch v0.2.0 https://github.com/JortvD/inferic.git
 cd inferic
 ./setup.sh https://inferic.example.com
 ```

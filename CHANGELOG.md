@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.2.0
+
 - Fix GPU worker startup on Linux by giving the checkpoint patch enough context for strict GNU patch application.
 - Keep vLLM's breakable CUDA graphs from silently disabling the compiled Qwen serving profile on NVIDIA workers.
 - Include cached prompt token counts in Chat Completions usage when the engine reports them.
@@ -12,7 +14,7 @@
 - Finish a shutdown handoff promptly when the inference engine is still starting.
 - Rank default GPU offers using memory-bandwidth scores. Keep operator overrides.
 - Use FP8 attention KV by default and account for its smaller footprint when sizing the model context.
-- Persist vLLM compilation and FlashInfer autotune caches in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.
+- Save available vLLM compilation and FlashInfer autotune artifacts in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.
 - Include Triton and Inductor kernel artifacts in the runtime cache when they are generated outside vLLM's model compile cache.
 - Offer Low, Medium, and Extra High reasoning in the Codex model picker. Extra High remains the default.
 - Save compatible KV for up to two recent sessions when a worker reaches its idle timeout or drains for planned migration.

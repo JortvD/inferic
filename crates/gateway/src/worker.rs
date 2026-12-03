@@ -16,8 +16,9 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
-    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GpuCheckpoint, GuestExit,
-    PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind, WorkerPhase,
+    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, GPU_CACHE_BLOCK_LIMIT,
+    GpuCheckpoint, GuestExit, PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind,
+    WorkerPhase,
     control::{Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
@@ -430,12 +431,17 @@ pub(crate) async fn sign_checkpoint(
             )
         })?;
     let permitted = if access.write {
+        let limit = if access.request == worker {
+            GPU_CACHE_BLOCK_LIMIT
+        } else {
+            WORKER_MESSAGE_LIMIT + 256 * 1024
+        };
         object.key
             == format!(
                 "checkpoints/{}/{}/{worker}/{}",
                 app.owner, access.request, object.sha256
             )
-            && (1..=WORKER_MESSAGE_LIMIT + 256 * 1024).contains(&object.bytes)
+            && (1..=limit).contains(&object.bytes)
     } else {
         state.keys.contains(&object.key)
             || state.snapshots.iter().any(|snapshot| {
@@ -925,18 +931,25 @@ async fn worker_socket(
                         } => {
                             let allowed = {
                                 let registry = app.checkpoint_keys.lock().unwrap();
-                                registry.get(&turn).is_some_and(|request| {
-                                    request.worker == Some(id)
-                                        && (request.keys.contains(&key)
-                                            || (!write
-                                                && request.snapshots.iter().any(|snapshot| {
-                                                    registry.get(snapshot).is_some_and(|cache| {
-                                                        cache.keys.contains(&key)
-                                                    })
-                                                })))
-                                })
+                                registry
+                                    .get(&turn)
+                                    .filter(|request| request.worker == Some(id))
+                                    .is_some_and(|request| {
+                                        let snapshot = !write
+                                            && request.snapshots.iter().any(|snapshot| {
+                                                registry
+                                                    .get(snapshot)
+                                                    .is_some_and(|cache| cache.keys.contains(&key))
+                                            });
+                                        let limit = if turn == id || snapshot {
+                                            GPU_CACHE_BLOCK_LIMIT
+                                        } else {
+                                            WORKER_MESSAGE_LIMIT + 256 * 1024
+                                        };
+                                        bytes <= limit && (request.keys.contains(&key) || snapshot)
+                                    })
                             };
-                            if allowed && bytes <= WORKER_MESSAGE_LIMIT + 256 * 1024 {
+                            if allowed {
                                 record_spot(app.store.cost_checkpoint(
                                     event,
                                     turn,

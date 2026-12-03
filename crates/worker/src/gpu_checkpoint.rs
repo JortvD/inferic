@@ -2,7 +2,7 @@ use crate::{checkpoint::Storage, storage::verify_file_digest, telemetry::Phase};
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, stream, stream::FuturesUnordered};
 use inferic_protocol::{
-    GpuCheckpoint, GpuFile, PhaseStatus, Report, Transfer, WORKER_MESSAGE_LIMIT,
+    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GpuFile, PhaseStatus, Report, Transfer,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -424,7 +424,11 @@ async fn upload_block(
     reads: Option<&ReadProgress>,
 ) -> Result<(String, u32, GpuFile)> {
     let bytes = fs::read(block.source).await?;
-    ensure!(bytes.len() <= WORKER_MESSAGE_LIMIT, "oversized cache block");
+    ensure!(
+        (1..=GPU_CACHE_BLOCK_LIMIT).contains(&bytes.len()),
+        "invalid GPU cache block size: {} bytes",
+        bytes.len()
+    );
     if let Some(reads) = reads {
         reads.blocks.fetch_add(1, Relaxed);
         reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
@@ -458,7 +462,10 @@ pub async fn import(
     let allowed = checkpoint
         .files
         .iter()
-        .filter(|file| cache_layout(&file.path).is_some_and(|layout| compatible.contains(layout)))
+        .filter(|file| {
+            (1..=GPU_CACHE_BLOCK_LIMIT).contains(&file.object.bytes)
+                && cache_layout(&file.path).is_some_and(|layout| compatible.contains(layout))
+        })
         .cloned()
         .collect::<Vec<_>>();
     ensure!(

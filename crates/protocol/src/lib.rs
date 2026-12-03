@@ -161,6 +161,9 @@ pub const CHECKPOINT_WINDOW: usize = 4 * 1024 * 1024;
 pub const WORKER_MESSAGE_LIMIT: usize = 48 * 1024 * 1024;
 // A resume command can carry one large frame plus an unacknowledged prompt.
 pub const WORKER_COMMAND_LIMIT: usize = 80 * 1024 * 1024;
+// GPU blocks are uploaded directly to Object Storage. Qwen's 1,600-token
+// hybrid cache layout produces block files larger than the WebSocket limit.
+pub const GPU_CACHE_BLOCK_LIMIT: usize = 64 * 1024 * 1024;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CheckpointObject {

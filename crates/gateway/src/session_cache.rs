@@ -13,8 +13,8 @@ use axum::{
 };
 use inferic_artifacts::{valid_digest, valid_path};
 use inferic_protocol::{
-    CheckpointAccess, InferenceApi, SESSION_CACHE_BYTES, SESSION_CACHE_PREFIX,
-    SESSION_CACHE_SECONDS, SESSION_CACHE_SLOTS, SessionSnapshot, WORKER_MESSAGE_LIMIT,
+    CheckpointAccess, GPU_CACHE_BLOCK_LIMIT, InferenceApi, SESSION_CACHE_BYTES,
+    SESSION_CACHE_PREFIX, SESSION_CACHE_SECONDS, SESSION_CACHE_SLOTS, SessionSnapshot,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -135,7 +135,7 @@ pub(crate) async fn sign(
             app.owner, access.request, object.sha256
         )
         || !valid_digest(&object.sha256)
-        || !(1..=WORKER_MESSAGE_LIMIT).contains(&object.bytes)
+        || !(1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes)
     {
         return Err(denied());
     }
@@ -206,7 +206,7 @@ pub(crate) fn publish(
                             "checkpoints/{}/{}/{worker}/{}",
                             app.owner, snapshot.id, object.sha256
                         )
-                    && (1..=WORKER_MESSAGE_LIMIT).contains(&object.bytes),
+                    && (1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes),
                 "invalid session snapshot block"
             );
             let mut parts = file.path.split('/');

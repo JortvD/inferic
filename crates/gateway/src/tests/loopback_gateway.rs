@@ -866,12 +866,29 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
                     path: format!("layout_r0/abc/de_g{group}/{sha256}.bin"),
                     object: CheckpointObject {
                         key: format!("checkpoints/{}/{snapshot}/{}/{sha256}", app.owner, old.id),
-                        bytes: 42,
+                        bytes: 55_705_600,
                         sha256,
                     },
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
+        let oversized_session = "e".repeat(64);
+        let mut oversized_files = files.clone();
+        oversized_files[0].object.bytes = inferic_protocol::GPU_CACHE_BLOCK_LIMIT + 1;
+        old.wire
+            .send(Report::SessionSnapshots {
+                snapshots: vec![inferic_protocol::SessionSnapshot {
+                    id: snapshot,
+                    session: oversized_session.clone(),
+                    compatibility: compatibility.clone(),
+                    expires: 0,
+                    gpu: inferic_protocol::GpuCheckpoint {
+                        worker: old.id,
+                        files: oversized_files,
+                    },
+                }],
+            })
+            .await;
         old.wire
             .send(Report::SessionSnapshots {
                 snapshots: vec![inferic_protocol::SessionSnapshot {
@@ -900,6 +917,12 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
                 assert_eq!(saved.id, snapshot);
                 assert_eq!(saved.gpu.files.len(), 2);
                 assert!(saved.expires > crate::store::now());
+                assert!(
+                    app.store
+                        .session_snapshots(Some(&oversized_session), Uuid::new_v4(), &compatibility)
+                        .unwrap()
+                        .is_empty()
+                );
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;

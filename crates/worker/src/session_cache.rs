@@ -2,8 +2,8 @@ use crate::{Config, checkpoint::Storage, engine, gpu_checkpoint, telemetry::Phas
 use anyhow::{Result, ensure};
 use futures::{StreamExt, stream::FuturesUnordered};
 use inferic_protocol::{
-    GpuCheckpoint, GpuFile, Report, SESSION_CACHE_BYTES, SESSION_CACHE_SLOTS, SessionSnapshot,
-    WORKER_MESSAGE_LIMIT,
+    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GpuFile, Report, SESSION_CACHE_BYTES,
+    SESSION_CACHE_SLOTS, SessionSnapshot,
 };
 use reqwest::Client;
 use serde::Deserialize;
@@ -285,7 +285,7 @@ impl SessionCache {
                             continue;
                         };
                         let size = metadata.len();
-                        if size == 0 || size > WORKER_MESSAGE_LIMIT as u64 {
+                        if size == 0 || size > GPU_CACHE_BLOCK_LIMIT as u64 {
                             continue;
                         }
                         if reserved.saturating_add(size) > SESSION_CACHE_BYTES {

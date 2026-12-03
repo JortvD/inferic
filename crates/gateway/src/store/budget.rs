@@ -7,6 +7,7 @@ use jiff::{Timestamp, ToSpan, tz::TimeZone};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::ops::Range;
 
 const SETTINGS: &str = "spending_limits";
 const STATE: &str = "spending_limit_state";
@@ -130,13 +131,13 @@ fn save(db: &Connection, key: &str, value: &impl Serialize) -> Result<()> {
 fn period(
     db: &Connection,
     now: Timestamp,
-    start: Timestamp,
-    reset: Timestamp,
+    window: Range<Timestamp>,
     limit: Option<u64>,
     reliable_since: Option<Timestamp>,
     name: &str,
     events: (Event, Event),
 ) -> Result<Period> {
+    let Range { start, end: reset } = window;
     let now = now.as_millisecond();
     let lower = start.as_millisecond();
     let mut stmt = db.prepare_cached(
@@ -223,8 +224,7 @@ impl Store {
         let daily = period(
             &tx,
             now,
-            midnight(today)?,
-            midnight(today.tomorrow()?)?,
+            midnight(today)?..midnight(today.tomorrow()?)?,
             limits.daily_microusd,
             reliable_since,
             "daily",
@@ -233,8 +233,7 @@ impl Store {
         let monthly = period(
             &tx,
             now,
-            midnight(month)?,
-            midnight(month.checked_add(1.month())?)?,
+            midnight(month)?..midnight(month.checked_add(1.month())?)?,
             limits.monthly_microusd,
             reliable_since,
             "monthly",

@@ -883,7 +883,7 @@ impl Inference {
             Ok(export) => {
                 let Some(gpu) = export.checkpoint else {
                     phase.skipped(format!(
-                        "The export did not cover both cache groups. Discovered {} blocks, uploaded {} across {} groups, and recorded {} transfer failures. The replacement can replay the token prefix.",
+                        "The export did not cover every cache group. Discovered {} blocks, uploaded {} across {} groups, and recorded {} transfer failures. The replacement can replay the token prefix.",
                         export.discovered, export.uploaded, export.groups, export.failed,
                     )).await;
                     return None;

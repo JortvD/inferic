@@ -23,7 +23,7 @@ pub const TRANSFER: &str = r#"{"kv_connector":"InfericOffloadingConnector","kv_c
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(50);
 const UPLOAD_BUDGET: Duration = Duration::from_secs(8);
-const REQUIRED_GROUPS: usize = 2;
+const MIN_LAYOUT_GROUPS: u32 = 2;
 
 pub async fn prepare(root: &Path, cache_gib: u64) -> Result<PathBuf> {
     let root = root.join("handoff-kv");
@@ -66,13 +66,39 @@ pub struct Export {
 #[derive(Clone, Copy, Default)]
 struct ExportProgress {
     discovered: usize,
-    staged_groups: usize,
+    staged_groups: GroupCoverage,
     read: usize,
     read_bytes: u64,
     uploaded: usize,
     uploaded_bytes: u64,
-    uploaded_groups: usize,
+    uploaded_groups: GroupCoverage,
     failed: usize,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct GroupCoverage {
+    found: usize,
+    required: usize,
+}
+
+impl GroupCoverage {
+    fn observe(&mut self, groups: &HashSet<u32>, required: u32) {
+        let candidate = Self {
+            found: (0..required).filter(|group| groups.contains(group)).count(),
+            required: required as usize,
+        };
+        if self.required == 0 || candidate.found * self.required > self.found * candidate.required {
+            *self = candidate;
+        }
+    }
+
+    fn complete(self) -> bool {
+        self.required > 0 && self.found == self.required
+    }
+
+    fn transfer(self) -> Transfer {
+        block_progress(self.found, self.required, 0)
+    }
 }
 
 fn block_progress(files: usize, total_files: usize, bytes: u64) -> Transfer {
@@ -82,10 +108,6 @@ fn block_progress(files: usize, total_files: usize, bytes: u64) -> Transfer {
         files,
         total_files,
     }
-}
-
-fn group_progress(groups: usize) -> Transfer {
-    block_progress(groups.min(REQUIRED_GROUPS), REQUIRED_GROUPS, 0)
 }
 
 #[derive(Default)]
@@ -125,13 +147,13 @@ impl<'a> ExportPhases<'a> {
             discover: phase(reports, "gpu_export/discover", "Discover staged cache blocks",
                 "Look for completed files as vLLM stages them.", empty).await,
             staged_groups: phase(reports, "gpu_export/discover/groups", "Detect staged cache groups",
-                "Look for attention and recurrent blocks in the same cache layout.", group_progress(0)).await,
+                "Look for attention and recurrent blocks in the same cache layout.", empty).await,
             upload: Phase::start(reports, "gpu_export/upload", "Upload blocks to Object Storage",
                 Some(format!("Up to {concurrency} uploads run concurrently. The total grows as more blocks are discovered.")), Some(empty)).await,
             read: phase(reports, "gpu_export/upload/read", "Read staged cache files",
                 "Read each completed cache file within the block size limit.", empty).await,
             uploaded_groups: phase(reports, "gpu_export/upload/groups", "Check uploaded cache groups",
-                "A usable checkpoint needs uploaded blocks from both cache groups in one layout.", group_progress(0)).await,
+                "A usable checkpoint needs uploaded blocks from every cache group in one layout.", empty).await,
         }
     }
 
@@ -142,7 +164,7 @@ impl<'a> ExportPhases<'a> {
         }
         if progress.staged_groups != previous.staged_groups {
             self.staged_groups
-                .progress(None, Some(group_progress(progress.staged_groups)));
+                .progress(None, Some(progress.staged_groups.transfer()));
         }
         if (progress.uploaded, progress.discovered, progress.failed)
             != (previous.uploaded, previous.discovered, previous.failed)
@@ -169,7 +191,7 @@ impl<'a> ExportPhases<'a> {
         }
         if progress.uploaded_groups != previous.uploaded_groups {
             self.uploaded_groups
-                .progress(None, Some(group_progress(progress.uploaded_groups)));
+                .progress(None, Some(progress.uploaded_groups.transfer()));
         }
     }
 
@@ -182,8 +204,8 @@ impl<'a> ExportPhases<'a> {
         } else {
             PhaseStatus::Done
         };
-        let groups_status = |groups| {
-            if groups >= REQUIRED_GROUPS {
+        let groups_status = |coverage: GroupCoverage| {
+            if coverage.complete() {
                 PhaseStatus::Done
             } else {
                 PhaseStatus::Skipped
@@ -211,9 +233,9 @@ impl<'a> ExportPhases<'a> {
         self.staged_groups
             .finish(
                 groups_status(progress.staged_groups),
-                (progress.staged_groups < REQUIRED_GROUPS)
-                    .then(|| "Discovery found no single layout with both cache groups.".into()),
-                group_progress(progress.staged_groups),
+                (!progress.staged_groups.complete())
+                    .then(|| "Discovery found no single layout with every cache group.".into()),
+                progress.staged_groups.transfer(),
             )
             .await;
         self.read
@@ -242,9 +264,9 @@ impl<'a> ExportPhases<'a> {
         self.uploaded_groups
             .finish(
                 groups_status(progress.uploaded_groups),
-                (progress.uploaded_groups < REQUIRED_GROUPS)
-                    .then(|| "No cache layout had uploads from both groups.".into()),
-                group_progress(progress.uploaded_groups),
+                (!progress.uploaded_groups.complete())
+                    .then(|| "No cache layout had uploads from every group.".into()),
+                progress.uploaded_groups.transfer(),
             )
             .await;
     }
@@ -285,6 +307,7 @@ pub async fn export(
     let mut layouts = HashMap::<String, HashSet<u32>>::new();
     let mut discovered = HashSet::new();
     let mut staged_layouts = HashMap::<String, HashSet<u32>>::new();
+    let mut group_counts = HashMap::new();
     let mut pending = VecDeque::new();
     let reads = ReadProgress::default();
     let mut copies = FuturesUnordered::new();
@@ -323,7 +346,14 @@ pub async fn export(
                         let groups = staged_layouts.entry(block.layout.clone()).or_default();
                         // A newly discovered cache group should not wait behind bulk attention.
                         if groups.insert(block.group) {
-                            progress.staged_groups = progress.staged_groups.max(groups.len());
+                            if !group_counts.contains_key(&block.layout)
+                                && let Some(required) = layout_group_count(&blocks, &block.layout).await
+                            {
+                                group_counts.insert(block.layout.clone(), required);
+                            }
+                            if let Some(&required) = group_counts.get(&block.layout) {
+                                progress.staged_groups.observe(groups, required);
+                            }
                             pending.push_front(block);
                         } else {
                             pending.push_back(block);
@@ -335,9 +365,12 @@ pub async fn export(
                 let result = result.context("GPU cache block upload timed out").and_then(|result| result);
                 match result {
                     Ok((layout, group, file)) => {
+                        let required = group_counts.get(&layout).copied();
                         let groups = layouts.entry(layout).or_default();
                         groups.insert(group);
-                        progress.uploaded_groups = progress.uploaded_groups.max(groups.len());
+                        if let Some(required) = required {
+                            progress.uploaded_groups.observe(groups, required);
+                        }
                         progress.uploaded_bytes += file.object.bytes as u64;
                         files.push(file);
                         progress.uploaded += 1;
@@ -360,6 +393,18 @@ pub async fn export(
     };
     drop(copies);
     reads.sample(&mut progress);
+    let mut complete_layouts = HashSet::new();
+    for (layout, groups) in &staged_layouts {
+        if let Some(required) = layout_group_count(&blocks, layout).await {
+            progress.staged_groups.observe(groups, required);
+            if let Some(uploaded) = layouts.get(layout) {
+                progress.uploaded_groups.observe(uploaded, required);
+                if (0..required).all(|group| uploaded.contains(&group)) {
+                    complete_layouts.insert(layout.clone());
+                }
+            }
+        }
+    }
     phases.finish(progress, result.as_ref().err()).await;
     result?;
 
@@ -371,14 +416,6 @@ pub async fn export(
         None,
     )
     .await;
-    let mut complete_layouts = HashSet::new();
-    for (layout, groups) in layouts {
-        if let Some(required) = layout_group_count(&blocks, &layout).await
-            && (0..required).all(|group| groups.contains(&group))
-        {
-            complete_layouts.insert(layout);
-        }
-    }
     files.retain(|file| {
         cache_layout(&file.path).is_some_and(|layout| complete_layouts.contains(layout))
     });
@@ -398,7 +435,7 @@ pub async fn export(
     Ok(Export {
         discovered: progress.discovered,
         uploaded: progress.uploaded,
-        groups: progress.uploaded_groups,
+        groups: progress.uploaded_groups.found,
         failed: progress.failed,
         checkpoint: (!files.is_empty()).then_some(GpuCheckpoint {
             worker: storage.attempt,
@@ -582,7 +619,7 @@ pub(super) async fn layout_group_count(blocks: &Path, layout: &str) -> Option<u3
         .ok()?;
     let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
     let groups = u32::try_from(config["kv_cache_groups"].as_array()?.len()).ok()?;
-    (groups >= REQUIRED_GROUPS as u32).then_some(groups)
+    (groups >= MIN_LAYOUT_GROUPS).then_some(groups)
 }
 
 fn prune(root: &Path, target: u64, retained: &HashSet<String>) -> Result<()> {
@@ -638,6 +675,19 @@ mod tests {
         Arc,
         atomic::{AtomicUsize, Ordering::Relaxed},
     };
+
+    #[test]
+    fn hybrid_group_progress_accounts_for_every_expected_group() {
+        let mut coverage = GroupCoverage::default();
+        coverage.observe(&HashSet::from([0, 1, 2, 9]), 4);
+        assert_eq!(
+            (coverage.transfer().files, coverage.transfer().total_files),
+            (3, 4)
+        );
+        assert!(!coverage.complete());
+        coverage.observe(&HashSet::from([0, 1, 2, 3]), 4);
+        assert!(coverage.complete());
+    }
 
     fn storage(
         address: std::net::SocketAddr,

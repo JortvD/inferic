@@ -66,13 +66,19 @@ export function RequestFilters({
         <Field label="Status">
           <Select {...input("status")}>
             <option value="">All statuses</option>
-            {["Running", "Completed", "Incomplete", "Failed", "Cancelled", "Budget blocked", "Gateway restarted"].map(
-              (status) => (
-                <option key={status} value={status.toLowerCase().replace(" ", "_")}>
-                  {status}
-                </option>
-              ),
-            )}
+            {[
+              "Running",
+              "Completed",
+              "Incomplete",
+              "Failed",
+              "Cancelled",
+              "Budget blocked",
+              "Gateway restarted",
+            ].map((status) => (
+              <option key={status} value={status.toLowerCase().replace(" ", "_")}>
+                {status}
+              </option>
+            ))}
           </Select>
         </Field>
         <Field label="API key">

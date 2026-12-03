@@ -13,32 +13,41 @@ import { apiFetch, post, postJson } from "@/lib/api";
 import { formText } from "@/lib/forms";
 
 const groups = [
-  ["Spending", [
-    ["daily_budget_warning", "Daily spending at 80%"],
-    ["daily_budget_reached", "Daily limit reached"],
-    ["monthly_budget_warning", "Monthly spending at 80%"],
-    ["monthly_budget_reached", "Monthly limit reached"],
-    ["inference_unblocked", "Inference unblocked"],
-    ["spending_limits_changed", "Limits changed"],
-    ["spend_estimate_degraded", "Estimate coverage degraded"],
-    ["spend_estimate_restored", "Estimate coverage restored"],
-  ]],
-  ["Workers", [
-    ["worker_ready", "Worker ready"],
-    ["worker_stopped", "Worker stopped"],
-    ["spot_interruption", "Spot interruption confirmed"],
-    ["provisioning_failed", "Provisioning failed"],
-    ["worker_lost", "Worker lost unexpectedly"],
-    ["worker_shutdown_failed", "Shutdown cleanup overdue"],
-    ["worker_unavailable", "Serving capacity unavailable"],
-    ["worker_capacity_restored", "Serving capacity restored"],
-  ]],
-  ["Checkpoint and inference health", [
-    ["checkpoint_save_failed", "Checkpoint save failed"],
-    ["checkpoint_restore_failed", "Checkpoint restore failed"],
-    ["inference_errors_elevated", "Inference errors elevated"],
-    ["inference_errors_recovered", "Inference errors recovered"],
-  ]],
+  [
+    "Spending",
+    [
+      ["daily_budget_warning", "Daily spending at 80%"],
+      ["daily_budget_reached", "Daily limit reached"],
+      ["monthly_budget_warning", "Monthly spending at 80%"],
+      ["monthly_budget_reached", "Monthly limit reached"],
+      ["inference_unblocked", "Inference unblocked"],
+      ["spending_limits_changed", "Limits changed"],
+      ["spend_estimate_degraded", "Estimate coverage degraded"],
+      ["spend_estimate_restored", "Estimate coverage restored"],
+    ],
+  ],
+  [
+    "Workers",
+    [
+      ["worker_ready", "Worker ready"],
+      ["worker_stopped", "Worker stopped"],
+      ["spot_interruption", "Spot interruption confirmed"],
+      ["provisioning_failed", "Provisioning failed"],
+      ["worker_lost", "Worker lost unexpectedly"],
+      ["worker_shutdown_failed", "Shutdown cleanup overdue"],
+      ["worker_unavailable", "Serving capacity unavailable"],
+      ["worker_capacity_restored", "Serving capacity restored"],
+    ],
+  ],
+  [
+    "Checkpoint and inference health",
+    [
+      ["checkpoint_save_failed", "Checkpoint save failed"],
+      ["checkpoint_restore_failed", "Checkpoint restore failed"],
+      ["inference_errors_elevated", "Inference errors elevated"],
+      ["inference_errors_recovered", "Inference errors recovered"],
+    ],
+  ],
 ] as const;
 
 type Destination = {
@@ -61,7 +70,13 @@ function SigningSecret({ value, dismiss }: { value: string; dismiss: () => void 
     <Notice title="Webhook signing secret">
       <p>Copy this secret into your receiver. Inferic shows it once.</p>
       <div className="flex flex-wrap gap-2">
-        <Input ref={input} className="min-w-0 flex-1 font-mono" aria-label="Signing secret" readOnly value={value} />
+        <Input
+          ref={input}
+          className="min-w-0 flex-1 font-mono"
+          aria-label="Signing secret"
+          readOnly
+          value={value}
+        />
         <Button onClick={() => void clipboard.copy(value, input.current)}>
           {clipboard.status === "copied" ? "Copied" : "Copy"}
         </Button>
@@ -104,17 +119,27 @@ function DestinationForm({
 
   return (
     <Card title={destination ? "Edit webhook" : "Add webhook"}>
-      <form className="space-y-4" onSubmit={(event) => {
-        event.preventDefault();
-        save(new FormData(event.currentTarget));
-      }}>
+      <form
+        className="space-y-4"
+        onSubmit={(event) => {
+          event.preventDefault();
+          save(new FormData(event.currentTarget));
+        }}
+      >
         <fieldset className="min-w-0 space-y-4" disabled={pending}>
           <div className="grid gap-4 sm:grid-cols-2">
             <Field label="Name">
               <Input name="name" required maxLength={80} defaultValue={destination?.name} />
             </Field>
             <Field label="Public HTTPS URL">
-              <Input name="url" required type="url" maxLength={2048} defaultValue={destination?.url} autoComplete="off" />
+              <Input
+                name="url"
+                required
+                type="url"
+                maxLength={2048}
+                defaultValue={destination?.url}
+                autoComplete="off"
+              />
             </Field>
           </div>
           <label className="flex items-center gap-2 text-sm text-slate-800">
@@ -126,7 +151,12 @@ function DestinationForm({
               <legend className="mb-2 text-sm font-semibold text-slate-900">{group}</legend>
               {events.map(([id, label]) => (
                 <label key={id} className="flex items-center gap-2 text-sm text-slate-800">
-                  <input name="events" type="checkbox" value={id} defaultChecked={(destination?.events ?? defaultEvents).includes(id)} />
+                  <input
+                    name="events"
+                    type="checkbox"
+                    value={id}
+                    defaultChecked={(destination?.events ?? defaultEvents).includes(id)}
+                  />
                   {label}
                 </label>
               ))}
@@ -135,8 +165,12 @@ function DestinationForm({
         </fieldset>
         {error && <Notice tone="error">{error}</Notice>}
         <div className="flex flex-wrap gap-2">
-          <Button type="submit" variant="primary" disabled={pending}>{pending ? "Saving…" : "Save webhook"}</Button>
-          <Button disabled={pending} onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={pending}>
+            {pending ? "Saving…" : "Save webhook"}
+          </Button>
+          <Button disabled={pending} onClick={onClose}>
+            Cancel
+          </Button>
         </div>
       </form>
     </Card>
@@ -161,7 +195,7 @@ export default function WebhookSettings() {
       } else {
         const result = await apiFetch(`${endpoint}/${item.id}`, { method: "DELETE" });
         if (!result.ok) throw new Error(`Could not delete the webhook (HTTP ${result.status}).`);
-        setSecret((shown) => shown?.id === item.id ? undefined : shown);
+        setSecret((shown) => (shown?.id === item.id ? undefined : shown));
       }
       setConfirmation(undefined);
       await refresh();
@@ -171,9 +205,14 @@ export default function WebhookSettings() {
   return (
     <div className="space-y-4">
       {(error || action.error) && <Notice tone="error">{error || action.error}</Notice>}
-      {secret && <SigningSecret key={secret.secret} value={secret.secret} dismiss={() => setSecret(undefined)} />}
+      {secret && (
+        <SigningSecret key={secret.secret} value={secret.secret} dismiss={() => setSecret(undefined)} />
+      )}
       {confirmation && (
-        <Notice tone="warning" title={confirmation.operation === "rotate" ? "Rotate signing secret?" : "Delete this webhook?"}>
+        <Notice
+          tone="warning"
+          title={confirmation.operation === "rotate" ? "Rotate signing secret?" : "Delete this webhook?"}
+        >
           <p>
             {confirmation.operation === "rotate"
               ? `Update the receiver for ${confirmation.item.name} with the new secret to verify future attempts.`
@@ -183,37 +222,90 @@ export default function WebhookSettings() {
             <Button variant="danger" disabled={action.pending} onClick={() => change(confirmation)}>
               {confirmation.operation === "rotate" ? "Rotate secret" : "Delete webhook"}
             </Button>
-            <Button disabled={action.pending} onClick={() => { setConfirmation(undefined); action.clearError(); }}>Cancel</Button>
+            <Button
+              disabled={action.pending}
+              onClick={() => {
+                setConfirmation(undefined);
+                action.clearError();
+              }}
+            >
+              Cancel
+            </Button>
           </div>
         </Notice>
       )}
       <Card
         title="Webhook destinations"
-        action={<Button variant="primary" disabled={!data || editing !== undefined || !!confirmation} onClick={() => setEditing("new")}>Add webhook</Button>}
+        action={
+          <Button
+            variant="primary"
+            disabled={!data || editing !== undefined || !!confirmation}
+            onClick={() => setEditing("new")}
+          >
+            Add webhook
+          </Button>
+        }
       >
         {!data && !error && <p className={muted}>Loading webhook destinations…</p>}
         {data?.length === 0 && <p className={muted}>No webhook destinations configured.</p>}
         {data && data.length > 0 && (
           <ul className="divide-y divide-slate-200">
             {data.map((item) => (
-              <li key={item.id} className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0">
+              <li
+                key={item.id}
+                className="flex flex-wrap items-center justify-between gap-3 py-3 first:pt-0 last:pb-0"
+              >
                 <div className="min-w-0 space-y-1">
                   <p className="text-sm font-semibold text-slate-900">{item.name}</p>
-                  <p className={muted}>{item.enabled ? "Enabled" : "Disabled"} · {item.events.length} subscribed events</p>
-                  <p className={muted}>{item.last_result ?? "No deliveries yet"}{item.last_attempt_ms != null && ` · ${new Date(item.last_attempt_ms).toLocaleString()}`}</p>
+                  <p className={muted}>
+                    {item.enabled ? "Enabled" : "Disabled"} · {item.events.length} subscribed events
+                  </p>
+                  <p className={muted}>
+                    {item.last_result ?? "No deliveries yet"}
+                    {item.last_attempt_ms != null && ` · ${new Date(item.last_attempt_ms).toLocaleString()}`}
+                  </p>
                 </div>
                 <div className="flex flex-wrap gap-1">
-                  <Button compact disabled={editing !== undefined || !!confirmation} onClick={() => setEditing(item.id)}>Edit</Button>
-                  <Button compact disabled={editing !== undefined || !!confirmation} onClick={() => setConfirmation({ item, operation: "rotate" })}>Rotate secret</Button>
-                  <Button compact variant="danger-plain" disabled={editing !== undefined || !!confirmation} onClick={() => setConfirmation({ item, operation: "remove" })}>Delete</Button>
+                  <Button
+                    compact
+                    disabled={editing !== undefined || !!confirmation}
+                    onClick={() => setEditing(item.id)}
+                  >
+                    Edit
+                  </Button>
+                  <Button
+                    compact
+                    disabled={editing !== undefined || !!confirmation}
+                    onClick={() => setConfirmation({ item, operation: "rotate" })}
+                  >
+                    Rotate secret
+                  </Button>
+                  <Button
+                    compact
+                    variant="danger-plain"
+                    disabled={editing !== undefined || !!confirmation}
+                    onClick={() => setConfirmation({ item, operation: "remove" })}
+                  >
+                    Delete
+                  </Button>
                 </div>
               </li>
             ))}
           </ul>
         )}
       </Card>
-      {editing === "new" && <DestinationForm refresh={refresh} onSecret={setSecret} onClose={() => setEditing(undefined)} />}
-      {current && <DestinationForm key={current.id} destination={current} refresh={refresh} onSecret={setSecret} onClose={() => setEditing(undefined)} />}
+      {editing === "new" && (
+        <DestinationForm refresh={refresh} onSecret={setSecret} onClose={() => setEditing(undefined)} />
+      )}
+      {current && (
+        <DestinationForm
+          key={current.id}
+          destination={current}
+          refresh={refresh}
+          onSecret={setSecret}
+          onClose={() => setEditing(undefined)}
+        />
+      )}
     </div>
   );
 }

@@ -23,7 +23,11 @@ type Budget = {
   draining: boolean;
 };
 
-const currency = new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 4 });
+const currency = new Intl.NumberFormat("en-US", {
+  style: "currency",
+  currency: "USD",
+  maximumFractionDigits: 4,
+});
 const utc = new Intl.DateTimeFormat("en", { dateStyle: "medium", timeStyle: "short", timeZone: "UTC" });
 const endpoint = "/api/budget";
 
@@ -32,11 +36,12 @@ export function SpendingLimits() {
     description: "Could not load spending limits",
     interval: 5000,
   });
-  if (!data) return (
-    <Card title="GPU spending limits">
-      {error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Loading spending limits…</p>}
-    </Card>
-  );
+  if (!data)
+    return (
+      <Card title="GPU spending limits">
+        {error ? <Notice tone="error">{error}</Notice> : <p className={muted}>Loading spending limits…</p>}
+      </Card>
+    );
 
   return (
     <SettingsForm
@@ -47,26 +52,35 @@ export function SpendingLimits() {
       version={JSON.stringify(data.limits)}
       refresh={refresh}
       description="Set daily and monthly limits in USD for managed GPU time, including idle time. Both periods reset at midnight UTC. Spend may exceed the limit while active requests finish and GPU resources are released."
-      payload={(fields) => Object.fromEntries(periods.map((period) => {
-        const value = fields.get(period);
-        return [period + "_microusd", value === "" ? null : Math.round(Number(value) * 1_000_000)];
-      }))}
+      payload={(fields) =>
+        Object.fromEntries(
+          periods.map((period) => {
+            const value = fields.get(period);
+            return [period + "_microusd", value === "" ? null : Math.round(Number(value) * 1_000_000)];
+          }),
+        )
+      }
     >
       {data.blocked && (
         <Notice tone="warning" title="Inference is blocked">
-          {data.daily.reached && data.monthly.reached ? "Both spending limits have been reached." :
-            data.daily.reached ? "The daily spending limit has been reached." :
-            data.monthly.reached ? "The monthly spending limit has been reached." :
-            "Inferic will resume accepting requests after worker cleanup."}
+          {data.daily.reached && data.monthly.reached
+            ? "Both spending limits have been reached."
+            : data.daily.reached
+              ? "The daily spending limit has been reached."
+              : data.monthly.reached
+                ? "The monthly spending limit has been reached."
+                : "Inferic will resume accepting requests after worker cleanup."}
         </Notice>
       )}
       {(data.daily.incomplete || data.monthly.incomplete) && (
         <Notice tone="warning">
-          Estimates for the {[
-            data.daily.incomplete && "current day",
-            data.monthly.incomplete && "current month",
-          ].filter(Boolean).join(" and ")} are incomplete. Limits use known GPU spend.
-          {data.reliable_since && " Historical coverage begins " + utc.format(new Date(data.reliable_since)) + " UTC."}
+          Estimates for the{" "}
+          {[data.daily.incomplete && "current day", data.monthly.incomplete && "current month"]
+            .filter(Boolean)
+            .join(" and ")}{" "}
+          are incomplete. Limits use known GPU spend.
+          {data.reliable_since &&
+            " Historical coverage begins " + utc.format(new Date(data.reliable_since)) + " UTC."}
         </Notice>
       )}
       <div className="grid gap-4 sm:grid-cols-2">

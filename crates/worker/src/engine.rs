@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
-use profile::{EngineProfile, GdnPrefill, Graphs, Speculation};
+use profile::{EngineProfile, Graphs, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
@@ -326,13 +326,15 @@ impl Engine {
         client: &Client,
         oom: bool,
     ) -> Result<EngineProfile> {
-        let mut profile = self.baseline;
-        if oom && profile.gpu_memory_percent.take().is_some() {
+        let profile = if oom && self.baseline.gpu_memory_percent.is_some() {
             tracing::warn!(
-                kv_bytes = profile.kv_bytes,
-                "retrying vLLM with the fixed KV cache budget after OOM"
+                kv_bytes = self.baseline.kv_bytes,
+                "retrying vLLM with QuickDecode and the fixed KV cache budget after OOM"
             );
-        }
+            self.baseline.fixed_kv_fallback()
+        } else {
+            self.baseline
+        };
         self.restart_with_phase(
             config,
             profile,
@@ -595,13 +597,12 @@ async fn start_profiles(
     };
     let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
     let mut tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
-    tuned.gpu_memory_percent = (config.capacity.kv_cache_gib == 0).then_some(95);
-    let quick = EngineProfile {
-        graphs: Graphs::QuickDecode,
-        gdn_prefill: GdnPrefill::Triton,
-        gpu_memory_percent: None,
-        ..tuned
-    };
+    if config.capacity.kv_cache_gib == 0 {
+        tuned.gpu_memory_percent = Some(95);
+        // Include image encoder workspace when sizing the KV pool.
+        tuned.skip_mm_profiling = false;
+    }
+    let quick = tuned.fixed_kv_fallback();
     let compiled = tuned.with_capacity(config.capacity, gpu_memory);
     let cache = runtime_cache::RuntimeCache::new(config, compiled, root, client).await;
     let restored = if let Some(cache) = &cache {
@@ -662,7 +663,7 @@ async fn start_profiles(
             Some(if profile.skip_mm_profiling {
                 "Fast startup with multimodal profiling skipped. Image inputs remain enabled."
             } else {
-                "Fallback startup with full multimodal profiling."
+                "Profile multimodal memory before serving."
             }.into()),
             None,
         )
@@ -900,22 +901,33 @@ async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Er
 }
 
 #[derive(Debug)]
-pub(crate) struct GpuOom(String);
+pub(crate) struct GpuOom {
+    exit_code: String,
+    docker_killed: bool,
+}
 
 impl std::fmt::Display for GpuOom {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            formatter,
-            "Docker recorded an out-of-memory kill of vLLM (exit code {})",
-            self.0
-        )
+        let source = if self.docker_killed {
+            "Docker recorded an out-of-memory kill of vLLM"
+        } else {
+            "vLLM exited after reporting CUDA out of memory"
+        };
+        write!(formatter, "{source} (exit code {})", self.exit_code)
     }
 }
 
 impl std::error::Error for GpuOom {}
 
+fn cuda_allocation_failed(log: &str) -> bool {
+    log.lines().any(|line| {
+        line.contains("torch.OutOfMemoryError: CUDA out of memory")
+            || line.contains("RuntimeError: CUDA out of memory")
+    })
+}
+
 pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
-    let code = match docker.output(["wait", ENGINE_NAME]).await {
+    let exit_code = match docker.output(["wait", ENGINE_NAME]).await {
         Ok(code) => code,
         Err(error) => return error.context("lost the Docker connection while monitoring vLLM"),
     };
@@ -924,10 +936,22 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
         docker.output(["inspect", "--format", "{{.State.OOMKilled}}", ENGINE_NAME]),
     )
     .await;
-    if matches!(oom, Ok(Ok(status)) if status == "true") {
-        GpuOom(code).into()
+    let docker_killed = matches!(oom, Ok(Ok(status)) if status == "true");
+    if docker_killed
+        || (exit_code != "0"
+            && docker
+                .startup_logs(ENGINE_NAME)
+                .await
+                .as_deref()
+                .is_some_and(cuda_allocation_failed))
+    {
+        GpuOom {
+            exit_code,
+            docker_killed,
+        }
+        .into()
     } else {
-        anyhow::anyhow!("vLLM container exited while serving (exit code {code})")
+        anyhow::anyhow!("vLLM container exited while serving (exit code {exit_code})")
     }
 }
 
@@ -1037,7 +1061,7 @@ async fn start_engine(
     for mount in patch_mounts {
         args.extend(["-v", mount]);
     }
-    let parallel_weights = fast && model_in_ram;
+    let parallel_weights = model_in_ram && (fast || profile.gpu_memory_percent.is_some());
     args.extend([
         image,
         "--model",
@@ -1323,6 +1347,20 @@ async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Re
 mod tests {
     use super::*;
     use inferic_protocol::WorkerCapacity;
+
+    #[test]
+    fn cuda_oom_detection_requires_an_allocator_error() {
+        assert!(cuda_allocation_failed(
+            "ERROR [worker] torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1 GiB."
+        ));
+        assert!(cuda_allocation_failed("RuntimeError: CUDA out of memory."));
+        assert!(!cuda_allocation_failed(
+            "using a smaller KV cache to avoid CUDA out of memory"
+        ));
+        assert!(!cuda_allocation_failed(
+            "RuntimeError: CUDA invalid device ordinal"
+        ));
+    }
 
     fn fixed_mtp_snapshot(capture_token_counts: Value) -> Value {
         json!({

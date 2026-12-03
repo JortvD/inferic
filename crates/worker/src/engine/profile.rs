@@ -76,6 +76,16 @@ impl EngineProfile {
         }
     }
 
+    pub fn fixed_kv_fallback(self) -> Self {
+        Self {
+            graphs: Graphs::QuickDecode,
+            gdn_prefill: GdnPrefill::Triton,
+            skip_mm_profiling: true,
+            gpu_memory_percent: None,
+            ..self
+        }
+    }
+
     pub fn serving(fast: bool, model_in_ram: bool, gpu_checkpoint: bool) -> Self {
         let capacity = WorkerCapacity::default();
         Self {
@@ -358,6 +368,14 @@ mod tests {
         );
         let larger = resolve("larger_kv", profile, None).unwrap();
         assert_eq!(larger.gpu_memory_percent, Some(97));
+
+        let fallback = profile.fixed_kv_fallback();
+        assert_eq!(fallback.graphs, Graphs::QuickDecode);
+        assert_eq!(fallback.gdn_prefill, GdnPrefill::Triton);
+        assert_eq!(fallback.gpu_memory_percent, None);
+        assert!(fallback.skip_mm_profiling);
+        assert_eq!(fallback.speculation, profile.speculation);
+        assert_eq!(fallback.kv_bytes, profile.kv_bytes);
     }
 
     #[test]

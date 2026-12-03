@@ -5,6 +5,7 @@
 - Default to 16 active requests, 32 admitted requests, and a 4,096-token worker batch. Favor warm prompts and limit large prefill chunks.
 - Size the automatic GPU KV cache against a 95% engine memory target with a conservative fallback. Set the default B200 placement score to 2.30 and Codex auto-compaction to 131,072 tokens.
 - Reserve time for an acknowledged GPU checkpoint handoff. Retry failed session registration before acknowledging it, preserve export time with older drain settings, and retain shutdown notices during control reconnects.
+- Profile image memory when sizing the automatic KV cache and use the conservative budget after a confirmed CUDA out-of-memory exit.
 
 - Carry structured vLLM failures through the worker connection and return request IDs on inference responses for support and diagnostics.
 

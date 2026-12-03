@@ -191,15 +191,19 @@ impl SessionCache {
             .upload(client, deadline, concurrency, remove_uploaded)
             .await
         {
-            Ok(snapshots) if !snapshots.is_empty() => {
+            Ok((snapshots, failed)) if !snapshots.is_empty() => {
                 let count = snapshots.len();
+                let blocks: usize = snapshots
+                    .iter()
+                    .map(|snapshot| snapshot.gpu.files.len())
+                    .sum();
                 let _ = reports.send(Report::SessionSnapshots { snapshots }).await;
-                phase
-                    .done(
-                        Some(format!("Saved GPU cache for {count} recent sessions.")),
-                        None,
-                    )
-                    .await;
+                let mut detail =
+                    format!("Saved GPU cache for {count} recent sessions ({blocks} blocks).");
+                if failed > 0 {
+                    detail.push_str(&format!(" {failed} block transfers did not finish."));
+                }
+                phase.done(Some(detail), None).await;
             }
             Ok(_) => phase
                 .skipped(
@@ -217,7 +221,7 @@ impl SessionCache {
         deadline: Instant,
         concurrency: usize,
         remove_uploaded: bool,
-    ) -> Result<Vec<SessionSnapshot>> {
+    ) -> Result<(Vec<SessionSnapshot>, usize)> {
         let candidates: Vec<Candidate> = timeout_at(
             deadline.min(Instant::now() + Duration::from_secs(3)),
             async {
@@ -265,6 +269,7 @@ impl SessionCache {
             });
         }
         let mut pending = FuturesUnordered::new();
+        let mut failed = 0;
         let mut reserved = 0u64;
         let mut exhausted = false;
         let mut waiting = VecDeque::new();
@@ -296,12 +301,10 @@ impl SessionCache {
                         let storage = &self.storage;
                         let id = upload.snapshot.id;
                         pending.push(async move {
-                            let result = timeout(
-                                Duration::from_secs(8),
-                                gpu_checkpoint::upload_session_block(storage, id, block),
-                            )
-                            .await;
-                            if remove_uploaded && matches!(&result, Ok(Ok(_))) {
+                            // Storage can retry transient errors within the shared export deadline.
+                            let result =
+                                gpu_checkpoint::upload_session_block(storage, id, block).await;
+                            if remove_uploaded && result.is_ok() {
                                 let _ = fs::remove_file(source).await;
                             }
                             (index, size, result)
@@ -322,9 +325,10 @@ impl SessionCache {
             }
             tokio::select! {
                 Some((index, size, result)) = pending.next(), if !pending.is_empty() => {
-                    if let Ok(Ok((layout, group, file))) = result {
+                    if let Ok((layout, group, file)) = result {
                         uploads[index].files.entry(layout).or_default().push((group, file));
                     } else {
+                        failed += 1;
                         reserved = reserved.saturating_sub(size);
                         exhausted = false;
                     }
@@ -339,7 +343,7 @@ impl SessionCache {
                 snapshots.push(snapshot);
             }
         }
-        Ok(snapshots)
+        Ok((snapshots, failed + pending.len()))
     }
 }
 

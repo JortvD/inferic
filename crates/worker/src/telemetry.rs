@@ -27,6 +27,23 @@ impl<'a> Phase<'a> {
         phase
     }
 
+    pub fn start_now(
+        reports: &'a mpsc::Sender<Report>,
+        key: impl Into<String>,
+        title: &'static str,
+        detail: Option<String>,
+        transfer: Option<Transfer>,
+    ) -> Self {
+        let phase = Self {
+            reports,
+            key: key.into(),
+            title,
+            start: Instant::now(),
+        };
+        phase.progress(detail, transfer);
+        phase
+    }
+
     pub fn progress(&self, detail: Option<String>, transfer: Option<Transfer>) {
         let update = self.update(PhaseStatus::Running, detail, transfer);
         tracing::info!(phase = %update.key, elapsed_ms = update.elapsed_ms, ?update.transfer, ?update.detail, "worker phase progress");
@@ -46,18 +63,29 @@ impl<'a> Phase<'a> {
         self.send(PhaseStatus::Skipped, Some(reason), None).await;
     }
 
-    pub async fn finish(self, status: PhaseStatus, detail: Option<String>, transfer: Transfer) {
-        self.send(status, detail, Some(transfer)).await;
+    pub fn finish_now(
+        self,
+        status: PhaseStatus,
+        detail: Option<String>,
+        transfer: Option<Transfer>,
+    ) {
+        let update = self.update(status, detail, transfer);
+        Self::log(&update);
+        let _ = self.reports.try_send(Report::WorkerPhase { update });
     }
 
     async fn send(&self, status: PhaseStatus, detail: Option<String>, transfer: Option<Transfer>) {
         let update = self.update(status, detail, transfer);
-        if status == PhaseStatus::Failed {
+        Self::log(&update);
+        let _ = self.reports.send(Report::WorkerPhase { update }).await;
+    }
+
+    fn log(update: &WorkerPhase) {
+        if update.status == PhaseStatus::Failed {
             tracing::warn!(phase = %update.key, title = %update.title, elapsed_ms = update.elapsed_ms, ?update.detail, "worker phase failed");
         } else {
-            tracing::info!(phase = %update.key, title = %update.title, ?status, elapsed_ms = update.elapsed_ms, ?update.detail, ?update.transfer, "worker phase");
+            tracing::info!(phase = %update.key, title = %update.title, status = ?update.status, elapsed_ms = update.elapsed_ms, ?update.detail, ?update.transfer, "worker phase");
         }
-        let _ = self.reports.send(Report::WorkerPhase { update }).await;
     }
 
     fn update(

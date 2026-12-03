@@ -111,6 +111,7 @@ fn app_with_store(store: store::Store) -> Shared {
         owner: Uuid::new_v4(),
         installed: tokio::sync::Mutex::new(None),
         checkpoint_keys: Mutex::default(),
+        handoff_receipts: Mutex::default(),
         slot: Mutex::new(None),
         candidate: Mutex::default(),
         draining: Mutex::default(),
@@ -3482,7 +3483,9 @@ async fn preempted_benchmark_flushes_completed_samples_before_worker_disconnect(
     worker.send(Report::Handoff { gpu: None }).await;
     assert!(matches!(
         events.recv().await,
-        Some(SlotEvent::Handoff(false))
+        Some(SlotEvent::Handoff(
+            crate::worker::HandoffOutcome::NoUsableCheckpoint
+        ))
     ));
     let row = serde_json::to_value(app.store.benchmark_run(id).unwrap().unwrap()).unwrap();
     assert_eq!(row["status"], "interrupted");
@@ -3843,7 +3846,7 @@ async fn handoff_settings_validate_and_persist() {
         serde_json::from_slice(&to_bytes(status.into_body(), usize::MAX).await.unwrap()).unwrap();
     assert_eq!(
         data["handoff"],
-        json!({"drain_seconds": 25, "export_seconds": 30, "upload_concurrency": 32, "staging_cache_gib": 8})
+        json!({"drain_seconds": 20, "export_seconds": 30, "upload_concurrency": 32, "staging_cache_gib": 8})
     );
     let updated = protocol::HandoffSettings {
         drain_seconds: 18,

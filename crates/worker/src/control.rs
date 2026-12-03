@@ -2,10 +2,14 @@ use super::Config;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
 use inferic_protocol::{
-    Command, Report, WORKER_COMMAND_LIMIT, WorkerMode,
+    Command, Handoff, HandoffRegistration, HandoffSettings, Report, WORKER_COMMAND_LIMIT,
+    WorkerMode,
     control::{ACTIVE_GRACE_SECS, Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 use tokio::{
     sync::{mpsc, watch},
     time::{Instant, timeout_at},
@@ -23,6 +27,7 @@ pub(super) async fn run(
     outgoing: &mut mpsc::Receiver<Report>,
     notice: &watch::Sender<Option<Instant>>,
     attached: &watch::Sender<bool>,
+    draining: &AtomicBool,
 ) -> Result<()> {
     #[cfg(unix)]
     let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
@@ -34,7 +39,16 @@ pub(super) async fn run(
         #[cfg(not(unix))]
         std::future::pending::<()>().await;
     };
-    run_until_termination(config, commands, outgoing, notice, attached, termination).await
+    run_until_termination(
+        config,
+        commands,
+        outgoing,
+        notice,
+        attached,
+        draining,
+        termination,
+    )
+    .await
 }
 
 async fn run_until_termination(
@@ -43,6 +57,7 @@ async fn run_until_termination(
     outgoing: &mut mpsc::Receiver<Report>,
     notice: &watch::Sender<Option<Instant>>,
     attached: &watch::Sender<bool>,
+    draining: &AtomicBool,
     termination: impl Future<Output = ()>,
 ) -> Result<()> {
     let inference = config.mode == WorkerMode::Infer;
@@ -121,6 +136,7 @@ async fn run_until_termination(
                             send_report(&mut connected, &Report::Handoff { gpu: None }).await?;
                             return Ok(());
                         }
+                        draining.store(true, Ordering::Release);
                         let _ = notice.send(Some(received));
                     }
                     _ = ping.tick() => {
@@ -152,6 +168,9 @@ async fn run_until_termination(
                                     if matches!(command, Command::Infer { .. } | Command::BenchmarkStart { .. }) {
                                         assigned = true;
                                         phases.clear();
+                                    }
+                                    if matches!(command, Command::PlannedDrain | Command::IdleDrain) {
+                                        draining.store(true, Ordering::Release);
                                     }
                                     commands.send(command).await?;
                                 }
@@ -188,7 +207,11 @@ async fn run_until_termination(
         }.await;
         attached.send_replace(false);
         match session {
-            Err(error) if inference && !preempted && !error.is::<ReplayExhausted>() => {
+            Err(error)
+                if inference
+                    && !draining.load(Ordering::Acquire)
+                    && !error.is::<ReplayExhausted>() =>
+            {
                 tracing::warn!(%error, assigned, "worker control connection lost");
                 reconnect = true;
                 deadline = Instant::now()
@@ -200,6 +223,60 @@ async fn run_until_termination(
             }
             result => return result,
         }
+    }
+}
+
+pub(super) async fn publish_handoff(
+    config: &Config,
+    reports: &mpsc::Sender<Report>,
+    noticed: Instant,
+    registration: HandoffRegistration,
+) -> Result<()> {
+    let client = super::client(false)?;
+    let url = format!("{}/worker/{}/handoff", config.origin, config.id);
+    let deadline = noticed + Duration::from_secs(HandoffSettings::GATEWAY_TIMEOUT_SECONDS);
+    loop {
+        let response = client
+            .post(&url)
+            .bearer_auth(&config.token)
+            .json(&registration)
+            .timeout(Duration::from_secs(2))
+            .send();
+        match timeout_at(deadline, response).await {
+            Ok(Ok(response)) if response.status().is_success() => return Ok(()),
+            Ok(Ok(response)) if response.status() == reqwest::StatusCode::NOT_FOUND => {
+                if !registration.sessions.is_empty() {
+                    timeout_at(
+                        deadline,
+                        reports.send(Report::SessionSnapshots {
+                            snapshots: registration.sessions,
+                        }),
+                    )
+                    .await??;
+                }
+                let gpu = match registration.handoff {
+                    Handoff::Checkpoint { gpu } => Some(gpu),
+                    _ => None,
+                };
+                timeout_at(deadline, reports.send(Report::Handoff { gpu })).await??;
+                return Ok(());
+            }
+            Ok(Ok(response))
+                if !response.status().is_server_error()
+                    && response.status() != reqwest::StatusCode::CONFLICT
+                    && response.status() != reqwest::StatusCode::TOO_MANY_REQUESTS =>
+            {
+                anyhow::bail!(
+                    "gateway rejected checkpoint handoff ({})",
+                    response.status()
+                );
+            }
+            Err(_) => anyhow::bail!("gateway did not acknowledge checkpoint handoff"),
+            _ => {}
+        }
+        timeout_at(deadline, tokio::time::sleep(Duration::from_millis(250)))
+            .await
+            .map_err(|_| anyhow::anyhow!("gateway did not acknowledge checkpoint handoff"))?;
     }
 }
 
@@ -419,6 +496,7 @@ mod tests {
                     &mut outgoing,
                     &notice,
                     &attached,
+                    &AtomicBool::new(false),
                     async {
                         termination.await.unwrap();
                     },
@@ -463,7 +541,7 @@ mod tests {
             let (commands, _incoming) = mpsc::channel(16);
             let (notice, _) = watch::channel(None);
             let (attached, mut attachment) = watch::channel(false);
-            let worker = tokio::spawn(async move { run(&config, &commands, &mut outgoing, &notice, &attached).await });
+            let worker = tokio::spawn(async move { run(&config, &commands, &mut outgoing, &notice, &attached, &AtomicBool::new(false)).await });
             attachment.wait_for(|attached| *attached).await.unwrap();
             report.send(phase(PhaseStatus::Running)).await.unwrap();
             did_close.await.unwrap();
@@ -487,7 +565,7 @@ mod tests {
             let (notice, _) = watch::channel(None);
             let (attached, _) = watch::channel(false);
             let transport = tokio::spawn(async move {
-                run(&config, &commands, &mut outgoing, &notice, &attached).await
+                run(&config, &commands, &mut outgoing, &notice, &attached, &AtomicBool::new(false)).await
             });
             let mut socket = accept_async(listener.accept().await.unwrap().0)
                 .await
@@ -556,7 +634,7 @@ mod tests {
             let (notice, _) = watch::channel(None);
             let (attached, mut attachment) = watch::channel(false);
             let transport = tokio::spawn(async move {
-                run(&config, &commands, &mut outgoing, &notice, &attached).await
+                run(&config, &commands, &mut outgoing, &notice, &attached, &AtomicBool::new(false)).await
             });
             let mut socket = accept_async(listener.accept().await.unwrap().0)
                 .await

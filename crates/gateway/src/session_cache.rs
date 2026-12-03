@@ -167,14 +167,18 @@ fn inference_worker(app: &Shared, worker: Uuid, headers: &HeaderMap) -> Result<(
     Ok(())
 }
 
-pub(crate) fn publish(
+pub(crate) fn publish(app: &Shared, worker: Uuid, snapshots: Vec<SessionSnapshot>) -> Result<()> {
+    if !app.draining.lock().unwrap().contains_key(&worker) {
+        return Ok(());
+    }
+    publish_draining(app, worker, snapshots)
+}
+
+pub(crate) fn publish_draining(
     app: &Shared,
     worker: Uuid,
     mut snapshots: Vec<SessionSnapshot>,
 ) -> Result<()> {
-    if !app.draining.lock().unwrap().contains_key(&worker) {
-        return Ok(());
-    }
     ensure!(
         snapshots.len() <= SESSION_CACHE_SLOTS,
         "too many session snapshots"

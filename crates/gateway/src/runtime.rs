@@ -774,28 +774,47 @@ fn await_handoff(
 ) {
     let timeout = HandoffSettings::GATEWAY_TIMEOUT_SECONDS;
     let deadline = Instant::now() + Duration::from_secs(timeout);
+    let control = app
+        .draining
+        .lock()
+        .unwrap()
+        .get(&record.id)
+        .and_then(|slot| slot.control.clone());
+    if let Some(control) = &control {
+        *control.handoff_deadline.lock().unwrap() = Some(deadline);
+    }
     let planned = !matches!(result, Ok("preempting"));
     let app = app.clone();
     tokio::spawn(async move {
         let handoff = tokio::time::timeout_at(deadline, async {
             loop {
                 match events.recv().await {
-                    Some(SlotEvent::Handoff(true)) => break Ok("GPU checkpoint published"),
-                    Some(SlotEvent::Handoff(false)) => {
-                        break Ok("Handoff completed without a GPU checkpoint");
+                    Some(SlotEvent::Handoff(outcome)) => {
+                        break Ok(match outcome {
+                            crate::worker::HandoffOutcome::Published => "GPU checkpoint published",
+                            crate::worker::HandoffOutcome::NoActiveRequests => {
+                                "Handoff completed with no active requests to recover"
+                            }
+                            crate::worker::HandoffOutcome::NoUsableCheckpoint => {
+                                "Handoff completed without a GPU checkpoint"
+                            }
+                        });
                     }
                     Some(SlotEvent::Preempting) => {
                         record_spot(app.store.worker_shutdown_notice(record.id));
                     }
-                    Some(SlotEvent::Disconnected(reason) | SlotEvent::Failed(reason)) => {
-                        break Err(reason);
-                    }
+                    Some(SlotEvent::Failed(reason)) => break Err(reason),
+                    // The authenticated HTTP handoff can still arrive after the socket closes.
+                    Some(SlotEvent::Disconnected(_)) => {}
                     None => break Err("Worker connection ended during handoff".into()),
                     _ => {}
                 }
             }
         })
         .await;
+        if let Some(control) = control {
+            *control.handoff_deadline.lock().unwrap() = None;
+        }
         drop(events);
         let failed = if planned {
             WorkerEnd::Interrupted
@@ -825,6 +844,7 @@ fn await_handoff(
             }
         }
         app.draining.lock().unwrap().remove(&record.id);
+        crate::worker::release_handoff_checkpoint(&app, record.id);
         app.wake.notify_one();
     });
 }
@@ -1742,7 +1762,10 @@ pub(crate) mod tests {
         request.id = id;
         let project = SlowProvider::default();
         let result = run_gpu(&app, &project, "loopback", request, &mut events).await;
-        if matches!(result, Ok("migrated" | "Worker reached the idle timeout")) {
+        if matches!(
+            result,
+            Ok("migrated" | "preempting" | "Worker reached the idle timeout")
+        ) {
             let record = app
                 .with_connectable_slot(id, |slot| slot.map(|slot| slot.record.clone()))
                 .or_else(|| {
@@ -1816,6 +1839,59 @@ pub(crate) mod tests {
             result
         });
         (id, task)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn disconnected_handoff_releases_the_lease_and_objects_at_the_deadline() {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let offer = Offer {
+            project_id: instance_request().launch.project_id,
+            region: "loopback".into(),
+            platform: "fixture".into(),
+            preset: "fixture".into(),
+            gpu: "fixture".into(),
+            count: 1,
+            vram_gb_per_gpu: 141,
+            gpu_hour_microusd: 3_600_000,
+        };
+        let (reports, events) = mpsc::unbounded_channel();
+        let id = Uuid::new_v4();
+        let record = SlotRecord {
+            id,
+            project: offer.project_id.clone(),
+            staging: false,
+        };
+        app.store
+            .start_spot_worker(id, &record, "fixture", &offer, None)
+            .unwrap();
+        *app.slot.lock().unwrap() = Some(Slot {
+            record: record.clone(),
+            token: "fixture".into(),
+            reports: SlotReports(reports.clone()),
+            connected: false,
+            stop_requested: false,
+            generation: 0,
+            control: None,
+        });
+        worker::prepare_handoff(&app, id);
+        let result = Ok("preempting");
+        assert!(finish_worker_role(&app, &record, &result, "preempting").unwrap());
+        await_handoff(&app, record, events, &result);
+        reports
+            .send(SlotEvent::Disconnected("fixture socket closed".into()))
+            .unwrap();
+        tokio::time::advance(Duration::from_secs(
+            HandoffSettings::GATEWAY_TIMEOUT_SECONDS - 1,
+        ))
+        .await;
+        assert!(app.draining.lock().unwrap().contains_key(&id));
+        assert!(app.checkpoint_keys.lock().unwrap().contains_key(&id));
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert!(!app.draining.lock().unwrap().contains_key(&id));
+        assert!(!app.checkpoint_keys.lock().unwrap().contains_key(&id));
+        assert_eq!(app.store.worker_cleanup().unwrap().len(), 1);
     }
 
     #[tokio::test(start_paused = true)]

@@ -132,28 +132,55 @@ struct ExportPhases<'a> {
 }
 
 impl<'a> ExportPhases<'a> {
-    async fn start(reports: &'a mpsc::Sender<Report>, concurrency: usize) -> Self {
-        async fn phase<'a>(
+    fn start(reports: &'a mpsc::Sender<Report>, concurrency: usize) -> Self {
+        fn phase<'a>(
             reports: &'a mpsc::Sender<Report>,
             key: &'static str,
             title: &'static str,
             detail: &'static str,
             progress: Transfer,
         ) -> Phase<'a> {
-            Phase::start(reports, key, title, Some(detail.into()), Some(progress)).await
+            Phase::start_now(reports, key, title, Some(detail.into()), Some(progress))
         }
         let empty = block_progress(0, 0, 0);
         Self {
-            discover: phase(reports, "gpu_export/discover", "Discover staged cache blocks",
-                "Look for completed files as vLLM stages them.", empty).await,
-            staged_groups: phase(reports, "gpu_export/discover/groups", "Detect staged cache groups",
-                "Look for attention and recurrent blocks in the same cache layout.", empty).await,
-            upload: Phase::start(reports, "gpu_export/upload", "Upload blocks to Object Storage",
-                Some(format!("Up to {concurrency} uploads run concurrently. The total grows as more blocks are discovered.")), Some(empty)).await,
-            read: phase(reports, "gpu_export/upload/read", "Read staged cache files",
-                "Read each completed cache file within the block size limit.", empty).await,
-            uploaded_groups: phase(reports, "gpu_export/upload/groups", "Check uploaded cache groups",
-                "A usable checkpoint needs uploaded blocks from every cache group in one layout.", empty).await,
+            discover: phase(
+                reports,
+                "gpu_export/discover",
+                "Discover staged cache blocks",
+                "Look for completed files as vLLM stages them.",
+                empty,
+            ),
+            staged_groups: phase(
+                reports,
+                "gpu_export/discover/groups",
+                "Detect staged cache groups",
+                "Look for attention and recurrent blocks in the same cache layout.",
+                empty,
+            ),
+            upload: Phase::start_now(
+                reports,
+                "gpu_export/upload",
+                "Upload blocks to Object Storage",
+                Some(format!(
+                    "Up to {concurrency} uploads run concurrently. The total grows as more blocks are discovered."
+                )),
+                Some(empty),
+            ),
+            read: phase(
+                reports,
+                "gpu_export/upload/read",
+                "Read staged cache files",
+                "Read each completed cache file within the block size limit.",
+                empty,
+            ),
+            uploaded_groups: phase(
+                reports,
+                "gpu_export/upload/groups",
+                "Check uploaded cache groups",
+                "A usable checkpoint needs uploaded blocks from every cache group in one layout.",
+                empty,
+            ),
         }
     }
 
@@ -195,7 +222,7 @@ impl<'a> ExportPhases<'a> {
         }
     }
 
-    async fn finish(self, progress: ExportProgress, scan_error: Option<&anyhow::Error>) {
+    fn finish(self, progress: ExportProgress, scan_error: Option<&anyhow::Error>) {
         let discovered = progress.discovered;
         let discovery_status = if scan_error.is_some() {
             PhaseStatus::Failed
@@ -220,55 +247,53 @@ impl<'a> ExportPhases<'a> {
                 PhaseStatus::Interrupted
             }
         };
-        self.discover
-            .finish(
-                discovery_status,
-                scan_error.map(|error| format!("{error:#}")).or_else(|| {
-                    (discovered == 0)
-                        .then(|| "No completed cache files appeared before the deadline.".into())
-                }),
-                block_progress(discovered, 0, 0),
-            )
-            .await;
-        self.staged_groups
-            .finish(
-                groups_status(progress.staged_groups),
-                (!progress.staged_groups.complete())
-                    .then(|| "Discovery found no single layout with every cache group.".into()),
-                progress.staged_groups.transfer(),
-            )
-            .await;
-        self.read
-            .finish(
-                copy_status(progress.read),
-                None,
-                block_progress(progress.read, discovered, progress.read_bytes),
-            )
-            .await;
-        self.upload
-            .finish(
-                if progress.uploaded == 0 && progress.failed > 0 {
-                    PhaseStatus::Failed
-                } else {
-                    copy_status(progress.uploaded)
-                },
-                if progress.failed > 0 {
-                    Some(format!("Transfer failures: {}.", progress.failed))
-                } else {
-                    (progress.uploaded < discovered)
-                        .then(|| "The export window closed with transfers unfinished.".into())
-                },
-                block_progress(progress.uploaded, discovered, progress.uploaded_bytes),
-            )
-            .await;
-        self.uploaded_groups
-            .finish(
-                groups_status(progress.uploaded_groups),
-                (!progress.uploaded_groups.complete())
-                    .then(|| "No cache layout had uploads from every group.".into()),
-                progress.uploaded_groups.transfer(),
-            )
-            .await;
+        self.discover.finish_now(
+            discovery_status,
+            scan_error.map(|error| format!("{error:#}")).or_else(|| {
+                (discovered == 0)
+                    .then(|| "No completed cache files appeared before the deadline.".into())
+            }),
+            Some(block_progress(discovered, 0, 0)),
+        );
+        self.staged_groups.finish_now(
+            groups_status(progress.staged_groups),
+            (!progress.staged_groups.complete())
+                .then(|| "Discovery found no single layout with every cache group.".into()),
+            Some(progress.staged_groups.transfer()),
+        );
+        self.read.finish_now(
+            copy_status(progress.read),
+            None,
+            Some(block_progress(
+                progress.read,
+                discovered,
+                progress.read_bytes,
+            )),
+        );
+        self.upload.finish_now(
+            if progress.uploaded == 0 && progress.failed > 0 {
+                PhaseStatus::Failed
+            } else {
+                copy_status(progress.uploaded)
+            },
+            if progress.failed > 0 {
+                Some(format!("Transfer failures: {}.", progress.failed))
+            } else {
+                (progress.uploaded < discovered)
+                    .then(|| "The export window closed with transfers unfinished.".into())
+            },
+            Some(block_progress(
+                progress.uploaded,
+                discovered,
+                progress.uploaded_bytes,
+            )),
+        );
+        self.uploaded_groups.finish_now(
+            groups_status(progress.uploaded_groups),
+            (!progress.uploaded_groups.complete())
+                .then(|| "No cache layout had uploads from every group.".into()),
+            Some(progress.uploaded_groups.transfer()),
+        );
     }
 }
 
@@ -280,28 +305,26 @@ pub async fn export(
     concurrency: usize,
     mut upload_progress: impl FnMut(Transfer),
 ) -> Result<Export> {
-    let activate = Phase::start(
+    let activate = Phase::start_now(
         reports,
         "gpu_export/activate",
         "Enable GPU cache export",
         None,
         None,
-    )
-    .await;
+    );
     if let Err(error) = fs::write(root.join("export"), [])
         .await
         .context("enable vLLM cache offloading")
     {
-        activate.failed(&error).await;
+        activate.finish_now(PhaseStatus::Failed, Some(format!("{error:#}")), None);
         return Err(error);
     }
-    activate
-        .done(
-            Some("Enabled bulk cache offloading for the remaining inference work.".into()),
-            None,
-        )
-        .await;
-    let phases = ExportPhases::start(reports, concurrency).await;
+    activate.finish_now(
+        PhaseStatus::Done,
+        Some("Enabled bulk cache offloading for the remaining inference work.".into()),
+        None,
+    );
+    let phases = ExportPhases::start(reports, concurrency);
     let blocks = root.join("blocks");
     let mut files = Vec::new();
     let mut layouts = HashMap::<String, HashSet<u32>>::new();
@@ -405,32 +428,32 @@ pub async fn export(
             }
         }
     }
-    phases.finish(progress, result.as_ref().err()).await;
+    phases.finish(progress, result.as_ref().err());
     result?;
 
-    let manifest = Phase::start(
+    let manifest = Phase::start_now(
         reports,
         "gpu_export/manifest",
         "Assemble checkpoint manifest",
         Some("Select uploaded blocks from layouts that cover every cache group.".into()),
         None,
-    )
-    .await;
+    );
     files.retain(|file| {
         cache_layout(&file.path).is_some_and(|layout| complete_layouts.contains(layout))
     });
     if files.is_empty() {
-        manifest
-            .skipped("No uploaded cache layout covered every cache group.".into())
-            .await;
+        manifest.finish_now(
+            PhaseStatus::Skipped,
+            Some("No uploaded cache layout covered every cache group.".into()),
+            None,
+        );
     } else {
         let bytes = files.iter().map(|file| file.object.bytes as u64).sum();
-        manifest
-            .done(
-                Some("Checkpoint manifest is ready to send to the gateway.".into()),
-                Some(block_progress(files.len(), files.len(), bytes)),
-            )
-            .await;
+        manifest.finish_now(
+            PhaseStatus::Done,
+            Some("Checkpoint manifest is ready to send to the gateway.".into()),
+            Some(block_progress(files.len(), files.len(), bytes)),
+        );
     }
     Ok(Export {
         discovered: progress.discovered,

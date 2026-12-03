@@ -945,21 +945,31 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
                 }],
             })
             .await;
-        old.wire
-            .send(Report::SessionSnapshots {
-                snapshots: vec![inferic_protocol::SessionSnapshot {
-                    id: snapshot,
-                    session: session.clone(),
-                    compatibility: compatibility.clone(),
-                    expires: 0,
-                    gpu: inferic_protocol::GpuCheckpoint {
-                        worker: old.id,
-                        files,
-                    },
-                }],
-            })
-            .await;
-        old.wire.send(Report::Handoff { gpu: None }).await;
+        let registration = inferic_protocol::HandoffRegistration {
+            handoff: inferic_protocol::Handoff::NoActiveRequests,
+            sessions: vec![inferic_protocol::SessionSnapshot {
+                id: snapshot,
+                session: session.clone(),
+                compatibility: compatibility.clone(),
+                expires: 0,
+                gpu: inferic_protocol::GpuCheckpoint {
+                    worker: old.id,
+                    files,
+                },
+            }],
+        };
+        let confirmation = gateway
+            .client
+            .post(format!(
+                "http://{}/worker/{}/handoff",
+                gateway.public, old.id
+            ))
+            .bearer_auth(TOKEN)
+            .json(&registration)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(confirmation.status(), StatusCode::NO_CONTENT);
         assert_eq!(
             old.lifecycle.await.unwrap().unwrap(),
             "Worker reached the idle timeout"
@@ -986,6 +996,76 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
     })
     .await
     .unwrap();
+}
+
+fn handoff_manifest(app: &Shared, worker: Uuid) -> inferic_protocol::GpuCheckpoint {
+    let sha256 = "a".repeat(64);
+    let key = format!("checkpoints/{}/{worker}/{worker}/{sha256}", app.owner);
+    app.checkpoint_keys
+        .lock()
+        .unwrap()
+        .get_mut(&worker)
+        .unwrap()
+        .keys
+        .insert(key.clone());
+    inferic_protocol::GpuCheckpoint {
+        worker,
+        files: vec![inferic_protocol::GpuFile {
+            path: format!("layout_r0/abc/de_g0/{sha256}.bin"),
+            object: CheckpointObject {
+                key,
+                bytes: 42,
+                sha256,
+            },
+        }],
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires loopback networking"]
+async fn checkpoint_handoff_survives_socket_loss_and_acknowledgment_retry() {
+    tokio::time::timeout(Duration::from_secs(8), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let mut old = gateway.start_worker(&app).await;
+        let mut reply = SseReader::new(gateway.client
+            .post(format!("http://{}/v1/responses", gateway.public))
+            .bearer_auth(TOKEN).header("inferic-resume", "true")
+            .json(&json!({"model":"inferic","input":"fixture","stream":true}))
+            .send().await.unwrap().error_for_status().unwrap());
+        let Command::Infer { id, .. } = old.wire.receive().await else {
+            panic!("request must reach the old worker");
+        };
+        old.wire.frame(id, Some(chunk(vec![1], "first")), vec![text_delta("first")]).await;
+        assert_eq!(reply.next().await.unwrap().1["delta"], "first");
+        old.wire.send(Report::Preempting).await;
+        assert_eq!(old.lifecycle.await.unwrap().unwrap(), "preempting");
+        let commit = |handoff: &inferic_protocol::Handoff| gateway.client
+            .post(format!("http://{}/worker/{}/handoff", gateway.public, old.id))
+            .bearer_auth(TOKEN).json(&json!({"handoff": handoff}));
+        assert_eq!(commit(&inferic_protocol::Handoff::NoActiveRequests).send().await.unwrap().status(), StatusCode::CONFLICT);
+        let mut gpu = handoff_manifest(&app, old.id);
+        gpu.files[0].object.key.push('x');
+        assert_eq!(commit(&inferic_protocol::Handoff::Checkpoint { gpu }).send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        let gpu = handoff_manifest(&app, old.id);
+        let handoff = inferic_protocol::Handoff::Checkpoint { gpu };
+        drop(old.wire);
+        assert_eq!(commit(&handoff).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+        assert_eq!(commit(&handoff).send().await.unwrap().status(), StatusCode::NO_CONTENT);
+        let mut new = gateway.start_worker(&app).await;
+        let Command::Infer { id: resumed, attempt: 2, gpu: Some(snapshot), .. } = new.wire.receive().await else {
+            panic!("replacement must receive the registered checkpoint");
+        };
+        assert_eq!(resumed, id);
+        assert_eq!(snapshot.worker, old.id);
+        new.wire.send(Report::Frame {
+            id,
+            ordinal: 1,
+            pending: pending(None, vec![json!({"type":"response.completed","response":{"status":"completed","output":[]}})]),
+        }).await;
+        assert_eq!(reply.next().await.unwrap().1["type"], "response.completed");
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -1056,10 +1136,7 @@ async fn planned_migration_keeps_streaming_then_resumes_with_the_old_gpu_checkpo
             "response.completed"
         );
         old.send(Report::Handoff {
-            gpu: Some(inferic_protocol::GpuCheckpoint {
-                worker: old_id,
-                files: Vec::new(),
-            }),
+            gpu: Some(handoff_manifest(&app, old_id)),
         })
         .await;
         let Command::Infer {

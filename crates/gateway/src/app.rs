@@ -28,6 +28,7 @@ pub(crate) struct App {
     pub(crate) origin: String,
     pub(crate) owner: Uuid,
     pub(crate) installed: tokio::sync::Mutex<Option<Arc<Installation>>>,
+    pub(crate) handoff_receipts: Mutex<HashMap<Uuid, crate::worker::HandoffReceipt>>,
     pub(crate) checkpoint_keys: Mutex<HashMap<Uuid, crate::worker::CheckpointAccessState>>,
     pub(crate) slot: Mutex<Option<Slot>>,
     pub(crate) candidate: Mutex<Option<Slot>>,

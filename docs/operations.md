@@ -36,7 +36,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Stop the current worker | **Workers → Current worker → Stop worker**. Active requests may be interrupted. Pending demand or a warm schedule can launch a replacement. |
 | Find past workers | **Workers → Worker history**. Filter by status, GPU, region, spot preemption, and UTC start date. |
 | Tune automatic GPU swaps | **Settings → Worker → Planned migration**. Enabled by default with a 20% minimum score-per-dollar improvement. |
-| Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 25 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. Drain and export can total up to 55 seconds. |
+| Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 20 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. The worker reserves the final eight seconds for gateway registration. |
 | Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
 | Change how long a worker warmed by Codex waits for its first prompt | **Settings → Worker → Startup warm timeout**. Defaults to five minutes after readiness. |

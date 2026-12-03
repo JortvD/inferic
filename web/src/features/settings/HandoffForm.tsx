@@ -14,7 +14,7 @@ export function HandoffForm({ settings, refresh }: { settings: HandoffSettings; 
       endpoint="/api/worker/handoff"
       version={JSON.stringify(settings)}
       refresh={refresh}
-      description="Applies to newly launched workers. Drain and export can use up to 55 seconds combined."
+      description="Applies to newly launched workers. Up to 50 seconds are available for drain and export, with eight seconds reserved for registration."
       payload={(values) => ({
         drain_seconds: Number(values.get("drain_seconds")),
         export_seconds: Number(values.get("export_seconds")),

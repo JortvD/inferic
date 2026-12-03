@@ -111,6 +111,7 @@ async fn main() -> Result<()> {
         owner,
         installed: tokio::sync::Mutex::new(None),
         checkpoint_keys: Mutex::default(),
+        handoff_receipts: Mutex::default(),
         slot: Mutex::new(None),
         candidate: Mutex::default(),
         draining: Mutex::default(),

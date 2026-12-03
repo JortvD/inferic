@@ -18,15 +18,18 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
     CONTEXT_LENGTH_EXCEEDED, CheckpointBatch, CheckpointObject, Chunk, Command, EngineError, Frame,
-    GpuCheckpoint, GuestExit, InferenceApi, PendingFrame, Report, WORKER_CONFIG_PATH,
-    WorkerConfig as Config, WorkerMode,
+    GpuCheckpoint, GuestExit, Handoff, HandoffRegistration, HandoffSettings, InferenceApi,
+    PendingFrame, Report, SessionSnapshot, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use telemetry::{Phase, transfer};
@@ -83,7 +86,24 @@ async fn main() -> Result<()> {
         }
         service(&config, &reports, incoming, notified, serving).await
     };
-    let network = control::run(&config, &commands, &mut outgoing, &notice, &attached);
+    let draining = AtomicBool::new(false);
+    let network = async {
+        let result = control::run(
+            &config,
+            &commands,
+            &mut outgoing,
+            &notice,
+            &attached,
+            &draining,
+        )
+        .await;
+        if draining.load(Ordering::Acquire) && result.is_err() {
+            // HTTP can complete the handoff even if the socket drops. Keep
+            // draining telemetry so producers can finish within their deadline.
+            while outgoing.recv().await.is_some() {}
+        }
+        result
+    };
     tokio::pin!(runner, network);
     tokio::select! {
         result = &mut network => result,
@@ -200,7 +220,7 @@ async fn service(
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let mut save_sessions = false;
-    let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
+    let mut export_task: Option<JoinHandle<(Option<GpuCheckpoint>, Vec<SessionSnapshot>)>> = None;
     let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
     let cache_maintenance =
@@ -211,6 +231,24 @@ async fn service(
     let mut restart_used = false;
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
+        if let Some(noticed) = outgoing
+            && !save_sessions
+            && tasks.0.is_empty()
+        {
+            if let Some(task) = export_task.take() {
+                task.abort();
+            }
+            return control::publish_handoff(
+                config,
+                reports,
+                noticed,
+                HandoffRegistration {
+                    handoff: Handoff::NoActiveRequests,
+                    sessions: Vec::new(),
+                },
+            )
+            .await;
+        }
         let command = tokio::select! {
             error = &mut engine_exit => {
                 if restart_used || outgoing.is_some() {
@@ -270,14 +308,18 @@ async fn service(
                     None => std::future::pending().await,
                 }
             } => {
-                let gpu = result.context("join GPU checkpoint export")?;
-                reports.send(Report::Handoff { gpu }).await?;
-                return Ok(());
+                let (gpu, sessions) = result.context("join GPU checkpoint export")?;
+                let handoff = if tasks.0.is_empty() {
+                    Handoff::NoActiveRequests
+                } else {
+                    gpu.map_or(Handoff::NoUsableCheckpoint, |gpu| Handoff::Checkpoint { gpu })
+                };
+                return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff, sessions }).await;
             }
             _ = async {
                 if let Some(noticed) = outgoing {
                     if !tasks.0.is_empty() {
-                        tokio::time::sleep_until(noticed + Duration::from_secs(config.handoff.drain_seconds))
+                        tokio::time::sleep_until(noticed + Duration::from_secs(config.handoff.drain_seconds.min(HandoffSettings::EXPORT_CUTOFF_SECONDS)))
                             .await;
                     }
                 } else {
@@ -294,21 +336,23 @@ async fn service(
                     } else {
                         "GPU checkpoint export is unavailable for this inference runtime."
                     };
-                    Phase::start(&inference.reports, "gpu_export", "Save GPU checkpoint", None, None)
-                        .await.skipped(reason.into()).await;
-                    reports.send(Report::Handoff { gpu: None }).await?;
-                    return Ok(());
+                    Phase::start_now(&inference.reports, "gpu_export", "Save GPU checkpoint", None, None)
+                        .finish_now(inferic_protocol::PhaseStatus::Skipped, Some(reason.into()), None);
+                    let handoff = if active { Handoff::NoUsableCheckpoint } else { Handoff::NoActiveRequests };
+                    return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff, sessions: Vec::new() }).await;
                 }
                 let inference = inference.clone();
                 let deadline = (Instant::now() + Duration::from_secs(config.handoff.export_seconds))
-                    .min(outgoing.unwrap() + Duration::from_secs(config.handoff.drain_seconds + config.handoff.export_seconds));
+                    .min(outgoing.unwrap() + Duration::from_secs((config.handoff.drain_seconds + config.handoff.export_seconds).min(HandoffSettings::EXPORT_CUTOFF_SECONDS)));
                 let concurrency = config.handoff.upload_concurrency;
                 export_task = Some(tokio::spawn(async move {
                     let session_slots = if active { (concurrency / 4).max(1) } else { concurrency };
                     let session_export = async {
                         if let Some(snapshot) = &snapshot {
                             snapshot.export(&inference.client, &inference.reports, deadline,
-                                session_slots, !active).await;
+                                session_slots, !active).await
+                        } else {
+                            Vec::new()
                         }
                     };
                     let active_export = async {
@@ -319,7 +363,14 @@ async fn service(
                             None
                         }
                     };
-                    tokio::join!(active_export, session_export).0
+                    // Allow manifest assembly to finish after the last upload,
+                    // while bounding local filesystem or telemetry delays.
+                    let finalize_by = deadline + Duration::from_millis(250);
+                    let (gpu, sessions) = tokio::join!(
+                        timeout_at(finalize_by, active_export),
+                        timeout_at(finalize_by, session_export),
+                    );
+                    (gpu.unwrap_or_default(), sessions.unwrap_or_default())
                 }));
                 continue;
             }
@@ -922,14 +973,13 @@ impl Inference {
         let cache = self.cache.as_ref()?;
         let detail =
             "Export available attention and recurrent state to Object Storage before shutdown.";
-        let phase = Phase::start(
+        let phase = Phase::start_now(
             &self.reports,
             "gpu_export",
             "Save GPU checkpoint",
             Some(detail.into()),
             None,
-        )
-        .await;
+        );
         match gpu_checkpoint::export(
             cache,
             &self.storage,
@@ -942,29 +992,26 @@ impl Inference {
         {
             Ok(export) => {
                 let Some(gpu) = export.checkpoint else {
-                    phase.skipped(format!(
+                    phase.finish_now(inferic_protocol::PhaseStatus::Skipped, Some(format!(
                         "The export did not cover every cache group. Discovered {} blocks, uploaded {} across {} groups, and recorded {} transfer failures. The replacement can replay the token prefix.",
                         export.discovered, export.uploaded, export.groups, export.failed,
-                    )).await;
+                    )), None);
                     return None;
                 };
                 let bytes = gpu.files.iter().map(|file| file.object.bytes as u64).sum();
-                phase
-                    .done(
-                        Some("Published cache blocks for the replacement worker.".into()),
-                        transfer(bytes, bytes, gpu.files.len(), gpu.files.len()),
-                    )
-                    .await;
+                phase.finish_now(
+                    inferic_protocol::PhaseStatus::Done,
+                    Some("Uploaded cache blocks and assembled a handoff manifest.".into()),
+                    transfer(bytes, bytes, gpu.files.len(), gpu.files.len()),
+                );
                 Some(gpu)
             }
             Err(error) => {
-                phase
-                    .failed(
-                        &error.context(
-                            "export GPU checkpoint; replacement can replay the token prefix",
-                        ),
-                    )
-                    .await;
+                phase.finish_now(
+                    inferic_protocol::PhaseStatus::Failed,
+                    Some(format!("Could not export GPU checkpoint: {error:#}")),
+                    None,
+                );
                 None
             }
         }

@@ -178,15 +178,14 @@ impl SessionCache {
         deadline: Instant,
         concurrency: usize,
         remove_uploaded: bool,
-    ) {
-        let phase = Phase::start(
+    ) -> Vec<SessionSnapshot> {
+        let phase = Phase::start_now(
             reports,
             "session_kv_export",
             "Save recent session KV",
             None,
             None,
-        )
-        .await;
+        );
         match self
             .upload(client, deadline, concurrency, remove_uploaded)
             .await
@@ -197,21 +196,27 @@ impl SessionCache {
                     .iter()
                     .map(|snapshot| snapshot.gpu.files.len())
                     .sum();
-                let _ = reports.send(Report::SessionSnapshots { snapshots }).await;
                 let mut detail =
-                    format!("Saved GPU cache for {count} recent sessions ({blocks} blocks).");
+                    format!("Uploaded GPU cache for {count} recent sessions ({blocks} blocks).");
                 if failed > 0 {
                     detail.push_str(&format!(" {failed} block transfers did not finish."));
                 }
-                phase.done(Some(detail), None).await;
+                phase.finish_now(inferic_protocol::PhaseStatus::Done, Some(detail), None);
+                snapshots
             }
-            Ok(_) => phase
-                .skipped(
-                    "No recent session had every cache group available within the export budget."
-                        .into(),
-                )
-                .await,
-            Err(error) => phase.failed(&error).await,
+            Ok(_) => {
+                phase.finish_now(inferic_protocol::PhaseStatus::Skipped,
+                    Some("No recent session had every cache group available within the export budget.".into()), None);
+                Vec::new()
+            }
+            Err(error) => {
+                phase.finish_now(
+                    inferic_protocol::PhaseStatus::Failed,
+                    Some(format!("{error:#}")),
+                    None,
+                );
+                Vec::new()
+            }
         }
     }
 

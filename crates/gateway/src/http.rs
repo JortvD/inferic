@@ -33,6 +33,7 @@ pub(crate) fn public_router(app: Shared) -> Router {
         .route("/v1/responses/{id}/events", get(responses::resume))
         .route("/worker/{id}/connect", get(worker::connect))
         .route("/worker/{id}/exit", post(worker::guest_exit))
+        .route("/worker/{id}/handoff", post(worker::handoff))
         .route("/worker/{id}/files/{name}", get(worker::worker_file))
         .route("/worker/{id}/sign", post(worker::sign_artifact))
         .route(

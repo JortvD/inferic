@@ -382,14 +382,22 @@ impl Attempt {
         policy: AttemptPolicy,
     ) -> Option<Self> {
         let (sender, frames) = mpsc::unbounded_channel();
-        {
+        let gpu = {
             let mut checkpoints = app.checkpoint_keys.lock().unwrap();
-            let state = checkpoints.get_mut(&id)?;
+            let state = checkpoints.get(&id)?;
             if !worker.register_attempt(id, number, sender) {
                 return None;
             }
+            let registered = state
+                .last_worker
+                .filter(|previous| state.snapshots.contains(previous))
+                .and_then(|previous| checkpoints.get(&previous))
+                .and_then(|cache| cache.gpu.clone());
+            let state = checkpoints.get_mut(&id).unwrap();
             state.worker = Some(worker.id);
-        }
+            state.last_worker = Some(worker.id);
+            registered.or_else(|| journal.gpu.clone())
+        };
         app.metrics.unqueued(id);
         app.metrics.dispatched();
         let attempt = Self {
@@ -400,7 +408,7 @@ impl Attempt {
             finished: false,
             number,
         };
-        let estimates = if journal.gpu.is_some() && policy.mode == Policy::Auto {
+        let estimates = if gpu.is_some() && policy.mode == Policy::Auto {
             match app.store.checkpoint_estimates(attempt.worker.id) {
                 Ok(estimates) => estimates,
                 Err(error) => {
@@ -422,7 +430,7 @@ impl Attempt {
                 input: journal.input.clone(),
                 batches: journal.batches.clone(),
                 tail: journal.tail.iter().cloned().collect(),
-                gpu: journal.gpu.as_deref().cloned(),
+                gpu: gpu.as_deref().cloned(),
                 checkpoint_policy: policy.mode,
                 estimates,
                 resume_output_tokens: policy.output_tokens,

@@ -94,7 +94,7 @@ pub struct HandoffSettings {
 impl Default for HandoffSettings {
     fn default() -> Self {
         Self {
-            drain_seconds: 25,
+            drain_seconds: 20,
             export_seconds: 30,
             upload_concurrency: 32,
             staging_cache_gib: 8,
@@ -104,7 +104,10 @@ impl Default for HandoffSettings {
 
 impl HandoffSettings {
     pub const MAX_WORK_SECONDS: u64 = 55;
-    // Leave three seconds to deliver the report and one more before systemd kills the worker.
+    pub const PUBLICATION_RESERVE_SECONDS: u64 = 8;
+    pub const EXPORT_CUTOFF_SECONDS: u64 =
+        Self::GATEWAY_TIMEOUT_SECONDS - Self::PUBLICATION_RESERVE_SECONDS;
+    // Leave one second after the gateway deadline before systemd kills the worker.
     pub const GATEWAY_TIMEOUT_SECONDS: u64 = Self::MAX_WORK_SECONDS + 3;
     pub const SERVICE_TIMEOUT_SECONDS: u64 = Self::GATEWAY_TIMEOUT_SECONDS + 1;
 
@@ -195,6 +198,22 @@ pub struct GpuFile {
 pub struct GpuCheckpoint {
     pub worker: Uuid,
     pub files: Vec<GpuFile>,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "outcome", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Handoff {
+    Checkpoint { gpu: GpuCheckpoint },
+    NoActiveRequests,
+    NoUsableCheckpoint,
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct HandoffRegistration {
+    pub handoff: Handoff,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<SessionSnapshot>,
 }
 
 pub const SESSION_CACHE_PREFIX: &str = "inferic-session-";

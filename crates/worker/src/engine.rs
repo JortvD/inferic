@@ -765,6 +765,13 @@ fn verify_fixed_mtp(profile: EngineProfile, depth: u8, resolved: &Value) -> Resu
             "vLLM runtime profile mismatch for {field}: expected {expected}, reported {actual}"
         );
     }
+    if profile.graphs == Graphs::CompiledDecode {
+        let actual = &resolved["compile_mode"];
+        ensure!(
+            *actual == "VLLM_COMPILE",
+            "vLLM runtime profile mismatch for compile_mode: expected VLLM_COMPILE, reported {actual}"
+        );
+    }
 
     // The target verifies one new token and each draft token per request.
     let tokens_per_request = 1 + u32::from(depth);
@@ -964,6 +971,11 @@ async fn start_engine(
     ];
     if profile.fastokens {
         args.extend(["-e", "VLLM_USE_FASTOKENS=1", "-v", &fastokens_mount]);
+    }
+    // On NVIDIA, vLLM defaults Qwen3.5 architectures to breakable graphs,
+    // which silently override the requested compilation mode.
+    if profile.graphs != Graphs::QuickDecode {
+        args.extend(["-e", "VLLM_USE_BREAKABLE_CUDAGRAPH=0"]);
     }
     let runtime_mount;
     if let Some(directory) = runtime_cache {
@@ -1273,6 +1285,7 @@ mod tests {
             "speculation_method": "mtp",
             "adaptive_verification": false,
             "graph_mode": "FULL_DECODE_ONLY",
+            "compile_mode": "VLLM_COMPILE",
             "handoff_connector": "InfericOffloadingConnector",
             "capture_token_counts": capture_token_counts,
         })
@@ -1311,6 +1324,14 @@ mod tests {
         assert_eq!(
             error.to_string(),
             "vLLM runtime profile mismatch for adaptive_verification: expected false, reported true"
+        );
+
+        observed["adaptive_verification"] = json!(false);
+        observed["compile_mode"] = json!("NONE");
+        let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "vLLM runtime profile mismatch for compile_mode: expected VLLM_COMPILE, reported \"NONE\""
         );
     }
 

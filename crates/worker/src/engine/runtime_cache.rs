@@ -59,7 +59,7 @@ impl RuntimeCache {
     ) -> Option<Self> {
         let gpu = super::gpu_platform().await?;
         let fingerprint = serde_json::json!([
-            "runtime-cache-v1",
+            "runtime-cache-v2",
             config.image,
             config.revision,
             config.context,

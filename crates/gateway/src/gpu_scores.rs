@@ -47,16 +47,13 @@ impl Scores {
     }
 
     fn units(&self, platform: &str) -> u32 {
-        self.0
-            .get(platform)
-            .copied()
-            .unwrap_or_else(|| match platform {
-                "gpu-h100-sxm" => 1_200,
-                "gpu-h200-sxm" => 1_720,
-                "gpu-b200-sxm" | "gpu-b200-sxm-a" => 2_870,
-                "gpu-rtx6000" | "gpu-rtx6000-a" => 640,
-                _ => SCALE,
-            })
+        self.0.get(platform).copied().unwrap_or(match platform {
+            "gpu-h100-sxm" => 1_200,
+            "gpu-h200-sxm" => 1_720,
+            "gpu-b200-sxm" | "gpu-b200-sxm-a" => 2_870,
+            "gpu-rtx6000" | "gpu-rtx6000-a" => 640,
+            _ => SCALE,
+        })
     }
 
     pub fn values(&self) -> BTreeMap<&'static str, f64> {
@@ -116,5 +113,41 @@ impl Scores {
             }
             self.compare_offers(&order(a, penalties), &order(b, penalties))
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_scores_rank_offers_by_bandwidth_per_dollar() {
+        let scores = Scores::default();
+        let mut offers = [
+            ("gpu-rtx6000", 1_090_000),
+            ("gpu-h200-sxm", 1_300_000),
+            ("gpu-h100-sxm", 850_000),
+            ("gpu-b200-sxm", 2_000_000),
+        ]
+        .map(|(platform, price)| OfferOrder {
+            platform,
+            price,
+            project: "",
+            region: "",
+            preset: "",
+            penalty_percent: 0,
+        });
+        offers.sort_by(|a, b| scores.compare_offers(a, b));
+        assert_eq!(
+            offers.map(|offer| offer.platform),
+            [
+                "gpu-b200-sxm",
+                "gpu-h100-sxm",
+                "gpu-h200-sxm",
+                "gpu-rtx6000"
+            ]
+        );
+        assert_eq!(scores.units("gpu-b200-sxm-a"), 2_870);
+        assert_eq!(scores.units("gpu-rtx6000-a"), 640);
     }
 }

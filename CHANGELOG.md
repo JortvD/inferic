@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Default to 16 active requests, 32 admitted requests, and a 4,096-token worker batch. Favor warm prompts and limit large prefill chunks.
+- Size the automatic GPU KV cache against a 95% engine memory target with a conservative fallback. Set the default B200 placement score to 2.30 and Codex auto-compaction to 131,072 tokens.
+
 - Carry structured vLLM failures through the worker connection and return request IDs on inference responses for support and diagnostics.
 
 - Clarify Inferic’s spot inference goals and supported clients in the README, with separate guides for operations and API use.

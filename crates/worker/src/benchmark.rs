@@ -736,6 +736,7 @@ impl Session<'_> {
             "attention_backends",
             "kv_dtype",
             "kv_bytes",
+            "gpu_memory_utilization",
             "prefill_budget",
             "handoff_connector",
             "mtp_depth",
@@ -824,8 +825,16 @@ fn resolved(
     {
         return Some("Runtime did not confirm FP8 attention KV");
     }
-    if profile.kv_bytes != baseline.kv_bytes && observed["kv_bytes"] != profile.kv_bytes {
+    if profile.gpu_memory_percent.is_none()
+        && profile.kv_bytes != baseline.kv_bytes
+        && observed["kv_bytes"] != profile.kv_bytes
+    {
         return Some("Runtime did not confirm the larger KV budget");
+    }
+    if let Some(percent) = profile.gpu_memory_percent
+        && observed["gpu_memory_utilization"].as_f64() != Some(f64::from(percent) / 100.0)
+    {
+        return Some("Runtime did not confirm the requested GPU memory target");
     }
     if let Speculation::Fixed(depth) | Speculation::Adaptive(depth) = profile.speculation
         && (observed["mtp_depth"] != depth
@@ -868,7 +877,7 @@ fn resolved(
             })
         })
     };
-    if profile.gdn_prefill != GdnPrefill::Triton
+    if !matches!(profile.gdn_prefill, GdnPrefill::Auto | GdnPrefill::Triton)
         && !has_backend(&["using", "gdn", profile.gdn_prefill.flag()])
     {
         return Some("Runtime did not confirm use of the requested Gated DeltaNet prefill backend");
@@ -913,6 +922,7 @@ fn combine(
         merge!(linear);
         merge!(fp8_kv);
         merge!(kv_bytes);
+        merge!(gpu_memory_percent);
         merged += usize::from(previous != combined);
     }
     (merged >= 2).then_some(combined)

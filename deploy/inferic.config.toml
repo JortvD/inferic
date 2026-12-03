@@ -2,7 +2,7 @@ model = "inferic"
 model_provider = "inferic"
 # Match the effective values shown under Settings → Inference.
 model_context_window = 262144
-model_auto_compact_token_limit = 229376
+model_auto_compact_token_limit = 131072
 # Change this to the absolute path of the installed catalog.
 model_catalog_json = "/absolute/path/to/inferic.models.json"
 web_search = "disabled"

@@ -167,7 +167,7 @@ async fn service(
     };
     let cache = gpu_checkpoint::prepare(root, config.handoff.staging_cache_gib).await?;
     let client = engine_client()?;
-    let (engine, weights_to_reclaim) =
+    let (mut engine, weights_to_reclaim) =
         engine::start(config, reports, root, manifest, &client).await?;
     let storage = checkpoint::Storage::new(config, owner, reports.clone())?;
     let sessions = session_cache::SessionCache::new(config, &engine, &cache, &storage).await;
@@ -223,18 +223,25 @@ async fn service(
                 }
                 serving.send_replace(false);
                 reports.send(Report::EngineRecovering).await?;
-                let restart = async {
-                    engine.verify_weights(reports).await?;
-                    engine.restart_serving(config, reports, &inference.client).await
-                };
-                let limit = tokio::time::timeout(Duration::from_secs(120), restart);
-                tokio::pin!(limit);
-                loop {
-                    tokio::select! {
-                        result = &mut limit => { result.context("engine recovery exceeded two minutes")??; break; }
-                        command = commands.recv() => if command.is_none() { return Ok(()); },
-                        _ = notice.changed() => return Err(error.context("engine recovery was interrupted by shutdown")),
+                let oom = error.is::<engine::GpuOom>();
+                let profile = {
+                    let restart = async {
+                        engine.verify_weights(reports).await?;
+                        engine.restart_serving(config, reports, &inference.client, oom).await
+                    };
+                    let limit = tokio::time::timeout(Duration::from_secs(120), restart);
+                    tokio::pin!(limit);
+                    loop {
+                        tokio::select! {
+                            result = &mut limit => break result.context("engine recovery exceeded two minutes")??,
+                            command = commands.recv() => if command.is_none() { return Ok(()); },
+                            _ = notice.changed() => return Err(error.context("engine recovery was interrupted by shutdown")),
+                        }
                     }
+                };
+                if engine.baseline != profile {
+                    engine.baseline = profile;
+                    engine.runtime_cache = None;
                 }
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
                 reports.send(Report::Ready { context: config.context }).await?;

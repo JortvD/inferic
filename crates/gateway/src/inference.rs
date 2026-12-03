@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SETTING: &str = "inference_settings";
 const MIN_CONTEXT_WINDOW: u32 = 4096;
+const AUTO_COMPACT_LIMIT: u32 = 131_072;
 const GENERATION_HEADROOM: u32 = 32_768;
 // 16 full-attention layers plus one MTP layer, K and V, 4 heads, 256
 // elements per head, and one byte per FP8 element.
@@ -33,7 +34,9 @@ impl Settings {
         let context_window = self.context_window.unwrap_or(max_context_window);
         let generation_headroom = GENERATION_HEADROOM.min(context_window / 2);
         let auto_compact_token_limit = self.auto_compact_token_limit.unwrap_or(
-            (context_window - generation_headroom).min(context_window.saturating_mul(9) / 10),
+            (context_window - generation_headroom)
+                .min(context_window.saturating_mul(9) / 10)
+                .min(AUTO_COMPACT_LIMIT),
         );
         Limits {
             context_window,
@@ -82,10 +85,11 @@ mod tests {
         assert!(operator.validate(capacity).is_ok());
         assert_eq!(operator.limits(capacity).auto_compact_token_limit, 20_000);
         assert_eq!(
-            Settings::default()
-                .limits(WorkerCapacity::default())
-                .context_window,
-            MAX_CONTEXT_WINDOW
+            automatic.auto_compact_token_limit,
+            automatic.context_window - GENERATION_HEADROOM.min(automatic.context_window / 2)
         );
+        let full = Settings::default().limits(WorkerCapacity::default());
+        assert_eq!(full.context_window, MAX_CONTEXT_WINDOW);
+        assert_eq!(full.auto_compact_token_limit, 131_072);
     }
 }

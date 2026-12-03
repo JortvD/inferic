@@ -18,7 +18,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
-use profile::{EngineProfile, Graphs, Speculation};
+use profile::{EngineProfile, GdnPrefill, Graphs, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::{
@@ -248,7 +248,7 @@ pub struct Engine {
     pub root: PathBuf,
     pub patch_mounts: Vec<String>,
     pub tokenizer_probe: Option<Value>,
-    runtime_cache: Option<PathBuf>,
+    pub(super) runtime_cache: Option<PathBuf>,
     files: Vec<Artifact>,
 }
 
@@ -324,15 +324,24 @@ impl Engine {
         config: &Config,
         reports: &mpsc::Sender<Report>,
         client: &Client,
-    ) -> Result<()> {
+        oom: bool,
+    ) -> Result<EngineProfile> {
+        let mut profile = self.baseline;
+        if oom && profile.gpu_memory_percent.take().is_some() {
+            tracing::warn!(
+                kv_bytes = profile.kv_bytes,
+                "retrying vLLM with the fixed KV cache budget after OOM"
+            );
+        }
         self.restart_with_phase(
             config,
-            self.baseline,
+            profile,
             reports,
             client,
             ("recovery_engine", "Restart inference engine"),
         )
-        .await
+        .await?;
+        Ok(profile)
     }
 
     async fn restart_with_phase(
@@ -585,9 +594,12 @@ async fn start_profiles(
         }
     };
     let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
-    let tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
+    let mut tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
+    tuned.gpu_memory_percent = (config.capacity.kv_cache_gib == 0).then_some(95);
     let quick = EngineProfile {
         graphs: Graphs::QuickDecode,
+        gdn_prefill: GdnPrefill::Triton,
+        gpu_memory_percent: None,
         ..tuned
     };
     let compiled = tuned.with_capacity(config.capacity, gpu_memory);
@@ -700,10 +712,7 @@ async fn start_profiles(
             match result {
                 Ok(()) => {
                     phase
-                        .done(
-                            Some("The vLLM model endpoint passed readiness checks.".into()),
-                            None,
-                        )
+                        .done(Some(kv_readiness_summary(root, profile).await), None)
                         .await;
                     break profile;
                 }
@@ -734,6 +743,22 @@ Trying the next startup profile."
         cache.publish(reports.clone());
     }
     Ok((selected, tokenizer_probe, directory))
+}
+
+async fn kv_readiness_summary(root: &Path, profile: EngineProfile) -> String {
+    let sizing = profile.gpu_memory_percent.map_or_else(
+        || format!("fixed budget of {} MiB", profile.kv_bytes >> 20),
+        |percent| format!("automatic with a {percent}% GPU memory target"),
+    );
+    let cache_blocks = tokio::fs::read(root.join("engine-profile/resolved.json"))
+        .await
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+        .and_then(|snapshot| snapshot["kv_blocks"].as_u64())
+        .map_or_else(String::new, |blocks| {
+            format!(" Available KV blocks: {blocks}.")
+        });
+    format!("The vLLM model endpoint passed readiness checks. KV sizing is {sizing}.{cache_blocks}")
 }
 
 async fn verify_serving_profile(root: &Path, profile: EngineProfile) -> Result<()> {
@@ -874,6 +899,21 @@ async fn engine_error(docker: &EngineDocker, error: anyhow::Error) -> anyhow::Er
     }
 }
 
+#[derive(Debug)]
+pub(crate) struct GpuOom(String);
+
+impl std::fmt::Display for GpuOom {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Docker recorded an out-of-memory kill of vLLM (exit code {})",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for GpuOom {}
+
 pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
     let code = match docker.output(["wait", ENGINE_NAME]).await {
         Ok(code) => code,
@@ -885,7 +925,7 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
     )
     .await;
     if matches!(oom, Ok(Ok(status)) if status == "true") {
-        anyhow::anyhow!("Docker recorded an out-of-memory kill of vLLM (exit code {code})")
+        GpuOom(code).into()
     } else {
         anyhow::anyhow!("vLLM container exited while serving (exit code {code})")
     }
@@ -1299,7 +1339,7 @@ mod tests {
     #[test]
     fn fixed_mtp_accepts_the_configured_decode_graphs() {
         let profile = EngineProfile::tuned(true, true);
-        let observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 48, 96]));
+        let observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 36, 48]));
         verify_fixed_mtp(profile, 2, &observed).unwrap();
 
         let custom = profile.with_capacity(
@@ -1321,7 +1361,7 @@ mod tests {
         let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
         assert_eq!(
             error.to_string(),
-            "vLLM runtime profile mismatch for capture_token_counts: expected at least [3,6,12,24,48,96], reported [3,6,12]"
+            "vLLM runtime profile mismatch for capture_token_counts: expected at least [3,6,12,24,36,48], reported [3,6,12]"
         );
 
         observed["adaptive_verification"] = json!(true);

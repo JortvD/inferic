@@ -89,6 +89,7 @@ def emit_profile(worker):
                                       for group in groups_per_cache}),
         "kv_dtype": config.cache_config.cache_dtype,
         "kv_bytes": config.cache_config.kv_cache_memory_bytes,
+        "gpu_memory_utilization": config.cache_config.gpu_memory_utilization,
         "kv_blocks": getattr(getattr(runner, "kv_cache_config", None), "num_blocks", None),
         "prefill_budget": config.scheduler_config.max_num_batched_tokens,
         "mtp_depth": getattr(spec, "num_speculative_tokens", 0),

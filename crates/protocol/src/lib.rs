@@ -45,8 +45,8 @@ pub struct WorkerCapacity {
 impl Default for WorkerCapacity {
     fn default() -> Self {
         Self {
-            max_num_seqs: 160,
-            max_num_batched_tokens: 8192,
+            max_num_seqs: 16,
+            max_num_batched_tokens: 4096,
             kv_cache_gib: 0,
         }
     }

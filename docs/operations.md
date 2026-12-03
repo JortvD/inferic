@@ -49,7 +49,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Improve cost estimates | **Settings → Costs → Cloud cost rates** for disk, object storage, and transfer rates |
 | Manage credentials for a client | **Keys** to generate a key, check its usage and estimated cost, or select keys and choose **Revoke selected**. Administrators can filter by owner. |
 
-Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**.
+Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**. The defaults are 16 active requests, 32 admitted requests, and 16 worker sequence slots. A worker KV cache setting of 0 lets vLLM size its pool against a 95% GPU memory target, with a conservative fixed-budget fallback. Automatic Codex compaction is capped at 131,072 tokens. Recopy the dashboard command or update a saved Codex profile to apply the new threshold.
 
 Planned migration compares fresh spot quotes for the serving GPU and eligible replacements. A faster GPU can qualify at a higher hourly price. Inferic may pay for both GPUs briefly while the replacement starts and the old worker drains. New requests start reaching the replacement at readiness. Active streams can finish on the old worker, and unfinished requests use existing checkpoint recovery.
 

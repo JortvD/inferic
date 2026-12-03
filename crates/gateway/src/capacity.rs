@@ -16,8 +16,8 @@ pub(crate) struct CapacitySettings {
 impl Default for CapacitySettings {
     fn default() -> Self {
         Self {
-            active_requests: 160,
-            total_requests: 192,
+            active_requests: 16,
+            total_requests: 32,
             worker: WorkerCapacity::default(),
         }
     }

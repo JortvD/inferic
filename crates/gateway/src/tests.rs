@@ -2951,7 +2951,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points.len(), 2);
     assert_eq!(points[0]["pending_checkpoint_bytes"], 0);
     assert!(points[0]["gateway"]["cpu_percent"].is_null());
-    assert_eq!(points[1]["gateway"]["admission_limit"], 192);
+    assert_eq!(points[1]["gateway"]["admission_limit"], 32);
     #[cfg(unix)]
     assert!(points[1]["gateway"]["cpu_percent"].as_f64().unwrap() >= 0.0);
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -3542,8 +3542,8 @@ async fn saved_gpu_scores_rank_equal_value_by_higher_performance() {
     let defaults = crate::gpu_scores::Scores::load(&app.store)
         .unwrap()
         .values();
-    assert_eq!(defaults["gpu-b200-sxm"], 2.87);
-    assert_eq!(defaults["gpu-b200-sxm-a"], 2.87);
+    assert_eq!(defaults["gpu-b200-sxm"], 2.30);
+    assert_eq!(defaults["gpu-b200-sxm-a"], 2.30);
     assert_eq!(defaults["gpu-b300-sxm"], 1.0);
 
     let router = admin_router(app.clone());
@@ -3720,19 +3720,19 @@ async fn spot_penalty_settings_persist_and_change_dashboard_offer_order() {
 }
 
 #[tokio::test]
-async fn default_capacity_dispatches_160_and_keeps_32_queue_slots() {
+async fn default_capacity_dispatches_16_and_keeps_16_queue_slots() {
     let dir = TestDir::new();
     let app = app(&dir);
     let (_worker, mut commands) = worker(&app);
     let public = public_router(app.clone());
     let mut admitted = Vec::new();
-    for _ in 0..192 {
+    for _ in 0..32 {
         let response = public.clone().oneshot(request()).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         admitted.push(response);
     }
     let mut dispatched = std::collections::HashSet::new();
-    for _ in 0..160 {
+    for _ in 0..16 {
         let Command::Infer { id, .. } = receive(&mut commands).await else {
             panic!("expected an inference dispatch");
         };
@@ -3743,7 +3743,7 @@ async fn default_capacity_dispatches_160_and_keeps_32_queue_slots() {
             .await
             .is_err()
     );
-    assert_eq!(app.demand.load(Ordering::Acquire), 192);
+    assert_eq!(app.demand.load(Ordering::Acquire), 32);
     assert_eq!(
         public.oneshot(request()).await.unwrap().status(),
         StatusCode::TOO_MANY_REQUESTS

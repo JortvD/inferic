@@ -24,6 +24,7 @@ pub enum AttentionBackend {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GdnPrefill {
+    Auto,
     Triton,
     FlashInfer,
     CuteDsl,
@@ -61,12 +62,14 @@ pub struct EngineProfile {
     pub linear: Linear,
     pub fp8_kv: bool,
     pub kv_bytes: u64,
+    pub gpu_memory_percent: Option<u8>,
 }
 
 impl EngineProfile {
     pub fn tuned(model_in_ram: bool, fastokens: bool) -> Self {
         Self {
             graphs: Graphs::CompiledDecode,
+            gdn_prefill: GdnPrefill::Auto,
             fastokens,
             speculation: Speculation::Fixed(2),
             ..Self::serving(true, model_in_ram, true)
@@ -93,6 +96,7 @@ impl EngineProfile {
             linear: Linear::Auto,
             fp8_kv: true,
             kv_bytes: BASE_KV_BYTES,
+            gpu_memory_percent: None,
         }
     }
 
@@ -107,7 +111,7 @@ impl EngineProfile {
         // Larger batches still run in eager mode. Bound graph captures to
         // limit cold-start time and leave room for the KV cache.
         let graph_limit = self.max_num_seqs.min(32);
-        let mut decode_sizes: Vec<_> = [1, 2, 4, 8, 16, 32]
+        let mut decode_sizes: Vec<_> = [1, 2, 4, 8, 12, 16, 20, 24, 32]
             .into_iter()
             .filter(|&size| size < graph_limit)
             .collect();
@@ -149,10 +153,23 @@ impl EngineProfile {
             args.push(argument);
         };
         add("--compilation-config", self.compilation().to_string());
-        add("--kv-cache-memory-bytes", self.kv_bytes.to_string());
+        if let Some(percent) = self.gpu_memory_percent {
+            add(
+                "--gpu-memory-utilization",
+                (f64::from(percent) / 100.0).to_string(),
+            );
+        } else {
+            add("--kv-cache-memory-bytes", self.kv_bytes.to_string());
+        }
         add("--max-num-seqs", self.max_num_seqs.to_string());
         add("--max-num-batched-tokens", self.prefill_budget.to_string());
-        add("--gdn-prefill-backend", self.gdn_prefill.flag().into());
+        add("--scheduling-policy", "fcfs".into());
+        add("--cache-aware-admission-window", "8".into());
+        add("--cache-aware-admission-threshold", "0.5".into());
+        add("--long-prefill-token-threshold", "3200".into());
+        if self.gdn_prefill != GdnPrefill::Auto {
+            add("--gdn-prefill-backend", self.gdn_prefill.flag().into());
+        }
         let mut kernel = json!({"enable_jit_warmup": false});
         kernel["enable_flashinfer_autotune"] = json!(self.graphs != Graphs::QuickDecode);
         if self.linear != Linear::Auto {
@@ -194,6 +211,7 @@ impl GdnPrefill {
             Self::Triton => "triton",
             Self::FlashInfer => "flashinfer",
             Self::CuteDsl => "cutedsl",
+            Self::Auto => "auto",
         }
     }
 }
@@ -272,6 +290,9 @@ pub fn resolve(
         "linear_triton" => baseline.linear = Linear::Triton,
         "fp8_kv" => baseline.fp8_kv = true,
         "bf16_kv" => baseline.fp8_kv = false,
+        "larger_kv" if baseline.gpu_memory_percent.is_some() => {
+            baseline.gpu_memory_percent = Some(97);
+        }
         "larger_kv" => baseline.kv_bytes += 4 << 30,
         _ => return None,
     }
@@ -290,17 +311,17 @@ mod tests {
         assert!(
             flags
                 .windows(2)
-                .any(|pair| pair == ["--max-num-seqs", "160"])
+                .any(|pair| pair == ["--max-num-seqs", "16"])
         );
         assert!(
             flags
                 .windows(2)
-                .any(|pair| pair == ["--max-num-batched-tokens", "8192"])
+                .any(|pair| pair == ["--max-num-batched-tokens", "4096"])
         );
         assert_eq!(profile.kv_bytes, 46 << 30);
         assert_eq!(
             profile.compilation()["decode_cudagraph_capture_request_sizes"],
-            json!([1, 2, 4, 8, 16, 32])
+            json!([1, 2, 4, 8, 12, 16])
         );
         let manual = profile.with_capacity(
             WorkerCapacity {
@@ -315,6 +336,28 @@ mod tests {
             manual.compilation()["decode_cudagraph_capture_request_sizes"],
             json!([1, 2, 3])
         );
+    }
+
+    #[test]
+    fn auto_cache_and_prefill_flags_match_serving_policy() {
+        let mut profile = EngineProfile::tuned(true, true);
+        profile.gpu_memory_percent = Some(95);
+        let flags = profile.flags();
+        for args in [
+            ["--gpu-memory-utilization", "0.95"],
+            ["--cache-aware-admission-window", "8"],
+            ["--cache-aware-admission-threshold", "0.5"],
+            ["--long-prefill-token-threshold", "3200"],
+        ] {
+            assert!(flags.windows(2).any(|pair| pair == args));
+        }
+        assert!(
+            !flags
+                .iter()
+                .any(|arg| arg == "--kv-cache-memory-bytes" || arg == "--gdn-prefill-backend")
+        );
+        let larger = resolve("larger_kv", profile, None).unwrap();
+        assert_eq!(larger.gpu_memory_percent, Some(97));
     }
 
     #[test]

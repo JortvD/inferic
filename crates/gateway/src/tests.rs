@@ -33,6 +33,7 @@ use uuid::Uuid;
 mod anthropic;
 mod chat_completions;
 mod loopback_gateway;
+mod responses;
 
 pub(super) const TOKEN: &str = "inf_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
 const CONTEXT_REJECTION: &str = concat!(
@@ -2053,11 +2054,14 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (mut first, first_events) = LoopbackWorker::attach(&app, address).await;
     let png = dir.0.join("image.png");
+    const GUIDE: &str = "INFERIC_CODEX_DEVELOPER_INSTRUCTIONS";
     tokio::fs::write(&png, STANDARD.decode("iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAb0lEQVR4nO3PAQkAAAyEwO9feoshgnABdLep8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3I8QUNyPEFDcjxBQ3IPanc8OLDQitxAAAAAElFTkSuQmCC").unwrap())
         .await
         .unwrap();
     let mut codex = codex_command(&dir, address).await;
     codex
+        .arg("-c")
+        .arg(format!("developer_instructions=\"{GUIDE}\""))
         .arg("--image")
         .arg(&png)
         .arg("--")
@@ -2068,6 +2072,14 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
             panic!("expected Codex request");
         };
         let request = request.unwrap();
+        assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
+        assert!(
+            !request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["role"] == "developer")
+        );
         assert!(
             request["input"]
                 .to_string()
@@ -2118,6 +2130,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         };
         assert!(tail.is_empty());
         let request = request.unwrap();
+        assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
         let tool_results: Vec<_> = request["input"]
             .as_array()
             .unwrap()

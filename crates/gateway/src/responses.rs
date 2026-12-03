@@ -1,6 +1,6 @@
 use crate::{
     app::Shared,
-    http::{ApiError, api_error},
+    http::{ApiError, api_error, invalid_request},
     replay::{AttachError, EventStream},
     serving::{self, authorize},
     store::timelines::{parse_response_id, response_id},
@@ -81,7 +81,7 @@ pub(crate) fn sse_response(id: Uuid, events: EventStream) -> Response {
     response
 }
 
-pub(crate) fn validate(request: &Value) -> Result<(), ApiError> {
+pub(crate) fn prepare(request: &mut Value) -> Result<Option<Value>, ApiError> {
     let invalid = |message| api_error(StatusCode::BAD_REQUEST, message);
     if request["model"] != "inferic" || request["stream"] != true || request["input"].is_null() {
         return Err(invalid(
@@ -108,7 +108,112 @@ pub(crate) fn validate(request: &Value) -> Result<(), ApiError> {
             format!("unsupported tool type: {kind}"),
         ));
     }
-    Ok(())
+    prepare_instructions(request)
+}
+
+// vLLM renders Responses `instructions` as one leading system message.
+// Return the public value so the gateway can preserve it in response events.
+fn prepare_instructions(request: &mut Value) -> Result<Option<Value>, ApiError> {
+    let Some(input) = request["input"].as_array() else {
+        return Ok(None);
+    };
+    let leading = input
+        .iter()
+        .take_while(|item| instruction_role(item).is_some())
+        .count();
+    if let Some((index, _)) = input
+        .iter()
+        .enumerate()
+        .skip(leading)
+        .find(|(_, item)| instruction_role(item).is_some())
+    {
+        return Err(invalid_request(
+            format!("input.{index}.role"),
+            "System and developer instructions must precede the conversation.",
+        ));
+    }
+
+    let original = &request["instructions"];
+    if leading == 0
+        || leading == 1 && input[0]["role"] == "system" && (original.is_null() || original == "")
+    {
+        return Ok(None);
+    }
+    let mut instructions = match original {
+        Value::Null => String::new(),
+        Value::String(text) => text.clone(),
+        _ => {
+            return Err(invalid_request(
+                "instructions",
+                "Expected text instructions.",
+            ));
+        }
+    };
+    let role = input[0]["role"].as_str().unwrap();
+    for (index, item) in input[..leading].iter().enumerate() {
+        if item["role"] != role {
+            return Err(invalid_request(
+                format!("input.{index}.role"),
+                "Inferic cannot combine separate system and developer roles in this model's instruction block.",
+            ));
+        }
+        let fields = item.as_object().unwrap();
+        if fields
+            .keys()
+            .any(|key| !matches!(key.as_str(), "role" | "type" | "content" | "id" | "status"))
+            || !(item["id"].is_null() || item["id"].is_string())
+            || !(item["status"].is_null() || item["status"] == "completed")
+        {
+            return Err(invalid_request(
+                format!("input.{index}"),
+                "Leading instructions must contain only text and message identity fields.",
+            ));
+        }
+        let text = instruction_text(&item["content"], index)?;
+        if !instructions.is_empty() && !text.is_empty() {
+            instructions.push_str("\n\n");
+        }
+        instructions.push_str(&text);
+    }
+    let original = std::mem::replace(&mut request["instructions"], json!(instructions));
+    request["input"].as_array_mut().unwrap().drain(..leading);
+    Ok(Some(original))
+}
+
+fn instruction_role(item: &Value) -> Option<&str> {
+    if !item["type"].is_null() && item["type"] != "message" {
+        return None;
+    }
+    item["role"]
+        .as_str()
+        .filter(|role| matches!(*role, "system" | "developer"))
+}
+
+fn instruction_text(content: &Value, index: usize) -> Result<String, ApiError> {
+    if let Some(text) = content.as_str() {
+        return Ok(text.to_owned());
+    }
+    let parts = content.as_array().ok_or_else(|| {
+        invalid_request(
+            format!("input.{index}.content"),
+            "Expected instruction text.",
+        )
+    })?;
+    let mut text = Vec::with_capacity(parts.len());
+    for (part_index, part) in parts.iter().enumerate() {
+        let plain = part.as_object().filter(|fields| fields.len() == 2);
+        let Some(value) = plain
+            .filter(|_| part["type"] == "input_text")
+            .and_then(|_| part["text"].as_str())
+        else {
+            return Err(invalid_request(
+                format!("input.{index}.content.{part_index}"),
+                "Expected a plain input_text instruction block.",
+            ));
+        };
+        text.push(value);
+    }
+    Ok(text.join("\n"))
 }
 
 fn client_tool(tool: &Value) -> bool {

@@ -120,9 +120,10 @@ fn admit(
         return Ok(Admitted::Response(crate::benchmarks::rejection(&app, *id)));
     }
     let mut messages_stream = None;
+    let mut public_instructions = None;
     let chat = match api {
         InferenceApi::Responses => {
-            responses::validate(&request)?;
+            public_instructions = responses::prepare(&mut request)?;
             None
         }
         InferenceApi::ChatCompletions => Some(chat::prepare(&mut request)?),
@@ -238,7 +239,7 @@ fn admit(
         reservation.cold_start_request = Some(id);
     }
     app.startup_warm.lock().unwrap().take();
-    let demand = Demand::new(app.clone(), id, permit, policy, api);
+    let demand = Demand::new(app.clone(), id, permit, policy, api, public_instructions);
     drop(reservation);
     let admitted = Instant::now();
     let mut timing = RequestTiming::default();
@@ -294,12 +295,20 @@ struct Demand {
     _permit: Permit,
     policy: Policy,
     api: InferenceApi,
+    public_instructions: Option<Value>,
     outcome: &'static str,
     output_tokens: u64,
 }
 
 impl Demand {
-    fn new(app: Shared, id: Uuid, permit: Permit, policy: Policy, api: InferenceApi) -> Self {
+    fn new(
+        app: Shared,
+        id: Uuid,
+        permit: Permit,
+        policy: Policy,
+        api: InferenceApi,
+        public_instructions: Option<Value>,
+    ) -> Self {
         app.checkpoint_keys
             .lock()
             .unwrap()
@@ -313,6 +322,7 @@ impl Demand {
             _permit: permit,
             policy,
             api,
+            public_instructions,
             outcome: "Cancelled",
             output_tokens: 0,
         }
@@ -709,6 +719,12 @@ async fn stream(
                         }
                     } else if demand.api == InferenceApi::Responses {
                         for event in &mut events {
+                            if let Some(original) = &demand.public_instructions
+                                && let Some(instructions) =
+                                    event.pointer_mut("/response/instructions")
+                            {
+                                *instructions = original.clone();
+                            }
                             responses::label_context_exhaustion(
                                 event,
                                 output_limit,

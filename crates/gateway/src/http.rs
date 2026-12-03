@@ -46,6 +46,16 @@ pub(crate) fn api_error(status: StatusCode, message: impl std::fmt::Display) -> 
     )
 }
 
+pub(crate) fn invalid_request(param: impl std::fmt::Display, message: &str) -> ApiError {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": {
+            "type": "invalid_request_error", "message": message,
+            "param": param.to_string(), "code": null
+        }})),
+    )
+}
+
 pub(crate) fn auth(headers: &HeaderMap, token: &str) -> bool {
     headers
         .get("authorization")

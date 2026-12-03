@@ -1,0 +1,107 @@
+use super::*;
+use crate::responses::prepare;
+
+#[test]
+fn responses_prepares_leading_instructions_without_rewriting_history() {
+    let tail = json!([
+        {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},
+        {"type":"function_call","call_id":"call_fixture","name":"read","arguments":"{}"},
+        {"type":"function_call_output","call_id":"call_fixture","output":"fixture output"},
+        {"type":"message","role":"assistant","phase":"commentary","content":[{"type":"output_text","text":"fixture"}]}
+    ]);
+    let mut input = vec![
+        json!({"type":"message","id":"msg_fixture","role":"developer","content":[
+            {"type":"input_text","text":"Project instructions"},
+            {"type":"input_text","text":"Additional details"}
+        ]}),
+        json!({"role":"developer","content":"Workspace instructions","status":"completed"}),
+    ];
+    input.extend(tail.as_array().unwrap().iter().cloned());
+    let mut request = json!({
+        "model":"inferic","stream":true,"instructions":"Base instructions","input":input
+    });
+    assert_eq!(
+        prepare(&mut request).unwrap(),
+        Some(json!("Base instructions"))
+    );
+    assert_eq!(
+        request["instructions"],
+        "Base instructions\n\nProject instructions\nAdditional details\n\nWorkspace instructions"
+    );
+    assert_eq!(request["input"], tail);
+    assert_eq!(prepare(&mut request).unwrap(), None);
+}
+
+#[test]
+fn responses_rejects_instruction_shapes_that_cannot_round_trip() {
+    let user = json!({"role":"user","content":"fixture"});
+    let cases = [
+        (
+            vec![user.clone(), json!({"role":"developer","content":"late"})],
+            "input.1.role",
+        ),
+        (
+            vec![
+                json!({"role":"system","content":"first"}),
+                json!({"role":"developer","content":"second"}),
+                user.clone(),
+            ],
+            "input.1.role",
+        ),
+        (
+            vec![
+                json!({"role":"developer","content":[{"type":"input_text","text":"fixture","prompt_cache_breakpoint":{"mode":"explicit"}}]}),
+                user,
+            ],
+            "input.0.content.0",
+        ),
+    ];
+    for (input, param) in cases {
+        let mut request = json!({"model":"inferic","stream":true,"input":input});
+        let original = request.clone();
+        let (status, axum::Json(body)) = prepare(&mut request).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+        assert_eq!(body["error"]["param"], param);
+        assert_eq!(request, original);
+    }
+}
+
+#[tokio::test]
+async fn responses_echoes_the_public_instructions_after_normalization() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = public_router(app.clone());
+    let (worker, mut commands) = worker(&app);
+    let request = Request::post("/v1/responses")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {TOKEN}"))
+        .body(Body::from(json!({
+            "model":"inferic","stream":true,"instructions":"Base",
+            "input":[{"role":"developer","content":"Fixture guide"},{"role":"user","content":"Say hello."}]
+        }).to_string()))
+        .unwrap();
+    let response = router.oneshot(request).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let Command::Infer {
+        id,
+        request: Some(request),
+        ..
+    } = receive(&mut commands).await
+    else {
+        panic!("expected normalized request");
+    };
+    assert_eq!(request["instructions"], "Base\n\nFixture guide");
+    frame(&worker, id, 0, None, vec![json!({
+        "type":"response.completed","response":{"id":"fixture","instructions":request["instructions"],"output":[]}
+    })]).await;
+    let body = to_bytes(response.into_body(), 8192).await.unwrap();
+    let text = std::str::from_utf8(&body).unwrap();
+    let event: Value = serde_json::from_str(
+        text.lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(event["response"]["instructions"], "Base");
+}

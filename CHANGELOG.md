@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Clarify Inferic’s spot inference goals and supported clients in the README, with separate guides for operations and API use.
 - Accept leading plain-text developer instructions on the Responses endpoint so Codex can send project instructions with its requests.
 - Reject unsupported tool and conversation layouts before starting inference. Report nested Messages content errors by position and label context overflow in the format Claude Code recognizes.
 

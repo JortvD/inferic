@@ -539,7 +539,7 @@
                              num_local_cached_tokens=num_new_local_computed_tokens,
                              num_external_cached_tokens=num_external_computed_tokens,
                          )
-@@ -3693,5 +3694,13 @@
+@@ -3693,8 +3694,16 @@
                      message=f"Invalid structured outputs: {struct_output_req.grammar}",
                  )
                  return False
@@ -553,3 +553,6 @@
 +                return False
              # Grammar is ready, promote to waiting state.
              request.status = RequestStatus.WAITING
+ 
+         elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
+             # Streaming input request waiting for more input.

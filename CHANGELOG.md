@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix GPU worker startup on Linux by giving the checkpoint patch enough context for strict GNU patch application.
 - Rank default GPU offers using memory-bandwidth scores. Keep operator overrides.
 - Use FP8 attention KV by default and account for its smaller footprint when sizing the model context.
 - Persist vLLM compilation and FlashInfer autotune caches in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.

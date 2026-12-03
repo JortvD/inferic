@@ -13,6 +13,12 @@ Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `pytho
 - Run a Codex text prompt and an inline PNG prompt through the named tunnel. Ask Codex to read a local file and apply a small change. Confirm the edit happens once and the result is included in the next inference request. Use `/compact` from an interactive Codex session and confirm the session can continue.
 - During a controlled worker outage, confirm that SSE heartbeat comments reach the client every ten seconds and the original stream stays open.
 
+## Client compatibility without a GPU
+
+- With Codex, Claude Code, OpenCode 2, and the OpenAI Python SDK installed, run `cargo test -p inferic-gateway --locked real_ -- --ignored`. Set `INFERIC_TEST_PYTHON` to the Python executable with the SDK installed if it differs from `python3`. These tests use a loopback gateway and mock worker for tool rounds, worker recovery, and client errors.
+- Install the dashboard dependencies with `npm ci --prefix web`, then run `python3 tests/opencode_launch.py` on macOS or Linux with Node and OpenCode 2 on `PATH`. The test generates the dashboard command, starts the full-screen client on a pseudo-terminal, and verifies a streamed fixture reply.
+- Set `INFERIC_QWEN_TEMPLATE` to the pinned model's `chat_template.jinja` and use a Python environment with Jinja2. Run `cargo test -p inferic-gateway --locked client_requests_render_against_pinned_qwen_template -- --ignored`. The check verifies the template digest from the artifact manifest and renders synthetic requests after gateway preparation, including a resumed tool round with a compaction summary.
+
 ## Placement and cold startup
 
 - Record the eligible offers before each launch and check the chosen hourly price against the dashboard. Confirm the GPU remains stopped before the first inference request and is deleted after the idle timeout.

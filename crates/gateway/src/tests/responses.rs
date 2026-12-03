@@ -2,6 +2,73 @@ use super::*;
 use crate::responses::prepare;
 
 #[test]
+#[ignore = "requires Jinja2 and INFERIC_QWEN_TEMPLATE pointing to the pinned model template"]
+fn client_requests_render_against_pinned_qwen_template() {
+    use std::{
+        io::Write,
+        path::Path,
+        process::{Command, Stdio},
+    };
+
+    let mut compacted = json!({
+        "model":"inferic","stream":true,"instructions":"Base fixture instructions",
+        "input":[
+            {"type":"message","role":"developer","content":[{"type":"input_text","text":"Compacted fixture summary"}]},
+            {"type":"message","role":"user","content":[{"type":"input_text","text":"Continue the fixture"}]},
+            {"type":"function_call","call_id":"call_fixture","name":"read","arguments":"{\"path\":\"fixture.txt\"}"},
+            {"type":"function_call_output","call_id":"call_fixture","output":"Retained tool result"}
+        ]
+    });
+    prepare(&mut compacted).unwrap();
+    let mut chat = json!({
+        "model":"inferic","stream":true,"messages":[
+            {"role":"system","content":"Initial fixture rules"},
+            {"role":"developer","content":"Second fixture rule"},
+            {"role":"user","content":"OpenCode fixture question"},
+            {"role":"assistant","tool_calls":[{"id":"call_open","type":"function","function":{"name":"read","arguments":"{}"}}]},
+            {"role":"tool","tool_call_id":"call_open","content":"OpenCode retained result"},
+            {"role":"user","content":"Resume OpenCode fixture"}
+        ]
+    });
+    crate::chat::prepare(&mut chat).unwrap();
+    let mut claude = json!({
+        "model":"inferic","stream":true,"max_tokens":64,"system":"Claude fixture instructions",
+        "messages":[{"role":"user","content":[
+            {"type":"text","text":"Claude fixture question"},
+            {"type":"text","text":"Claude retry reminder"}
+        ]},{
+            "role":"assistant","content":[{"type":"tool_use","id":"toolu_fixture","name":"Read","input":{}}]
+        },{
+            "role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_fixture",
+                "content":[{"type":"text","text":"Claude retained result"}]}]
+        },{
+            "role":"user","content":"Resume Claude fixture"
+        }]
+    });
+    crate::anthropic::prepare(&mut claude, false).unwrap();
+    let python = std::env::var_os("INFERIC_TEST_PYTHON").unwrap_or_else(|| "python3".into());
+    let template = std::env::var_os("INFERIC_QWEN_TEMPLATE").expect("set INFERIC_QWEN_TEMPLATE");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/qwen_template.py");
+    let mut child = Command::new(python)
+        .arg(script)
+        .arg(template)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    serde_json::to_writer(
+        &mut stdin,
+        &json!({
+            "compacted_responses":compacted,"chat":chat,"claude_retry":claude
+        }),
+    )
+    .unwrap();
+    stdin.flush().unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn responses_prepares_leading_instructions_without_rewriting_history() {
     let tail = json!([
         {"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA"}]},

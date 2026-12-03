@@ -2092,7 +2092,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
             text_delta("Inferic "),
         ]).await;
         first.disconnect(first_events).await;
-        let (mut second, _events) = LoopbackWorker::attach(&app, address).await;
+        let (mut second, second_events) = LoopbackWorker::attach(&app, address).await;
         let Command::Infer { id, tail, .. } = second.receive().await else {
             panic!("expected resume");
         };
@@ -2172,8 +2172,9 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         while app.demand.load(Ordering::Acquire) > 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
+        (second, second_events)
     };
-    let ((), result) = tokio::time::timeout(Duration::from_secs(35), async {
+    let ((mut second, _events), result) = tokio::time::timeout(Duration::from_secs(35), async {
         tokio::join!(fixture, child.wait_with_output())
     })
     .await
@@ -2185,6 +2186,74 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         String::from_utf8_lossy(&result.stderr)
     );
     assert!(String::from_utf8_lossy(&result.stdout).contains("Inferic recovery works."));
+
+    let mut resumed = codex_command(&dir, address).await;
+    resumed
+        .arg("-c")
+        .arg(format!("developer_instructions=\"{GUIDE}\""))
+        .args(["resume", "--last", "Continue the original fixture task."]);
+    let resumed = resumed.spawn().unwrap();
+    let fixture = async {
+        let Command::Infer {
+            id,
+            request: Some(request),
+            ..
+        } = second.receive().await
+        else {
+            panic!("expected a new request with the resumed session's history");
+        };
+        assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
+        let input = request["input"].as_array().unwrap();
+        assert!(!input.iter().any(|item| item["role"] == "developer"));
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["output"].to_string().contains("inferic-tool-verified"))
+        );
+        assert!(
+            input
+                .last()
+                .unwrap()
+                .to_string()
+                .contains("Continue the original fixture task.")
+        );
+        let item = json!({"type":"message","id":"resumed","role":"assistant","status":"completed",
+            "content":[{"type":"output_text","text":"Inferic resume works.","annotations":[]}]});
+        second.frame(id, Some(chunk(vec![4], "Inferic resume works.")), vec![
+            json!({"type":"response.created","response":{"id":"fixture","created_at":44}}),
+            json!({"type":"response.output_item.added","output_index":0,"item":{
+                "type":"message","id":"resumed","role":"assistant","status":"in_progress","content":[]}}),
+            text_delta("Inferic resume works.")
+        ]).await;
+        second
+            .frame(
+                id,
+                None,
+                vec![
+                    json!({"type":"response.output_item.done","output_index":0,"item":item}),
+                    json!({"type":"response.completed","response":{"id":"fixture","output":[item],
+                "usage":{"input_tokens":20,"output_tokens":1,"total_tokens":21}}}),
+                ],
+            )
+            .await;
+    };
+    let result = tokio::time::timeout(Duration::from_secs(15), async {
+        let result = resumed.wait_with_output();
+        tokio::pin!(result);
+        tokio::select! {
+            result = &mut result => result.unwrap(),
+            () = fixture => result.await.unwrap(),
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        result.status.success(),
+        "Codex resume stderr: {}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(String::from_utf8_lossy(&result.stdout).contains("Inferic resume works."));
     server.abort();
 }
 

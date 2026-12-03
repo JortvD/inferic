@@ -45,7 +45,7 @@ impl SessionCache {
         }
         let platform = engine::gpu_platform().await?;
         let identity = serde_json::json!([
-            "session-cache-v1",
+            "session-cache-v2",
             config.image,
             config.revision,
             platform,
@@ -203,7 +203,7 @@ impl SessionCache {
             }
             Ok(_) => phase
                 .skipped(
-                    "No recent session had both cache groups available within the export budget."
+                    "No recent session had every cache group available within the export budget."
                         .into(),
                 )
                 .await,
@@ -333,10 +333,13 @@ impl SessionCache {
                 _ = tokio::time::sleep_until(deadline) => break,
             }
         }
-        Ok(uploads
-            .into_iter()
-            .filter_map(SnapshotUpload::finish)
-            .collect())
+        let mut snapshots = Vec::new();
+        for upload in uploads {
+            if let Some(snapshot) = upload.finish(&blocks).await {
+                snapshots.push(snapshot);
+            }
+        }
+        Ok(snapshots)
     }
 }
 
@@ -370,21 +373,19 @@ struct SnapshotUpload {
 }
 
 impl SnapshotUpload {
-    fn finish(mut self) -> Option<SessionSnapshot> {
-        self.snapshot.gpu.files = self
-            .files
-            .into_values()
-            .filter(|files| {
-                files
-                    .iter()
-                    .map(|(group, _)| group)
-                    .collect::<HashSet<_>>()
-                    .len()
-                    >= 2
-            })
-            .flatten()
-            .map(|(_, file)| file)
-            .collect();
+    async fn finish(mut self, blocks: &Path) -> Option<SessionSnapshot> {
+        for (layout, files) in self.files {
+            let Some(required) = gpu_checkpoint::layout_group_count(blocks, &layout).await else {
+                continue;
+            };
+            let groups: HashSet<_> = files.iter().map(|(group, _)| *group).collect();
+            if (0..required).all(|group| groups.contains(&group)) {
+                self.snapshot
+                    .gpu
+                    .files
+                    .extend(files.into_iter().map(|(_, file)| file));
+            }
+        }
         (!self.snapshot.gpu.files.is_empty()).then_some(self.snapshot)
     }
 }
@@ -403,4 +404,56 @@ fn now() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inferic_protocol::CheckpointObject;
+
+    #[tokio::test]
+    async fn snapshot_requires_every_group_in_the_layout() {
+        let root = std::env::temp_dir().join(format!("inferic-session-{}", Uuid::new_v4()));
+        fs::create_dir_all(root.join("layout")).await.unwrap();
+        fs::write(
+            root.join("layout/config.json"),
+            r#"{"kv_cache_groups":[{},{},{},{}]}"#,
+        )
+        .await
+        .unwrap();
+        let upload = |count| SnapshotUpload {
+            snapshot: SessionSnapshot {
+                id: Uuid::new_v4(),
+                session: String::new(),
+                compatibility: String::new(),
+                expires: 0,
+                gpu: GpuCheckpoint {
+                    worker: Uuid::new_v4(),
+                    files: Vec::new(),
+                },
+            },
+            paths: VecDeque::new(),
+            files: HashMap::from([(
+                "layout".to_owned(),
+                (0..count)
+                    .map(|group| {
+                        (
+                            group,
+                            GpuFile {
+                                path: format!("layout_r0/abc/de_g{group}/fixture.bin"),
+                                object: CheckpointObject {
+                                    key: String::new(),
+                                    bytes: 55_705_600,
+                                    sha256: String::new(),
+                                },
+                            },
+                        )
+                    })
+                    .collect(),
+            )]),
+        };
+        assert!(upload(3).finish(&root).await.is_none());
+        assert_eq!(upload(4).finish(&root).await.unwrap().gpu.files.len(), 4);
+        fs::remove_dir_all(root).await.unwrap();
+    }
 }

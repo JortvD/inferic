@@ -367,18 +367,24 @@ pub async fn export(
         reports,
         "gpu_export/manifest",
         "Assemble checkpoint manifest",
-        Some("Select uploaded blocks from layouts that contain both cache groups.".into()),
+        Some("Select uploaded blocks from layouts that cover every cache group.".into()),
         None,
     )
     .await;
+    let mut complete_layouts = HashSet::new();
+    for (layout, groups) in layouts {
+        if let Some(required) = layout_group_count(&blocks, &layout).await
+            && (0..required).all(|group| groups.contains(&group))
+        {
+            complete_layouts.insert(layout);
+        }
+    }
     files.retain(|file| {
-        cache_layout(&file.path)
-            .and_then(|layout| layouts.get(layout))
-            .is_some_and(|groups| groups.len() >= REQUIRED_GROUPS)
+        cache_layout(&file.path).is_some_and(|layout| complete_layouts.contains(layout))
     });
     if files.is_empty() {
         manifest
-            .skipped("No uploaded cache layout contained both cache groups.".into())
+            .skipped("No uploaded cache layout covered every cache group.".into())
             .await;
     } else {
         let bytes = files.iter().map(|file| file.object.bytes as u64).sum();
@@ -570,6 +576,15 @@ fn cache_layout(path: &str) -> Option<&str> {
     Some(layout)
 }
 
+pub(super) async fn layout_group_count(blocks: &Path, layout: &str) -> Option<u32> {
+    let config = fs::read(blocks.join(layout).join("config.json"))
+        .await
+        .ok()?;
+    let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
+    let groups = u32::try_from(config["kv_cache_groups"].as_array()?.len()).ok()?;
+    (groups >= REQUIRED_GROUPS as u32).then_some(groups)
+}
+
 fn prune(root: &Path, target: u64, retained: &HashSet<String>) -> Result<()> {
     let mut blocks = Vec::new();
     let mut bytes = 0u64;
@@ -658,6 +673,15 @@ mod tests {
         let blocks = root.join("blocks/fixture_r0/abc");
         fs::create_dir_all(blocks.join("de_g0")).await.unwrap();
         fs::create_dir_all(blocks.join("de_g1")).await.unwrap();
+        fs::create_dir_all(root.join("blocks/fixture"))
+            .await
+            .unwrap();
+        fs::write(
+            root.join("blocks/fixture/config.json"),
+            r#"{"kv_cache_groups":[{},{}]}"#,
+        )
+        .await
+        .unwrap();
         fs::write(blocks.join("de_g0/stall.bin"), "stalled")
             .await
             .unwrap();

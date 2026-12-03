@@ -197,7 +197,7 @@ class InfericOffloadingConnector(OffloadingConnector):
         if idx >= len(hashes) or not state.block_ids[idx]:
             return False
         expected = make_block_hash_with_group_id(hashes[idx], group.group_idx)
-        return expected in pool.cached_block_hashes_by_block.get(state.block_ids[idx], ())
+        return pool.cached_block_hash_to_block.contain(expected, state.block_ids[idx])
 
     def reset_cache(self):
         self.recent.clear()

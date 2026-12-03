@@ -167,17 +167,22 @@ fn inference_worker(app: &Shared, worker: Uuid, headers: &HeaderMap) -> Result<(
     Ok(())
 }
 
-pub(crate) fn publish(app: &Shared, worker: Uuid, snapshots: Vec<SessionSnapshot>) -> Result<()> {
-    if !app.draining.lock().unwrap().contains_key(&worker) {
-        return Ok(());
-    }
-    publish_draining(app, worker, snapshots)
-}
-
-pub(crate) fn publish_draining(
+pub(crate) fn publish(
     app: &Shared,
     worker: Uuid,
     mut snapshots: Vec<SessionSnapshot>,
+) -> Result<()> {
+    if !app.draining.lock().unwrap().contains_key(&worker) {
+        return Ok(());
+    }
+    validate_snapshots(app.owner, worker, &mut snapshots)?;
+    app.store.save_session_snapshots(&snapshots)
+}
+
+pub(crate) fn validate_snapshots(
+    owner: Uuid,
+    worker: Uuid,
+    snapshots: &mut [SessionSnapshot],
 ) -> Result<()> {
     ensure!(
         snapshots.len() <= SESSION_CACHE_SLOTS,
@@ -186,7 +191,7 @@ pub(crate) fn publish_draining(
     let mut total = 0u64;
     let mut sessions = HashSet::new();
     let expires = now() + SESSION_CACHE_SECONDS;
-    for snapshot in &mut snapshots {
+    for snapshot in snapshots {
         ensure!(
             snapshot.gpu.worker == worker
                 && snapshot.id != worker
@@ -207,8 +212,8 @@ pub(crate) fn publish_draining(
                     && valid_digest(&object.sha256)
                     && object.key
                         == format!(
-                            "checkpoints/{}/{}/{worker}/{}",
-                            app.owner, snapshot.id, object.sha256
+                            "checkpoints/{owner}/{}/{worker}/{}",
+                            snapshot.id, object.sha256
                         )
                     && (1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes),
                 "invalid session snapshot block"
@@ -239,7 +244,7 @@ pub(crate) fn publish_draining(
         total <= SESSION_CACHE_BYTES,
         "session snapshots exceed the storage limit"
     );
-    app.store.save_session_snapshots(&snapshots)
+    Ok(())
 }
 
 #[cfg(test)]

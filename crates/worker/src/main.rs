@@ -18,8 +18,8 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
     CONTEXT_LENGTH_EXCEEDED, CheckpointBatch, CheckpointObject, Chunk, Command, EngineError, Frame,
-    GpuCheckpoint, GuestExit, Handoff, HandoffRegistration, HandoffSettings, InferenceApi,
-    PendingFrame, Report, SessionSnapshot, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+    GpuCheckpoint, GuestExit, Handoff, HandoffRegistration, InferenceApi, PendingFrame, Report,
+    SessionSnapshot, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
@@ -219,6 +219,7 @@ async fn service(
     serving.send_replace(true);
     let mut tasks = Requests::default();
     let mut outgoing = None;
+    let (drain_window, export_window) = config.handoff.export_window();
     let mut save_sessions = false;
     let mut export_task: Option<JoinHandle<(Option<GpuCheckpoint>, Vec<SessionSnapshot>)>> = None;
     let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
@@ -319,7 +320,7 @@ async fn service(
             _ = async {
                 if let Some(noticed) = outgoing {
                     if !tasks.0.is_empty() {
-                        tokio::time::sleep_until(noticed + Duration::from_secs(config.handoff.drain_seconds.min(HandoffSettings::EXPORT_CUTOFF_SECONDS)))
+                        tokio::time::sleep_until(noticed + drain_window)
                             .await;
                     }
                 } else {
@@ -342,8 +343,8 @@ async fn service(
                     return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff, sessions: Vec::new() }).await;
                 }
                 let inference = inference.clone();
-                let deadline = (Instant::now() + Duration::from_secs(config.handoff.export_seconds))
-                    .min(outgoing.unwrap() + Duration::from_secs((config.handoff.drain_seconds + config.handoff.export_seconds).min(HandoffSettings::EXPORT_CUTOFF_SECONDS)));
+                let deadline = (Instant::now() + export_window)
+                    .min(outgoing.unwrap() + drain_window + export_window);
                 let concurrency = config.handoff.upload_concurrency;
                 export_task = Some(tokio::spawn(async move {
                     let session_slots = if active { (concurrency / 4).max(1) } else { concurrency };
@@ -395,10 +396,18 @@ async fn service(
                     &mut notice,
                 )
                 .await?;
-                outgoing = *notice.borrow_and_update();
-                if outgoing.is_some() {
-                    reports.send(Report::Handoff { gpu: None }).await?;
-                    return Ok(());
+                let shutdown = *notice.borrow_and_update();
+                if let Some(noticed) = shutdown {
+                    return control::publish_handoff(
+                        config,
+                        reports,
+                        noticed,
+                        HandoffRegistration {
+                            handoff: Handoff::NoActiveRequests,
+                            sessions: Vec::new(),
+                        },
+                    )
+                    .await;
                 }
                 serving.send_replace(true);
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));

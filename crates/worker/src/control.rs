@@ -2,8 +2,8 @@ use super::Config;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
 use inferic_protocol::{
-    Command, Handoff, HandoffRegistration, HandoffSettings, Report, WORKER_COMMAND_LIMIT,
-    WorkerMode,
+    Command, HANDOFF_SESSION_ERROR_HEADER, Handoff, HandoffRegistration, HandoffSettings, Report,
+    WORKER_COMMAND_LIMIT, WorkerMode,
     control::{ACTIVE_GRACE_SECS, Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use std::{
@@ -70,7 +70,8 @@ async fn run_until_termination(
     let mut applied_commands = 0;
     let mut reports = Outbox::default();
     let mut artifacts_sent = false;
-    let mut preempted = false;
+    let mut terminated_at = None;
+    let mut preemption_sent = false;
     let mut reconnect = false;
     let mut deadline = Instant::now()
         + if inference {
@@ -97,7 +98,16 @@ async fn run_until_termination(
                         queue_report(&mut reports, report)?;
                     }
                 }
-                _ = &mut termination => return Ok(()),
+                _ = &mut termination, if terminated_at.is_none() => {
+                    if !inference || !reconnect {
+                        return Ok(());
+                    }
+                    let received = Instant::now();
+                    terminated_at = Some(received);
+                    if ready.is_some() || assigned {
+                        begin_drain(notice, draining, received);
+                    }
+                }
             }
         };
         tracing::info!(reconnect, "worker control connection established");
@@ -109,35 +119,52 @@ async fn run_until_termination(
             for message in reports.replay() {
                 send_control(&mut connected, Message::Text(message.into())).await?;
             }
-            for update in &phases {
-                send_report(&mut connected, &Report::WorkerPhase { update: update.clone() }).await?;
+            if let Some(received) = terminated_at
+                && !preemption_sent
+            {
+                let serving = ready.is_some() || assigned;
+                if serving {
+                    begin_drain(notice, draining, received);
+                }
+                announce_preemption(&mut connected, serving).await?;
+                preemption_sent = true;
+                if !serving {
+                    return Ok(());
+                }
             }
-            if let Some(sample) = resources {
-                send_report(&mut connected, &Report::Resources { sample }).await?;
-            }
-            if benchmark_available {
-                send_report(&mut connected, &Report::BenchmarkAvailable).await?;
-            }
-            if let Some(context) = ready {
-                send_report(&mut connected, &Report::Ready { context }).await?;
+            if terminated_at.is_none() {
+                for update in &phases {
+                    send_report(&mut connected, &Report::WorkerPhase { update: update.clone() }).await?;
+                }
+                if let Some(sample) = resources {
+                    send_report(&mut connected, &Report::Resources { sample }).await?;
+                }
+                if benchmark_available {
+                    send_report(&mut connected, &Report::BenchmarkAvailable).await?;
+                }
+                if let Some(context) = ready {
+                    send_report(&mut connected, &Report::Ready { context }).await?;
+                }
             }
             let mut ping = tokio::time::interval(Duration::from_secs(15));
             let mut last_read = Instant::now();
             loop {
                 tokio::select! {
-                    _ = &mut termination, if !preempted => {
+                    _ = &mut termination, if terminated_at.is_none() => {
                         if !inference {
                             return Ok(());
                         }
-                        preempted = true;
                         let received = Instant::now();
-                        send_report(&mut connected, &Report::Preempting).await?;
-                        if ready.is_none() && !assigned {
-                            send_report(&mut connected, &Report::Handoff { gpu: None }).await?;
+                        terminated_at = Some(received);
+                        let serving = ready.is_some() || assigned;
+                        if serving {
+                            begin_drain(notice, draining, received);
+                        }
+                        announce_preemption(&mut connected, serving).await?;
+                        preemption_sent = true;
+                        if !serving {
                             return Ok(());
                         }
-                        draining.store(true, Ordering::Release);
-                        let _ = notice.send(Some(received));
                     }
                     _ = ping.tick() => {
                         ensure!(last_read.elapsed() < Duration::from_secs(35), "worker controller stopped responding");
@@ -187,6 +214,9 @@ async fn run_until_termination(
                     }
                     report = outgoing.recv() => {
                         let Some(report) = report else { return Ok(()) };
+                        if terminated_at.is_some() && matches!(report, Report::Ready { .. }) {
+                            continue;
+                        }
                         let stop = matches!(report, Report::Handoff { .. } | Report::Failed { id: None, .. });
                         if inference
                             && (!assigned || matches!(report, Report::EngineRecovering | Report::Ready { .. } | Report::BenchmarkAvailable))
@@ -209,7 +239,8 @@ async fn run_until_termination(
         match session {
             Err(error)
                 if inference
-                    && !draining.load(Ordering::Acquire)
+                    && (!draining.load(Ordering::Acquire)
+                        || (terminated_at.is_some() && !preemption_sent))
                     && !error.is::<ReplayExhausted>() =>
             {
                 tracing::warn!(%error, assigned, "worker control connection lost");
@@ -226,11 +257,30 @@ async fn run_until_termination(
     }
 }
 
+fn begin_drain(notice: &watch::Sender<Option<Instant>>, draining: &AtomicBool, received: Instant) {
+    draining.store(true, Ordering::Release);
+    notice.send_if_modified(|current| {
+        if current.is_some() {
+            return false;
+        }
+        *current = Some(received);
+        true
+    });
+}
+
+async fn announce_preemption(socket: &mut ControlSocket, serving: bool) -> Result<()> {
+    send_report(socket, &Report::Preempting).await?;
+    if !serving {
+        send_report(socket, &Report::Handoff { gpu: None }).await?;
+    }
+    Ok(())
+}
+
 pub(super) async fn publish_handoff(
     config: &Config,
     reports: &mpsc::Sender<Report>,
     noticed: Instant,
-    registration: HandoffRegistration,
+    mut registration: HandoffRegistration,
 ) -> Result<()> {
     let client = super::client(false)?;
     let url = format!("{}/worker/{}/handoff", config.origin, config.id);
@@ -260,6 +310,23 @@ pub(super) async fn publish_handoff(
                 };
                 timeout_at(deadline, reports.send(Report::Handoff { gpu })).await??;
                 return Ok(());
+            }
+            Ok(Ok(response))
+                if !registration.sessions.is_empty()
+                    && response
+                        .headers()
+                        .contains_key(HANDOFF_SESSION_ERROR_HEADER)
+                    && (response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+                        || (response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                            && deadline.saturating_duration_since(Instant::now())
+                                <= Duration::from_secs(3))) =>
+            {
+                tracing::warn!(
+                    status = %response.status(),
+                    "session checkpoints were not registered; submitting the active handoff alone"
+                );
+                registration.sessions.clear();
+                continue;
             }
             Ok(Ok(response))
                 if !response.status().is_server_error()
@@ -451,6 +518,83 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn handoff_only_drops_sessions_after_an_explicit_failure() {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+        async fn read_registration(
+            listener: &TcpListener,
+        ) -> (tokio::net::TcpStream, HandoffRegistration) {
+            let (socket, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut length = None;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                assert!(reader.read_line(&mut line).await.unwrap() > 0);
+                if line == "\r\n" {
+                    break;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = Some(value.trim().parse::<usize>().unwrap());
+                }
+            }
+            let mut body = vec![0; length.unwrap()];
+            reader.read_exact(&mut body).await.unwrap();
+            (reader.into_inner(), serde_json::from_slice(&body).unwrap())
+        }
+
+        for (error, explicit, expect_sessions) in [
+            ("422 Unprocessable Entity", true, false),
+            ("503 Service Unavailable", true, false),
+            ("503 Service Unavailable", false, true),
+        ] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let mut config = config(&listener);
+                config.origin = format!("http://{}", listener.local_addr().unwrap());
+                let (reports, _) = mpsc::channel(16);
+                let gpu = inferic_protocol::GpuCheckpoint {
+                    worker: config.id,
+                    files: Vec::new(),
+                };
+                let registration = HandoffRegistration {
+                    handoff: Handoff::Checkpoint { gpu: gpu.clone() },
+                    sessions: vec![inferic_protocol::SessionSnapshot {
+                        id: uuid::Uuid::new_v4(),
+                        session: "fixture".into(),
+                        compatibility: "fixture".into(),
+                        expires: 0,
+                        gpu,
+                    }],
+                };
+                let noticed = Instant::now()
+                    - Duration::from_secs(HandoffSettings::GATEWAY_TIMEOUT_SECONDS - 2);
+                let publish = publish_handoff(&config, &reports, noticed, registration);
+                let server = async {
+                    let (mut socket, initial) = read_registration(&listener).await;
+                    assert_eq!(initial.sessions.len(), 1);
+                    let header = if explicit {
+                        format!("{HANDOFF_SESSION_ERROR_HEADER}: 1\r\n")
+                    } else {
+                        String::new()
+                    };
+                    socket.write_all(format!(
+                        "HTTP/1.1 {error}\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
+                    ).as_bytes()).await.unwrap();
+                    let (mut socket, retry) = read_registration(&listener).await;
+                    assert_eq!(!retry.sessions.is_empty(), expect_sessions);
+                    assert!(matches!(retry.handoff, Handoff::Checkpoint { gpu } if gpu.worker == config.id));
+                    socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
+                        .await.unwrap();
+                };
+                let (result, ()) = tokio::join!(publish, server);
+                result.unwrap();
+            }).await.unwrap();
+        }
+    }
+
     fn phase(status: PhaseStatus) -> Report {
         Report::WorkerPhase {
             update: WorkerPhase {
@@ -513,6 +657,54 @@ mod tests {
                 receive(&mut socket).await,
                 Report::Handoff { gpu: None }
             ));
+            transport.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn shutdown_during_control_reconnect_drains_and_announces_after_reattaching() {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = config(&listener);
+            let (signal, termination) = oneshot::channel();
+            let (reports, mut outgoing) = mpsc::channel(16);
+            let (commands, _incoming) = mpsc::channel(16);
+            let (notice, mut shutdown) = watch::channel(None);
+            let (attached, mut attachment) = watch::channel(false);
+            let transport = tokio::spawn(async move {
+                run_until_termination(
+                    &config,
+                    &commands,
+                    &mut outgoing,
+                    &notice,
+                    &attached,
+                    &AtomicBool::new(false),
+                    async { termination.await.unwrap() },
+                )
+                .await
+            });
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            reports
+                .send(Report::Ready { context: 65536 })
+                .await
+                .unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::Ready { .. }));
+            socket.close(None).await.unwrap();
+            attachment.wait_for(|attached| !*attached).await.unwrap();
+            signal.send(()).unwrap();
+            let received = *shutdown.wait_for(Option::is_some).await.unwrap();
+
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::Preempting));
+            assert_eq!(*shutdown.borrow(), received);
+            drop(reports);
             transport.await.unwrap().unwrap();
         })
         .await

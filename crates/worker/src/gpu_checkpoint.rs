@@ -418,7 +418,11 @@ pub async fn export(
     reads.sample(&mut progress);
     let mut complete_layouts = HashSet::new();
     for (layout, groups) in &staged_layouts {
-        if let Some(required) = layout_group_count(&blocks, layout).await {
+        let required = match group_counts.get(layout) {
+            Some(&required) => Some(required),
+            None => layout_group_count(&blocks, layout).await,
+        };
+        if let Some(required) = required {
             progress.staged_groups.observe(groups, required);
             if let Some(uploaded) = layouts.get(layout) {
                 progress.uploaded_groups.observe(uploaded, required);

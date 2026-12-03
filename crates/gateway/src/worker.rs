@@ -17,8 +17,9 @@ use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
     CheckpointAccess, CheckpointBatch, CheckpointObject, Command, EngineError,
-    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GuestExit, Handoff, HandoffRegistration, PendingFrame,
-    PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind, WorkerPhase,
+    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GuestExit, HANDOFF_SESSION_ERROR_HEADER, Handoff,
+    HandoffRegistration, PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind,
+    WorkerPhase,
     control::{Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
@@ -102,6 +103,7 @@ pub(crate) struct ControlSession {
     outbox: Mutex<Outbox>,
     reports_applied: watch::Sender<u64>,
     pub(crate) handoff_deadline: Mutex<Option<tokio::time::Instant>>,
+    handoff_registration: tokio::sync::Mutex<()>,
 }
 
 impl ControlSession {
@@ -114,6 +116,7 @@ impl ControlSession {
             outbox: Mutex::default(),
             reports_applied: watch::channel(0).0,
             handoff_deadline: Mutex::default(),
+            handoff_registration: tokio::sync::Mutex::default(),
         }
     }
 
@@ -424,47 +427,54 @@ pub(crate) async fn handoff(
     Path(id): Path<Uuid>,
     headers: HeaderMap,
     Json(registration): Json<HandoffRegistration>,
-) -> Result<StatusCode, ApiError> {
+) -> Result<Response, ApiError> {
     let digest = Sha256::digest(
         serde_json::to_vec(&registration).map_err(|error| crate::http::internal(error.into()))?,
     )
     .into();
-    let mut receipts = app.handoff_receipts.lock().unwrap();
-    if let Some(receipt) = receipts.get(&id) {
-        if !auth(&headers, &receipt.token) || receipt.expires <= tokio::time::Instant::now() {
-            return Err(api_error(
-                StatusCode::UNAUTHORIZED,
-                "invalid worker credentials",
-            ));
-        }
-        return if receipt.digest == digest {
-            Ok(StatusCode::NO_CONTENT)
-        } else {
-            Err(api_error(
-                StatusCode::CONFLICT,
-                "handoff already registered",
-            ))
-        };
+    if let Some(receipt) = handoff_receipt(&app, id, &headers, digest) {
+        return receipt.map(IntoResponse::into_response);
     }
-    if authorize_worker(&app, id, &headers)? {
+    let draining = app.draining.lock().unwrap().get(&id).map(|slot| {
+        (
+            slot.record.staging,
+            slot.token.clone(),
+            slot.control.clone(),
+            slot.reports.clone(),
+        )
+    });
+    let Some((staging, token, control, reports)) = draining else {
+        // The first successful registration can release the draining slot
+        // while a retransmission is looking it up.
+        if let Some(receipt) = handoff_receipt(&app, id, &headers, digest) {
+            return receipt.map(IntoResponse::into_response);
+        }
+        authorize_worker(&app, id, &headers)?;
+        return Err(api_error(StatusCode::CONFLICT, "worker is not draining"));
+    };
+    if !auth(&headers, &token) {
+        return Err(api_error(
+            StatusCode::UNAUTHORIZED,
+            "invalid worker credentials",
+        ));
+    }
+    if staging {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "inference worker required",
         ));
     }
-    let draining = app.draining.lock().unwrap();
-    let slot = draining
-        .get(&id)
-        .filter(|slot| auth(&headers, &slot.token))
-        .ok_or_else(|| api_error(StatusCode::CONFLICT, "worker is not draining"))?;
-    let control = slot
-        .control
-        .as_ref()
-        .ok_or_else(|| api_error(StatusCode::CONFLICT, "worker has no control session"))?;
-    let expires = (*control.handoff_deadline.lock().unwrap())
-        .filter(|deadline| *deadline > tokio::time::Instant::now())
-        .ok_or_else(|| api_error(StatusCode::CONFLICT, "worker handoff window is closed"))?;
-    let HandoffRegistration { handoff, sessions } = registration;
+    let control =
+        control.ok_or_else(|| api_error(StatusCode::CONFLICT, "worker has no control session"))?;
+    let _registration = control.handoff_registration.lock().await;
+    if let Some(receipt) = handoff_receipt(&app, id, &headers, digest) {
+        return receipt.map(IntoResponse::into_response);
+    }
+    handoff_deadline(&control)?;
+    let HandoffRegistration {
+        handoff,
+        mut sessions,
+    } = registration;
     if matches!(handoff, Handoff::NoActiveRequests)
         && app
             .checkpoint_keys
@@ -478,27 +488,149 @@ pub(crate) async fn handoff(
             "worker requests are still finishing",
         ));
     }
-    let outcome = register_handoff(&app, &control.worker, handoff)?;
-    if !sessions.is_empty()
-        && let Err(error) = crate::session_cache::publish_draining(&app, id, sessions)
-    {
-        tracing::warn!(worker = %id, %error, "could not publish session checkpoints");
+    if !sessions.is_empty() {
+        // Validate the active checkpoint before persisting any optional sessions.
+        if let Handoff::Checkpoint { gpu } = &handoff {
+            validate_handoff_checkpoint(&app.checkpoint_keys.lock().unwrap(), app.owner, id, gpu)?;
+        }
+        let storage = app.clone();
+        let registration_error =
+            tokio::task::spawn_blocking(move || save_handoff_sessions(&storage, id, &mut sessions))
+                .await
+                .map_err(|error| crate::http::internal(error.into()))?;
+        if let Some((status, detail)) = registration_error {
+            // Leave the worker draining and the registration retryable.
+            return Ok((
+                status,
+                [(HANDOFF_SESSION_ERROR_HEADER, "1")],
+                api_error(status, detail).1,
+            )
+                .into_response());
+        }
     }
-    receipts.insert(
+    let expires = handoff_deadline(&control)?;
+    let outcome = register_handoff(&app, &control.worker, handoff)?;
+    app.handoff_receipts.lock().unwrap().insert(
         id,
         HandoffReceipt {
-            token: slot.token.clone(),
+            token,
             digest,
             expires,
         },
     );
-    let _ = slot.reports.0.send(SlotEvent::Handoff(outcome));
+    let _ = reports.0.send(SlotEvent::Handoff(outcome));
     let app = app.clone();
     tokio::spawn(async move {
         tokio::time::sleep_until(expires).await;
         app.handoff_receipts.lock().unwrap().remove(&id);
     });
-    Ok(StatusCode::NO_CONTENT)
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+fn handoff_receipt(
+    app: &App,
+    id: Uuid,
+    headers: &HeaderMap,
+    digest: [u8; 32],
+) -> Option<Result<StatusCode, ApiError>> {
+    let receipts = app.handoff_receipts.lock().unwrap();
+    let receipt = receipts.get(&id)?;
+    Some(
+        if !auth(headers, &receipt.token) || receipt.expires <= tokio::time::Instant::now() {
+            Err(api_error(
+                StatusCode::UNAUTHORIZED,
+                "invalid worker credentials",
+            ))
+        } else if receipt.digest == digest {
+            Ok(StatusCode::NO_CONTENT)
+        } else {
+            Err(api_error(
+                StatusCode::CONFLICT,
+                "handoff already registered",
+            ))
+        },
+    )
+}
+
+fn handoff_deadline(control: &ControlSession) -> Result<tokio::time::Instant, ApiError> {
+    (*control.handoff_deadline.lock().unwrap())
+        .filter(|deadline| *deadline > tokio::time::Instant::now())
+        .ok_or_else(|| api_error(StatusCode::CONFLICT, "worker handoff window is closed"))
+}
+
+fn save_handoff_sessions(
+    app: &Shared,
+    id: Uuid,
+    sessions: &mut [inferic_protocol::SessionSnapshot],
+) -> Option<(StatusCode, &'static str)> {
+    let began = std::time::Instant::now();
+    let error =
+        if let Err(error) = crate::session_cache::validate_snapshots(app.owner, id, sessions) {
+            tracing::warn!(worker = %id, %error, "invalid session checkpoint manifest");
+            Some((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Invalid session checkpoint manifest.",
+            ))
+        } else if let Err(error) = app.store.save_session_snapshots(sessions) {
+            tracing::warn!(worker = %id, %error, "could not publish session checkpoints");
+            Some((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Session checkpoint storage is unavailable.",
+            ))
+        } else {
+            None
+        };
+    let (status, detail) = match error {
+        Some((_, detail)) => (PhaseStatus::Failed, detail.into()),
+        None => (
+            PhaseStatus::Done,
+            format!(
+                "Registered {} completed session checkpoints.",
+                sessions.len()
+            ),
+        ),
+    };
+    record_spot(app.store.worker_phase(
+        id,
+        WorkerPhase {
+            key: "session_kv_register".into(),
+            title: "Register completed session checkpoints".into(),
+            status,
+            elapsed_ms: began.elapsed().as_millis() as u64,
+            measured_start_ms: None,
+            detail: Some(detail),
+            transfer: None,
+        },
+    ));
+    error
+}
+
+fn validate_handoff_checkpoint(
+    registry: &HashMap<Uuid, CheckpointAccessState>,
+    owner: Uuid,
+    id: Uuid,
+    gpu: &GpuCheckpoint,
+) -> Result<(), ApiError> {
+    let valid = registry.get(&id).is_some_and(|state| {
+        gpu.worker == id
+            && !gpu.files.is_empty()
+            && gpu.files.iter().all(|file| {
+                let object = &file.object;
+                artifacts::valid_path(&file.path)
+                    && artifacts::valid_digest(&object.sha256)
+                    && (1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes)
+                    && object.key == format!("checkpoints/{owner}/{id}/{id}/{}", object.sha256)
+                    && state.keys.contains(&object.key)
+            })
+    });
+    if valid {
+        Ok(())
+    } else {
+        Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid GPU checkpoint manifest",
+        ))
+    }
 }
 
 fn register_handoff(
@@ -513,25 +645,7 @@ fn register_handoff(
         Handoff::NoUsableCheckpoint => (HandoffOutcome::NoUsableCheckpoint, 0),
         Handoff::Checkpoint { gpu } => {
             let mut registry = app.checkpoint_keys.lock().unwrap();
-            let valid = registry.get(&id).is_some_and(|state| {
-                gpu.worker == id
-                    && !gpu.files.is_empty()
-                    && gpu.files.iter().all(|file| {
-                        let object = &file.object;
-                        artifacts::valid_path(&file.path)
-                            && artifacts::valid_digest(&object.sha256)
-                            && (1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes)
-                            && object.key
-                                == format!("checkpoints/{}/{id}/{id}/{}", app.owner, object.sha256)
-                            && state.keys.contains(&object.key)
-                    })
-            });
-            if !valid {
-                return Err(api_error(
-                    StatusCode::BAD_REQUEST,
-                    "invalid GPU checkpoint manifest",
-                ));
-            }
+            validate_handoff_checkpoint(&registry, app.owner, id, &gpu)?;
             let attached: Vec<_> = registry
                 .iter_mut()
                 .filter_map(|(request, state)| {
@@ -575,18 +689,18 @@ fn register_handoff(
     };
     app.metrics
         .checkpoint_handoff(id, matches!(outcome, HandoffOutcome::Published));
-    record_spot(app.store.worker_phase(
-        id,
-        WorkerPhase {
-            key: "gpu_export/register".into(),
-            title: "Register checkpoint for request recovery".into(),
-            status,
-            elapsed_ms: began.elapsed().as_millis() as u64,
-            measured_start_ms: None,
-            detail: Some(detail),
-            transfer: None,
-        },
-    ));
+    let update = WorkerPhase {
+        key: "gpu_export/register".into(),
+        title: "Register checkpoint for request recovery".into(),
+        status,
+        elapsed_ms: began.elapsed().as_millis() as u64,
+        measured_start_ms: None,
+        detail: Some(detail),
+        transfer: None,
+    };
+    // Telemetry can wait for SQLite after the checkpoint has been attached.
+    let app = app.clone();
+    tokio::task::spawn_blocking(move || record_spot(app.store.worker_phase(id, update)));
     Ok(outcome)
 }
 

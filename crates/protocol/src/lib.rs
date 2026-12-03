@@ -111,6 +111,15 @@ impl HandoffSettings {
     pub const GATEWAY_TIMEOUT_SECONDS: u64 = Self::MAX_WORK_SECONDS + 3;
     pub const SERVICE_TIMEOUT_SECONDS: u64 = Self::GATEWAY_TIMEOUT_SECONDS + 1;
 
+    pub fn export_window(self) -> (std::time::Duration, std::time::Duration) {
+        let export = self.export_seconds.min(Self::EXPORT_CUTOFF_SECONDS);
+        let drain = self.drain_seconds.min(Self::EXPORT_CUTOFF_SECONDS - export);
+        (
+            std::time::Duration::from_secs(drain),
+            std::time::Duration::from_secs(export),
+        )
+    }
+
     pub fn validate(self) -> Result<(), &'static str> {
         if self.export_seconds == 0
             || self.drain_seconds.saturating_add(self.export_seconds) > Self::MAX_WORK_SECONDS
@@ -215,6 +224,8 @@ pub struct HandoffRegistration {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sessions: Vec<SessionSnapshot>,
 }
+
+pub const HANDOFF_SESSION_ERROR_HEADER: &str = "x-inferic-handoff-session-error";
 
 pub const SESSION_CACHE_PREFIX: &str = "inferic-session-";
 pub const SESSION_CACHE_SLOTS: usize = 2;
@@ -611,5 +622,32 @@ mod tests {
         let LegacyReport::Failed { message, retryable } = serde_json::from_value(current).unwrap();
         assert_eq!(message, "fixture");
         assert!(!retryable);
+    }
+}
+
+#[cfg(test)]
+mod handoff_tests {
+    use super::HandoffSettings;
+    use std::time::Duration;
+
+    #[test]
+    fn legacy_settings_keep_their_export_budget_within_the_acknowledgment_window() {
+        for (requested_drain, requested_export, drain, export) in [
+            (20, 30, 20, 30),
+            (25, 30, 20, 30),
+            (54, 1, 49, 1),
+            (0, 55, 0, 50),
+        ] {
+            let handoff = HandoffSettings {
+                drain_seconds: requested_drain,
+                export_seconds: requested_export,
+                ..HandoffSettings::default()
+            };
+            assert!(handoff.validate().is_ok());
+            assert_eq!(
+                handoff.export_window(),
+                (Duration::from_secs(drain), Duration::from_secs(export))
+            );
+        }
     }
 }

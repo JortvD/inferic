@@ -958,18 +958,67 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
                 },
             }],
         };
-        let confirmation = gateway
-            .client
-            .post(format!(
-                "http://{}/worker/{}/handoff",
-                gateway.public, old.id
-            ))
-            .bearer_auth(TOKEN)
-            .json(&registration)
-            .send()
-            .await
+        let publish = |registration: &inferic_protocol::HandoffRegistration| {
+            gateway
+                .client
+                .post(format!(
+                    "http://{}/worker/{}/handoff",
+                    gateway.public, old.id
+                ))
+                .bearer_auth(TOKEN)
+                .json(registration)
+        };
+        let mut malformed = registration.sessions[0].clone();
+        malformed.gpu.files[0].object.bytes = inferic_protocol::GPU_CACHE_BLOCK_LIMIT + 1;
+        let rejected = publish(&inferic_protocol::HandoffRegistration {
+            handoff: inferic_protocol::Handoff::NoActiveRequests,
+            sessions: vec![malformed],
+        })
+        .send()
+        .await
+        .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(
+            rejected
+                .headers()
+                .contains_key(inferic_protocol::HANDOFF_SESSION_ERROR_HEADER)
+        );
+        assert!(!app.handoff_receipts.lock().unwrap().contains_key(&old.id));
+
+        let database = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
+        database
+            .execute_batch(
+                "CREATE TRIGGER reject_snapshot BEFORE INSERT ON session_checkpoints
+             BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;",
+            )
             .unwrap();
-        assert_eq!(confirmation.status(), StatusCode::NO_CONTENT);
+        let unavailable = publish(&registration).send().await.unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            unavailable
+                .headers()
+                .contains_key(inferic_protocol::HANDOFF_SESSION_ERROR_HEADER)
+        );
+        assert!(!app.handoff_receipts.lock().unwrap().contains_key(&old.id));
+        assert!(app.draining.lock().unwrap().contains_key(&old.id));
+        assert!(
+            app.store
+                .session_snapshots(Some(&session), Uuid::new_v4(), &compatibility)
+                .unwrap()
+                .is_empty()
+        );
+
+        database
+            .execute_batch("DROP TRIGGER reject_snapshot")
+            .unwrap();
+        assert_eq!(
+            publish(&registration).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            publish(&registration).send().await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(
             old.lifecycle.await.unwrap().unwrap(),
             "Worker reached the idle timeout"

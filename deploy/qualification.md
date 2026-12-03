@@ -2,6 +2,10 @@
 
 Use the normal operator install form and the Codex profile supplied with the repository. Keep the gateway and named Cloudflare Tunnel running for the entire test. Run in a disposable checkout so Codex can make a small edit without affecting active work.
 
+## Runtime patch preflight
+
+Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `python3 deploy/check-vllm-patches.py` where Docker can run AMD64 containers and GNU patch 2.7 or later is available. The check copies the installed Python files out of the pinned image and applies the worker's patch stack with fuzz disabled. It runs without a GPU.
+
 ## Connectivity
 
 - Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. Confirm that signed-out visitors see the homepage at `/` and that a protected page such as `/requests` redirects to sign-in and returns there after login. Confirm that `/api/status` returns 200 after signing in as an admin. The public dashboard should be unavailable by default. If you enable it, repeat the homepage and sign-in checks over HTTPS.

@@ -305,6 +305,95 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    #[ignore = "requires loopback networking and the worker's tar and Python executables"]
+    async fn archive_round_trip_preserves_a_valid_cache_after_a_checksum_failure() {
+        use axum::{
+            Json, Router,
+            body::Bytes,
+            http::HeaderMap,
+            response::IntoResponse,
+            routing::{get, post},
+        };
+        use std::sync::{Arc, Mutex};
+
+        let root =
+            std::env::temp_dir().join(format!("inferic-runtime-cache-{}", uuid::Uuid::new_v4()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let object = Arc::new(Mutex::new(None::<(String, Bytes)>));
+        let put_object = object.clone();
+        let get_object = object.clone();
+        let url = format!("{base}/archive");
+        let router = Router::new()
+            .route(
+                "/sign",
+                post(move || async move { Json(serde_json::json!({"url": url})) }),
+            )
+            .route(
+                "/archive",
+                get(move || async move {
+                    if let Some((checksum, bytes)) = get_object.lock().unwrap().clone() {
+                        ([("x-amz-meta-sha256", checksum)], bytes).into_response()
+                    } else {
+                        StatusCode::NOT_FOUND.into_response()
+                    }
+                })
+                .put(move |headers: HeaderMap, bytes: Bytes| async move {
+                    let checksum = headers["x-amz-meta-sha256"].to_str().unwrap();
+                    assert_eq!(hex::encode(Sha256::digest(&bytes)), checksum);
+                    *put_object.lock().unwrap() = Some((checksum.into(), bytes));
+                    StatusCode::OK
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+        let cache = |path| RuntimeCache {
+            directory: root.join(path),
+            digest: "a".repeat(64),
+            signer: format!("{base}/sign"),
+            token: "fixture".into(),
+            client: Client::new(),
+        };
+        let publishing = cache("publishing");
+        let restored = cache("restored");
+        let work = root.join("work");
+        assert!(!restored.download(&work).await.unwrap());
+        let name = "torch_compile_cache/graph.py";
+        fs::create_dir_all(publishing.directory.join("torch_compile_cache"))
+            .await
+            .unwrap();
+        fs::write(publishing.directory.join(name), b"graph fixture")
+            .await
+            .unwrap();
+        assert!(
+            publishing
+                .upload(&root.join("output.tar.gz"))
+                .await
+                .unwrap()
+        );
+        assert!(restored.download(&work).await.unwrap());
+        assert_eq!(
+            fs::read(restored.directory.join(name)).await.unwrap(),
+            b"graph fixture"
+        );
+
+        object.lock().unwrap().as_mut().unwrap().0 = "0".repeat(64);
+        assert!(
+            restored
+                .download(&work)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("checksum mismatch")
+        );
+        assert_eq!(
+            fs::read(restored.directory.join(name)).await.unwrap(),
+            b"graph fixture"
+        );
+        server.abort();
+        fs::remove_dir_all(root).await.unwrap();
+    }
+
+    #[tokio::test]
     #[ignore = "requires the worker's tar and Python executables"]
     async fn archive_restore_rejects_non_cache_entries() {
         let root =

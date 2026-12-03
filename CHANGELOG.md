@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Accept leading plain-text developer instructions on the Responses endpoint so Codex can send project instructions with its requests.
+- Reject unsupported tool and conversation layouts before starting inference. Report nested Messages content errors by position and label context overflow in the format Claude Code recognizes.
 
 - Fix the dashboard launch command for OpenCode 2. Open the full-screen client with Inferic selected by default and a private server that can read the launch key.
 - Let Claude Code retry inline system messages using its documented fallback. Identify unsupported roles and content by their position on both Messages endpoints.

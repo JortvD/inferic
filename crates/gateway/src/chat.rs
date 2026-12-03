@@ -1,6 +1,6 @@
 use crate::{
     app::Shared,
-    http::{ApiError, api_error},
+    http::{ApiError, api_error, invalid_request},
     responses, serving,
 };
 use axum::{
@@ -173,7 +173,28 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
             message["role"] = json!("system");
         }
     }
-    merge_leading_instructions(messages);
+    if !messages.iter().any(|message| message["role"] == "user") {
+        return Err(invalid_request(
+            "messages",
+            "No user query found in messages.",
+        ));
+    }
+    let leading = messages
+        .iter()
+        .take_while(|message| message["role"] == "system")
+        .count();
+    if let Some((index, _)) = messages
+        .iter()
+        .enumerate()
+        .skip(leading)
+        .find(|(_, message)| message["role"] == "system")
+    {
+        return Err(invalid_request(
+            format!("messages.{index}.role"),
+            "System and developer instructions must precede the conversation.",
+        ));
+    }
+    merge_leading_instructions(messages, leading)?;
     if fields
         .get("tools")
         .is_some_and(|value| !value.is_null() && !function_tools(value))
@@ -271,13 +292,9 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Options, ApiError> {
     })
 }
 
-fn merge_leading_instructions(messages: &mut Vec<Value>) {
-    let leading = messages
-        .iter()
-        .take_while(|message| message["role"] == "system")
-        .count();
+fn merge_leading_instructions(messages: &mut Vec<Value>, leading: usize) -> Result<(), ApiError> {
     if leading < 2 {
-        return;
+        return Ok(());
     }
 
     // Qwen accepts one leading system message. Limit the merge to plain text
@@ -293,10 +310,14 @@ fn merge_leading_instructions(messages: &mut Vec<Value>) {
         })
         .collect::<Option<Vec<_>>>()
     else {
-        return;
+        return Err(invalid_request(
+            "messages",
+            "Use one leading system message when instructions contain names or content blocks.",
+        ));
     };
     messages[0]["content"] = json!(text.join("\n\n"));
     messages.drain(1..leading);
+    Ok(())
 }
 
 fn optional_bool(value: Option<&Value>) -> Option<bool> {

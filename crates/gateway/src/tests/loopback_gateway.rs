@@ -1,6 +1,6 @@
 use super::{
-    Command, LoopbackWorker, Report, Shared, StatusCode, TOKEN, TestDir, Uuid, Value, app, chunk,
-    codex_command, json, pending, public_router, sse_data, text_delta,
+    CONTEXT_REJECTION, Command, LoopbackWorker, Report, Shared, StatusCode, TOKEN, TestDir, Uuid,
+    Value, app, chunk, codex_command, json, pending, public_router, sse_data, text_delta,
 };
 use crate::{
     admin::dashboard_router, dashboard_auth::Auth, runtime, store::timelines::response_id,
@@ -148,6 +148,63 @@ impl Drop for LoopbackGateway {
     }
 }
 
+fn claude_command(dir: &TestDir, origin: &str) -> tokio::process::Command {
+    let mut cli = tokio::process::Command::new("claude");
+    cli.args(["--model", "inferic"])
+        .env("CLAUDE_CONFIG_DIR", dir.0.join("claude"))
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+        .env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "262144")
+        .env_remove("ANTHROPIC_API_KEY")
+        .env("ANTHROPIC_AUTH_TOKEN", TOKEN)
+        .env("ANTHROPIC_BASE_URL", origin)
+        .current_dir(&dir.0)
+        .kill_on_drop(true);
+    for alias in ["OPUS", "SONNET", "HAIKU"] {
+        cli.env(format!("ANTHROPIC_DEFAULT_{alias}_MODEL"), "inferic");
+    }
+    cli
+}
+
+#[tokio::test]
+#[ignore = "requires local Claude Code and loopback networking"]
+async fn real_claude_surfaces_context_overflow_from_a_stream() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let gateway = LoopbackGateway::start(&app).await;
+        let mut worker = gateway.start_worker(&app).await.wire;
+        let mut cli = claude_command(&dir, &format!("http://{}", gateway.public));
+        cli.args(["-p", "Reply with OK."]);
+        let reply = async {
+            loop {
+                if let Command::Infer { id, .. } = worker.receive().await {
+                    worker
+                        .send(Report::Failed {
+                            id: Some(id),
+                            message: CONTEXT_REJECTION.into(),
+                            retryable: false,
+                            checkpoint: false,
+                        })
+                        .await;
+                }
+            }
+        };
+        let result = tokio::select! {
+            result = cli.output() => result.unwrap(),
+            _ = reply => unreachable!(),
+        };
+        assert!(!result.status.success());
+        let output = [result.stdout, result.stderr].concat();
+        let output = String::from_utf8_lossy(&output);
+        assert!(
+            output.to_ascii_lowercase().contains("prompt is too long"),
+            "{output}"
+        );
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 #[ignore = "requires the local Claude Code and OpenCode executables and loopback networking"]
 async fn real_claude_and_opencode_complete_tool_round_trips() {
@@ -163,17 +220,8 @@ async fn real_claude_and_opencode_complete_tool_round_trips() {
             tokio::fs::write(&path, VALUE).await.unwrap();
             let origin = format!("http://{}", gateway.public);
             let mut cli = if api == InferenceApi::Messages {
-                let mut cli = tokio::process::Command::new("claude");
-                cli.args(["--model", "inferic", "--allowedTools", "Read", "-p"])
-                    .env("CLAUDE_CONFIG_DIR", dir.0.join("claude"))
-                    .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
-                    .env("CLAUDE_CODE_MAX_CONTEXT_TOKENS", "262144")
-                    .env_remove("ANTHROPIC_API_KEY")
-                    .env("ANTHROPIC_AUTH_TOKEN", TOKEN)
-                    .env("ANTHROPIC_BASE_URL", &origin);
-                for alias in ["OPUS", "SONNET", "HAIKU"] {
-                    cli.env(format!("ANTHROPIC_DEFAULT_{alias}_MODEL"), "inferic");
-                }
+                let mut cli = claude_command(&dir, &origin);
+                cli.args(["--allowedTools", "Read", "-p"]);
                 cli
             } else {
                 let mut cli = tokio::process::Command::new("opencode");

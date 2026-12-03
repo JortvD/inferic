@@ -44,11 +44,8 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
         }
         let content = &message["content"];
         if let Some(blocks) = content.as_array() {
-            if let Some(block) = blocks.iter().position(|block| !supported_block(block)) {
-                return Err(api_error(
-                    StatusCode::BAD_REQUEST,
-                    format!("messages.{index}.content.{block}: unsupported Messages content block"),
-                ));
+            for (block_index, block) in blocks.iter().enumerate() {
+                validate_block(block, &format!("messages.{index}.content.{block_index}"))?;
             }
         } else if !content.is_string() {
             return Err(api_error(
@@ -56,6 +53,9 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
                 format!("messages.{index}.content: expected text or an array of content blocks"),
             ));
         }
+    }
+    if !messages.iter().any(|message| message["role"] == "user") {
+        return Err(bad("messages: No user query found in messages."));
     }
     if request.get("system").is_some_and(|system| {
         !system.is_null()
@@ -67,6 +67,23 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
             })
     }) {
         return Err(bad("system must contain text"));
+    }
+    if let Some(tools) = request["tools"].as_array() {
+        for (index, tool) in tools.iter().enumerate() {
+            if tool["type"].is_null() || tool["type"] == "custom" {
+                continue;
+            }
+            let detail = match safe_tag(&tool["type"]) {
+                Some(tag) => format!(
+                    "Input tag '{tag}' is not supported. Use a client tool with an input_schema."
+                ),
+                None => "expected a client tool with an input_schema".to_owned(),
+            };
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                format!("tools.{index}.type: {detail}"),
+            ));
+        }
     }
     let fields = request
         .as_object_mut()
@@ -112,25 +129,61 @@ pub(crate) fn prepare(request: &mut Value, count: bool) -> Result<bool, ApiError
     Ok(stream)
 }
 
-fn supported_block(block: &Value) -> bool {
+fn validate_block(block: &Value, path: &str) -> Result<(), ApiError> {
+    let invalid = |detail: &str| api_error(StatusCode::BAD_REQUEST, format!("{path}: {detail}"));
+    let kind = block["type"].as_str();
+    match kind {
+        Some("text" | "image") if text_or_image(block) => Ok(()),
+        Some("text") => Err(invalid("text must be a string")),
+        Some("image") => Err(invalid(
+            "image must contain inline base64 PNG, JPEG, WEBP, or GIF data",
+        )),
+        Some("tool_result") => {
+            let content = &block["content"];
+            if content.is_null() || content.is_string() {
+                return Ok(());
+            }
+            let parts = content.as_array().ok_or_else(|| {
+                invalid("tool_result.content must contain text or an array of content blocks")
+            })?;
+            for (index, part) in parts.iter().enumerate() {
+                if !text_or_image(part) {
+                    return Err(api_error(
+                        StatusCode::BAD_REQUEST,
+                        format!("{path}.content.{index}: {}", unsupported_block(part)),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        Some("thinking" | "redacted_thinking" | "tool_use" | "tool_reference") => Ok(()),
+        _ => Err(invalid(&unsupported_block(block))),
+    }
+}
+
+fn unsupported_block(block: &Value) -> String {
+    match safe_tag(&block["type"]) {
+        Some("tool_reference") => "Tool Search tool_reference blocks are not supported.".into(),
+        Some("tool_addition" | "tool_removal") => "Dynamic tool changes are not supported.".into(),
+        Some(kind) => format!("unsupported Messages content block '{kind}'"),
+        None => "unsupported Messages content block".into(),
+    }
+}
+
+fn safe_tag(value: &Value) -> Option<&str> {
+    value.as_str().filter(|tag| {
+        !tag.is_empty()
+            && tag.len() <= 64
+            && tag
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    })
+}
+
+fn text_or_image(block: &Value) -> bool {
     match block["type"].as_str() {
         Some("text") => block["text"].is_string(),
         Some("image") => inline_image(&block["source"]),
-        Some("tool_result") => {
-            block["content"].is_null()
-                || block["content"].is_string()
-                || block["content"].as_array().is_some_and(|parts| {
-                    parts.iter().all(|part| match part["type"].as_str() {
-                        Some("text") => part["text"].is_string(),
-                        Some("image") => inline_image(&part["source"]),
-                        _ => false,
-                    })
-                })
-        }
-        Some(
-            "thinking" | "redacted_thinking" | "tool_use" | "tool_reference" | "tool_addition"
-            | "tool_removal" | "compaction",
-        ) => true,
         _ => false,
     }
 }

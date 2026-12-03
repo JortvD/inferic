@@ -278,17 +278,28 @@ async fn chat_json_assembles_tools_across_recovery() {
 }
 
 #[test]
-fn chat_keeps_instruction_attribution_and_late_message_order() {
-    let mut request = prompt();
-    let messages = json!([
-        {"role":"system","content":"Initial instructions.","name":"fixture"},
-        {"role":"system","content":[{"type":"text","text":"More context."}]},
-        {"role":"user","content":"Check this."},
-        {"role":"system","content":"Later instructions."}
-    ]);
-    request["messages"] = messages.clone();
-    assert!(crate::chat::prepare(&mut request).is_ok());
-    assert_eq!(request["messages"], messages);
+fn chat_rejects_instruction_shapes_that_cannot_round_trip() {
+    let system = json!({"role":"system","content":"Initial instructions.","name":"fixture"});
+    let user = json!({"role":"user","content":"Check this."});
+    for (messages, param) in [
+        (
+            vec![system.clone(), user.clone(), system.clone()],
+            "messages.2.role",
+        ),
+        (vec![system.clone(), system.clone(), user], "messages"),
+        (vec![system], "messages"),
+    ] {
+        let mut request = prompt();
+        request["messages"] = json!(messages);
+        let original = request.clone();
+        let (status, axum::Json(body)) = match crate::chat::prepare(&mut request) {
+            Ok(_) => panic!("expected invalid messages"),
+            Err(error) => error,
+        };
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["param"], param);
+        assert_eq!(request, original);
+    }
 }
 
 #[tokio::test]

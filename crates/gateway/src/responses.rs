@@ -99,14 +99,38 @@ pub(crate) fn prepare(request: &mut Value) -> Result<Option<Value>, ApiError> {
             "image inputs must be inline PNG, JPEG, WEBP, or GIF data URLs",
         ));
     }
-    if let Some(tools) = request["tools"].as_array()
-        && let Some(tool) = tools.iter().find(|tool| !client_tool(tool))
+    if let Some(tools) = request["tools"].as_array() {
+        for (index, tool) in tools.iter().enumerate() {
+            let param = format!("tools.{index}");
+            match tool["type"].as_str() {
+                Some("function" | "custom") => {}
+                Some("namespace") => {
+                    let nested = tool["tools"].as_array().ok_or_else(|| {
+                        invalid_request(format!("{param}.tools"), "Expected an array of tools.")
+                    })?;
+                    if let Some(index) = nested.iter().position(|tool| {
+                        !matches!(tool["type"].as_str(), Some("function" | "custom"))
+                    }) {
+                        return Err(invalid_request(
+                            format!("{param}.tools.{index}.type"),
+                            "Only client function and custom tools are supported in namespaces.",
+                        ));
+                    }
+                }
+                _ => {
+                    return Err(invalid_request(
+                        format!("{param}.type"),
+                        "Only client function, custom, and namespace tools are supported.",
+                    ));
+                }
+            }
+        }
+    }
+    if request["input"]
+        .as_array()
+        .is_some_and(|input| !input.iter().any(|item| item["role"] == "user"))
     {
-        let kind = tool["type"].as_str().unwrap_or("missing");
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            format!("unsupported tool type: {kind}"),
-        ));
+        return Err(invalid_request("input", "No user query found in messages."));
     }
     prepare_instructions(request)
 }
@@ -214,18 +238,6 @@ fn instruction_text(content: &Value, index: usize) -> Result<String, ApiError> {
         text.push(value);
     }
     Ok(text.join("\n"))
-}
-
-fn client_tool(tool: &Value) -> bool {
-    match tool["type"].as_str() {
-        Some("function" | "custom") => true,
-        Some("namespace") => tool["tools"].as_array().is_some_and(|tools| {
-            tools
-                .iter()
-                .all(|tool| matches!(tool["type"].as_str(), Some("function" | "custom")))
-        }),
-        _ => false,
-    }
 }
 
 fn inline_images(value: &Value) -> bool {

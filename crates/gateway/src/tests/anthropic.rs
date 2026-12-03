@@ -48,6 +48,118 @@ async fn messages_reject_inline_system_roles_with_a_client_retry_error() {
 }
 
 #[tokio::test]
+async fn messages_identifies_unsupported_features_before_worker_admission() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (_, mut commands) = worker(&app);
+    let router = public_router(app.clone());
+    let mut reference = prompt();
+    reference["messages"][0]["content"] = json!([{
+        "type":"tool_result","tool_use_id":"toolu_fixture","content":[
+            {"type":"text","text":"fixture"},
+            {"type":"tool_reference","tool_name":"fixture_tool"}
+        ]
+    }]);
+    let mut compacted = prompt();
+    compacted["messages"].as_array_mut().unwrap().insert(
+        0,
+        json!({
+            "role":"assistant","content":[{"type":"compaction","content":"fixture summary"}]
+        }),
+    );
+    let mut server_tool = prompt();
+    server_tool["tools"] = json!([
+        {"type":"custom","name":"read","input_schema":{"type":"object"}},
+        {"type":"web_search_20250305","name":"web_search"}
+    ]);
+    for (body, expected) in [
+        (
+            reference,
+            "messages.0.content.0.content.1: Tool Search tool_reference blocks are not supported.",
+        ),
+        (
+            compacted,
+            "messages.0.content.0: unsupported Messages content block 'compaction'",
+        ),
+        (
+            server_tool,
+            "tools.1.type: Input tag 'web_search_20250305' is not supported. Use a client tool with an input_schema.",
+        ),
+    ] {
+        for path in ["/v1/messages", "/v1/messages/count_tokens"] {
+            let reply = router
+                .clone()
+                .oneshot(request(path, body.clone()))
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+            let body = to_bytes(reply.into_body(), 1024).await.unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&body).unwrap()["error"]["message"],
+                expected
+            );
+        }
+    }
+    assert_eq!(app.demand.load(Ordering::Acquire), 0);
+    assert!(matches!(
+        commands.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn messages_context_overflow_uses_the_client_error_shape() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (worker, mut commands) = worker(&app);
+    let router = public_router(app);
+    for stream in [false, true] {
+        let mut body = prompt();
+        body["stream"] = json!(stream);
+        let response = tokio::spawn(router.clone().oneshot(request("/v1/messages", body)));
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected worker request");
+        };
+        deliver(
+            &worker,
+            id,
+            WorkerEvent::Failed {
+                message: CONTEXT_REJECTION.into(),
+                retryable: false,
+            },
+        )
+        .await;
+        let response = response.await.unwrap().unwrap();
+        assert_eq!(
+            response.status(),
+            if stream {
+                StatusCode::OK
+            } else {
+                StatusCode::BAD_REQUEST
+            }
+        );
+        let body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = std::str::from_utf8(&body).unwrap();
+        let event = if stream {
+            text.lines()
+                .find_map(|line| line.strip_prefix("data: "))
+                .unwrap()
+        } else {
+            text
+        };
+        let event: Value = serde_json::from_str(event).unwrap();
+        assert_eq!(event["error"]["type"], "invalid_request_error");
+        assert_eq!(
+            event["error"]["message"],
+            format!("prompt is too long: {CONTEXT_REJECTION}")
+        );
+        assert!(
+            matches!(receive(&mut commands).await, Command::Cancel { id: cancelled } if cancelled == id)
+        );
+    }
+}
+
+#[tokio::test]
 async fn count_tokens_uses_the_worker_without_a_generation_checkpoint() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -168,7 +280,7 @@ async fn messages_cancel_on_disconnect_and_reject_external_images() {
     let error = serde_json::from_slice::<Value>(&body).unwrap();
     assert_eq!(
         error["error"]["message"],
-        "messages.0.content.0: unsupported Messages content block"
+        "messages.0.content.0: image must contain inline base64 PNG, JPEG, WEBP, or GIF data"
     );
     let mut body = prompt();
     body["stream"] = json!(true);

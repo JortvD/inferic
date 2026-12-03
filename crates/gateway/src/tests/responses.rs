@@ -67,6 +67,35 @@ fn responses_rejects_instruction_shapes_that_cannot_round_trip() {
     }
 }
 
+#[test]
+fn responses_returns_indexed_tool_and_missing_user_errors() {
+    let user = json!({"role":"user","content":"fixture"});
+    let cases = [
+        (
+            json!([{"role":"assistant","content":"fixture"}]),
+            json!([]),
+            "input",
+        ),
+        (
+            json!([user.clone()]),
+            json!([{"type":"web_search"}]),
+            "tools.0.type",
+        ),
+        (
+            json!([user]),
+            json!([{"type":"namespace","tools":[{"type":"function"},{"type":"web_search"}]}]),
+            "tools.0.tools.1.type",
+        ),
+    ];
+    for (input, tools, param) in cases {
+        let mut request = json!({"model":"inferic","stream":true,"input":input,"tools":tools});
+        let (status, axum::Json(body)) = prepare(&mut request).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["param"], param);
+        assert_eq!(body["error"]["type"], "invalid_request_error");
+    }
+}
+
 #[tokio::test]
 async fn responses_echoes_the_public_instructions_after_normalization() {
     let dir = TestDir::new();

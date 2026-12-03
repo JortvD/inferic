@@ -522,7 +522,11 @@ async fn run(
                 } else {
                     StatusCode::BAD_GATEWAY
                 },
-                message,
+                if code == CONTEXT_LENGTH_EXCEEDED {
+                    format!("prompt is too long: {message}")
+                } else {
+                    message
+                },
             ),
             InferenceApi::Responses => json!({
                 "type": "response.failed",

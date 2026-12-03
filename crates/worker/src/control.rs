@@ -24,6 +24,27 @@ pub(super) async fn run(
     notice: &watch::Sender<Option<Instant>>,
     attached: &watch::Sender<bool>,
 ) -> Result<()> {
+    #[cfg(unix)]
+    let mut signal = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    let termination = async {
+        #[cfg(unix)]
+        {
+            signal.recv().await;
+        }
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    run_until_termination(config, commands, outgoing, notice, attached, termination).await
+}
+
+async fn run_until_termination(
+    config: &Config,
+    commands: &mpsc::Sender<Command>,
+    outgoing: &mut mpsc::Receiver<Report>,
+    notice: &watch::Sender<Option<Instant>>,
+    attached: &watch::Sender<bool>,
+    termination: impl Future<Output = ()>,
+) -> Result<()> {
     let inference = config.mode == WorkerMode::Infer;
     let mut phases: Vec<inferic_protocol::WorkerPhase> = Vec::new();
     let mut ready = None;
@@ -42,9 +63,7 @@ pub(super) async fn run(
         } else {
             Duration::from_secs(30)
         };
-    #[cfg(unix)]
-    let mut termination =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::pin!(termination);
     loop {
         let connection = connect_worker(config, runner, deadline);
         tokio::pin!(connection);
@@ -63,12 +82,7 @@ pub(super) async fn run(
                         queue_report(&mut reports, report)?;
                     }
                 }
-                _ = async {
-                    #[cfg(unix)]
-                    { termination.recv().await; }
-                    #[cfg(not(unix))]
-                    std::future::pending::<()>().await;
-                } => return Ok(()),
+                _ = &mut termination => return Ok(()),
             }
         };
         tracing::info!(reconnect, "worker control connection established");
@@ -96,20 +110,18 @@ pub(super) async fn run(
             let mut last_read = Instant::now();
             loop {
                 tokio::select! {
-                    _ = async {
-                        #[cfg(unix)]
-                        if !preempted {
-                            termination.recv().await;
-                            return;
-                        }
-                        std::future::pending::<()>().await;
-                    } => {
+                    _ = &mut termination, if !preempted => {
                         if !inference {
                             return Ok(());
                         }
                         preempted = true;
-                        let _ = notice.send(Some(Instant::now()));
+                        let received = Instant::now();
                         send_report(&mut connected, &Report::Preempting).await?;
+                        if ready.is_none() && !assigned {
+                            send_report(&mut connected, &Report::Handoff { gpu: None }).await?;
+                            return Ok(());
+                        }
+                        let _ = notice.send(Some(received));
                     }
                     _ = ping.tick() => {
                         ensure!(last_read.elapsed() < Duration::from_secs(35), "worker controller stopped responding");
@@ -387,6 +399,46 @@ mod tests {
             }
         }
         panic!("no worker report received");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires loopback networking"]
+    async fn startup_shutdown_sends_handoff_without_waiting_for_the_engine() {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let config = config(&listener);
+            let (signal, termination) = oneshot::channel();
+            let (_report, mut outgoing) = mpsc::channel(16);
+            let (commands, _incoming) = mpsc::channel(16);
+            let (notice, _) = watch::channel(None);
+            let (attached, mut attachment) = watch::channel(false);
+            let transport = tokio::spawn(async move {
+                run_until_termination(
+                    &config,
+                    &commands,
+                    &mut outgoing,
+                    &notice,
+                    &attached,
+                    async {
+                        termination.await.unwrap();
+                    },
+                )
+                .await
+            });
+            let mut socket = accept_async(listener.accept().await.unwrap().0)
+                .await
+                .unwrap();
+            attachment.wait_for(|attached| *attached).await.unwrap();
+            signal.send(()).unwrap();
+            assert!(matches!(receive(&mut socket).await, Report::Preempting));
+            assert!(matches!(
+                receive(&mut socket).await,
+                Report::Handoff { gpu: None }
+            ));
+            transport.await.unwrap().unwrap();
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

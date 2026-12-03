@@ -8,6 +8,7 @@
 - Allow Qwen's GPU checkpoint blocks to use a separate Object Storage size limit so large hybrid-cache blocks can survive worker replacement.
 - Include the attention blocks of completed sessions in shutdown snapshots and publish only cache layouts with every group represented.
 - Report checkpoint progress against the full cache layout.
+- Finish a shutdown handoff promptly when the inference engine is still starting.
 - Rank default GPU offers using memory-bandwidth scores. Keep operator overrides.
 - Use FP8 attention KV by default and account for its smaller footprint when sizing the model context.
 - Persist vLLM compilation and FlashInfer autotune caches in private Object Storage. Fall back to QuickDecode if the compiled profile fails to start.

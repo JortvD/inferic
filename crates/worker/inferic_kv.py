@@ -10,9 +10,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     _RequestTokens,
+    _StoreJobSink,
     _create_req_context,
 )
 from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id, resolve_block_hashes
+from vllm.v1.kv_offload.base import StoreTrigger
 from vllm.v1.request import RequestStatus
 
 NOTICE = Path("/inferic-kv/export")
@@ -76,11 +78,11 @@ class InfericOffloadingConnector(OffloadingConnector):
                     state,
                     block_ids=list(block_ids[group.group_idx]),
                     offload_keys=list(state.offload_keys),
-                    next_stored_chunk_idx=0,
                 )
                 for group, state in zip(status.config.kv_group_configs, status.group_states)
             )
             saved.transfer_jobs = set()
+            saved.finished_signaled = False
             self.recent[session] = (saved, recurrent)
             self.recent.move_to_end(session)
             while len(self.recent) > 2:
@@ -119,13 +121,14 @@ class InfericOffloadingConnector(OffloadingConnector):
                     if boundary % group.tokens_per_chunk:
                         continue
                     if self._resident(status.req, group, state, block_pool, idx):
-                        key = scheduler._make_boundary_key(
-                            status.req, group.group_idx, boundary, status.req_context
-                        )
+                        key = status.register_boundary_key(group.group_idx, boundary)
                         recurrent.add(key)
                         boundaries.append((group.group_idx, idx, boundary))
                         break
-            if not recurrent or not attention:
+            needs_recurrent = any(
+                group.requires_cow_source for group in status.config.kv_group_configs
+            )
+            if not attention or (needs_recurrent and not recurrent):
                 continue
             paths = [mapper.get_file_name(key) for key in sorted(recurrent)] + attention
             self.snapshots.append((status, block_pool, 0, boundaries))
@@ -144,26 +147,25 @@ class InfericOffloadingConnector(OffloadingConnector):
             self.snapshot_in_progress = False
         return pending or bool(self.snapshots)
 
-    def _store_session_step(self, output):
+    def _store_session_step(self, output, sink, compute, normal_store, handoff):
         if not self.snapshots or output.num_scheduled_tokens:
-            return {}
+            return
         scheduler = self.scheduler
         status, pool, previous, boundaries = self.snapshots[0]
         request = status.req
         req_id = request.request_id
         if status.transfer_jobs:
-            return {}
+            return
         if req_id not in scheduler._req_status:
             status.offloading_context = scheduler.manager.on_new_request(status.req_context)
             scheduler._req_status[req_id] = status
         limit = min(request.num_computed_tokens, max(request.num_prompt_tokens, request.num_tokens - 1))
         if previous >= limit:
             scheduler.manager.on_request_finished(status.req_context)
-            del scheduler._req_status[req_id]
+            scheduler._remove_request(req_id)
             self.snapshots.popleft()
-            return {}
-        boundary_jobs = {}
-        if boundaries:
+            return
+        if boundaries and handoff is not None:
             groups = {
                 group.group_idx: (group, state)
                 for group, state in zip(status.config.kv_group_configs, status.group_states)
@@ -174,22 +176,27 @@ class InfericOffloadingConnector(OffloadingConnector):
                 if self._resident(request, group, state, pool, idx):
                     entries.append((group_id, state.block_ids[idx], boundary))
             status.max_offload_tokens = None
-            boundary_jobs = scheduler._build_aligned_boundary_store_jobs({req_id: entries})
+            boundary_sink = _StoreJobSink(scheduler, StoreTrigger.ON_HANDOFF)
+            handoff._build_aligned_boundary_store_jobs(
+                {req_id: entries}, scheduler._req_status, boundary_sink
+            )
+            sink.jobs.update(boundary_sink.jobs)
         cap = min(previous + 4096, limit)
         status.max_offload_tokens = cap
-        for group, state in zip(status.config.kv_group_configs, status.group_states):
+        for group, state, next_chunk in zip(
+            status.config.kv_group_configs, status.group_states, compute._next_idxs(status)
+        ):
             if group.requires_cow_source:
                 continue
-            start = state.next_stored_chunk_idx * status.config.blocks_per_chunk
+            start = next_chunk * status.config.blocks_per_chunk
             end = min(cap // group.tokens_per_block, len(state.block_ids))
             for idx in range(start, end):
                 if not self._resident(request, group, state, pool, idx):
                     state.block_ids[idx] = 0
         # Native store jobs fence their source blocks until the copy completes.
         work = replace(output, num_scheduled_tokens={}, finished_req_ids={req_id})
-        jobs = self._normal_store_jobs(work)
+        normal_store(work, scheduler._req_status, sink)
         self.snapshots[0] = (status, pool, cap, [])
-        return boundary_jobs | jobs
 
     @staticmethod
     def _resident(request, group, state, pool, idx):
@@ -206,7 +213,10 @@ class InfericOffloadingConnector(OffloadingConnector):
         return super().reset_cache()
 
     def build_connector_meta(self, scheduler_output):
-        scheduler = self.connector_scheduler
+        scheduler = self.scheduler
+        compute = scheduler._store_handlers[StoreTrigger.ON_COMPUTE]
+        handoff = scheduler._store_handlers.get(StoreTrigger.ON_HANDOFF)
+        normal_store = compute.build_store_jobs
         exporting = NOTICE.exists()
         # Give a small number of active sequences a wider burst while bounding
         # the aggregate GPU-to-CPU work on a busy engine.
@@ -214,70 +224,72 @@ class InfericOffloadingConnector(OffloadingConnector):
         for status in scheduler._req_status.values():
             if status.req.request_id.startswith("inferic-snapshot-"):
                 continue
-            attention = (
-                (group.next_stored_chunk_idx * config.tokens_per_chunk, config.tokens_per_chunk)
-                for group, config in zip(status.group_states, status.config.kv_group_configs)
-                if not config.requires_cow_source
-            )
             status.max_offload_tokens = 0
             if exporting:
                 status.max_offload_tokens = min(
-                    (stored + max(chunk, step_budget) for stored, chunk in attention),
+                    (
+                        next_chunk * group.tokens_per_chunk + max(group.tokens_per_chunk, step_budget)
+                        for next_chunk, group in zip(compute._next_idxs(status), status.config.kv_group_configs)
+                        if not group.requires_cow_source
+                    ),
                     default=step_budget,
                 )
 
-        # Recurrent state handoffs arrive only when vLLM computes a boundary.
-        # Capture those at their actual positions while attention catches up.
-        partial_stores = scheduler._build_partial_tail_store_jobs
+        def store_jobs(output, req_states, sink):
+            normal_store(output, req_states, sink)
+            self._store_session_step(output, sink, compute, normal_store, handoff)
 
-        def boundary_stores(output):
+        compute.build_store_jobs = store_jobs
+        if handoff is None:
+            try:
+                return super().build_connector_meta(scheduler_output)
+            finally:
+                compute.build_store_jobs = normal_store
+
+        normal_handoff = handoff.build_store_jobs
+
+        def boundary_stores(output, req_states, sink):
             state = output.kv_connector_block_state
             handoffs = state.boundary_state_offloads if state else None
             if not handoffs:
-                return {}
+                return
             caps = [
                 (status, status.max_offload_tokens)
                 for request_id in handoffs
-                if (status := scheduler._req_status.get(request_id)) is not None
+                if (status := req_states.get(request_id)) is not None
             ]
             try:
                 for status, _ in caps:
                     status.max_offload_tokens = None
-                aligned = prompt_boundary_candidates(scheduler, handoffs)
-                for req_id, entries in aligned.items():
-                    status = scheduler._req_status[req_id]
-                    request = status.req
-                    if self._session(request):
-                        groups = {
-                            group.group_idx: group.tokens_per_chunk
-                            for group in status.config.kv_group_configs
-                        }
-                        for group, block_id, boundary in entries:
-                            if (block_id and boundary > 0 and boundary % groups[group] == 0
-                                    and boundary <= len(request.block_hashes) * scheduler.config.tokens_per_hash):
-                                key = scheduler._make_boundary_key(request, group, boundary, status.req_context)
-                                self.boundaries.setdefault(req_id, set()).add(key)
-                jobs = partial_stores(output) if exporting else scheduler._build_aligned_boundary_store_jobs(aligned)
-                for job_id in jobs:
-                    job = scheduler._jobs[job_id]
-                    status = scheduler._req_status.get(job.req_id)
+                if exporting:
+                    normal_handoff(output, req_states, sink)
+                else:
+                    aligned = prompt_boundary_candidates(scheduler, handoffs)
+                    for req_id, entries in aligned.items():
+                        status = req_states[req_id]
+                        if self._session(status.req):
+                            groups = {
+                                group.group_idx: group.tokens_per_chunk
+                                for group in status.config.kv_group_configs
+                            }
+                            for group, block_id, boundary in entries:
+                                if (block_id and boundary > 0 and boundary % groups[group] == 0
+                                        and boundary <= status.num_offloadable_tokens(status.req.num_tokens)):
+                                    key = status.register_boundary_key(group, boundary)
+                                    self.boundaries.setdefault(req_id, set()).add(key)
+                    handoff._build_aligned_boundary_store_jobs(aligned, req_states, sink)
+                for job_id in sink.jobs:
+                    job = scheduler._job_statuses[job_id]
+                    status = req_states.get(job.req_id)
                     if status and self._session(status.req):
                         self.boundaries.setdefault(job.req_id, set()).update(job.keys)
-                return jobs
             finally:
                 for status, cap in caps:
                     status.max_offload_tokens = cap
 
-        scheduler._build_partial_tail_store_jobs = boundary_stores
-        self._normal_store_jobs = scheduler._build_store_jobs
-
-        def store_jobs(output):
-            jobs = self._normal_store_jobs(output)
-            return jobs | self._store_session_step(output)
-
-        scheduler._build_store_jobs = store_jobs
+        handoff.build_store_jobs = boundary_stores
         try:
             return super().build_connector_meta(scheduler_output)
         finally:
-            scheduler._build_partial_tail_store_jobs = partial_stores
-            scheduler._build_store_jobs = self._normal_store_jobs
+            handoff.build_store_jobs = normal_handoff
+            compute.build_store_jobs = normal_store

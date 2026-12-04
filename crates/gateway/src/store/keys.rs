@@ -377,12 +377,12 @@ mod tests {
         assert!(auth(&standard).is_some());
         assert!(
             store
-                .admit_request(Uuid::new_v4(), &auth(&used).unwrap())
+                .admit_request(Uuid::new_v4(), &auth(&used).unwrap(), None)
                 .unwrap()
         );
         assert!(
             !store
-                .admit_request(Uuid::new_v4(), &quick.id.to_string())
+                .admit_request(Uuid::new_v4(), &quick.id.to_string(), None)
                 .unwrap()
         );
         assert!(
@@ -433,7 +433,7 @@ mod tests {
         assert!(!store.edit_api_key(quick.id, "Extend", None, None).unwrap());
         assert!(
             store
-                .admit_request(Uuid::new_v4(), &quick.id.to_string())
+                .admit_request(Uuid::new_v4(), &quick.id.to_string(), None)
                 .unwrap()
         );
         let at = now() as i64;
@@ -449,7 +449,7 @@ mod tests {
         assert!(store.authenticate_api_key(&quick.key).unwrap().is_none());
         assert!(
             !store
-                .admit_request(Uuid::new_v4(), &quick.id.to_string())
+                .admit_request(Uuid::new_v4(), &quick.id.to_string(), None)
                 .unwrap()
         );
         assert_eq!(store.api_keys(None).unwrap()[0].status, "expired");

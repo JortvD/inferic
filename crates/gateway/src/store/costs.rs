@@ -827,7 +827,7 @@ mod tests {
             let mut timing = crate::request_timing::RequestTiming::default();
             timing.prompt_tokens = Some(input);
             timing.output_tokens = output;
-            assert!(store.admit_request(id, &key).unwrap());
+            assert!(store.admit_request(id, &key, None).unwrap());
             store
                 .end_with_timing(id, "Completed", output, Some(&timing))
                 .unwrap();

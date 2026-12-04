@@ -5,6 +5,7 @@
 - Let vLLM resolve the Qwen4 context from available KV cache, up to 1,048,576 tokens. Advertise the ready worker’s limit and keep the existing Codex context and compaction defaults.
 - Add an optional tax percentage for cloud cost estimates and GPU spending limits. Historical estimates use the current rate, and placement continues to use before-tax quotes.
 - Show request intake, capacity waits, worker startup, inference, and recovery in a selectable timeline grouped by attempt. Include first model token and first client output, with a keyboard-accessible chronological list.
+- Keep request body reading and admission in chronological order, including for previously recorded requests.
 
 - Keep live inference requests and generated tokens in gateway memory, with a configurable 512 MiB default. Resume on a replacement worker without storing request data in Object Storage.
 - Upload GPU checkpoints only for active inference during worker shutdown. Skip idle and completed-session exports, retry only failed deletes, and report GPU checkpoint operations in the dashboard.

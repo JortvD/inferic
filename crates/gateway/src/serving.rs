@@ -240,7 +240,7 @@ fn admit(
     };
     let allowed = app
         .store
-        .admit_request(id, &key_id)
+        .admit_request(id, &key_id, Some((ingress, body_read)))
         .map_err(internal)
         .and_then(|allowed| allowed.then_some(()).ok_or_else(invalid_key));
     if let Err(error) = allowed {
@@ -262,10 +262,6 @@ fn admit(
     let demand = Demand::new(app.clone(), id, permit, policy, api, public_instructions);
     drop(reservation);
     let admitted = Instant::now();
-    app.store
-        .record_timeline_at(id, ingress, TimelineEvent::new(TimelineKind::Intake));
-    app.store
-        .record_timeline_at(id, body_read, TimelineEvent::new(TimelineKind::BodyRead));
     let mut timing = RequestTiming::default();
     timing.body_read_ms = ms(body_read - ingress);
     timing.admission_ms = ms(admitted - body_read);

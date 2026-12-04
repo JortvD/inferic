@@ -860,7 +860,11 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
     }
 
     let alice_request = Uuid::new_v4();
-    assert!(app.store.admit_request(alice_request, key_id).unwrap());
+    assert!(
+        app.store
+            .admit_request(alice_request, key_id, None)
+            .unwrap()
+    );
     assert!(
         app.store
             .revoke_api_key(Uuid::parse_str(key_id).unwrap(), Some("alice"))
@@ -874,7 +878,7 @@ async fn dashboard_invites_scope_keys_and_disabling_revokes_access() {
     let bob_request = Uuid::new_v4();
     assert!(
         app.store
-            .admit_request(bob_request, &bob_key.id.to_string())
+            .admit_request(bob_request, &bob_key.id.to_string(), None)
             .unwrap()
     );
     let unowned_request = Uuid::new_v4();
@@ -1285,7 +1289,7 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
     assert!(store.authenticate_api_key(TOKEN).unwrap().is_none());
     assert!(
         !store
-            .admit_request(Uuid::new_v4(), &expired.to_string())
+            .admit_request(Uuid::new_v4(), &expired.to_string(), None)
             .unwrap()
     );
     let generated = store
@@ -1294,9 +1298,9 @@ fn expiry_and_revocation_are_enforced_at_admission_and_usage_survives_history() 
         .unwrap();
     let id = store.authenticate_api_key(&generated.key).unwrap().unwrap();
     let request = Uuid::new_v4();
-    assert!(store.admit_request(request, &id).unwrap());
+    assert!(store.admit_request(request, &id, None).unwrap());
     assert!(store.revoke_api_key(generated.id, None).unwrap());
-    assert!(!store.admit_request(Uuid::new_v4(), &id).unwrap());
+    assert!(!store.admit_request(Uuid::new_v4(), &id, None).unwrap());
     store.end(request, "Completed", 123).unwrap();
     store.end(request, "Failed", 1000).unwrap();
     drop(store);
@@ -1615,7 +1619,9 @@ async fn live_stream_keeps_tool_identity_and_resumes_from_gateway_memory() {
     assert_eq!(attempts[0]["attempt"], 1);
     assert_eq!(attempts[1]["worker"], second.id.to_string());
     assert_eq!(attempts[1]["attempt"], 2);
-    assert_eq!(entries.first().unwrap()["kind"], "admitted");
+    assert_eq!(entries[0]["kind"], "intake");
+    assert_eq!(entries[1]["kind"], "body_read");
+    assert_eq!(entries[2]["kind"], "admitted");
     assert_eq!(entries.last().unwrap()["code"], "completed");
     assert!(!timeline.to_string().contains("first-upstream-response"));
     assert_eq!(visible[5]["sequence_number"], 5);

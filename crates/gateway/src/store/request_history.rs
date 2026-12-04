@@ -214,7 +214,7 @@ mod tests {
         let trigger = Uuid::new_v4();
         let follower = Uuid::new_v4();
         for id in [trigger, follower] {
-            db.admit_request(id, &key.to_string()).unwrap();
+            db.admit_request(id, &key.to_string(), None).unwrap();
             db.record_timeline(id, TimelineEvent::new(TimelineKind::WaitingForWorker));
         }
         let offer = Offer {

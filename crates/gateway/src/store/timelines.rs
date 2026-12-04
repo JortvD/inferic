@@ -255,6 +255,7 @@ impl Store {
         if let Some(start_ms) = waiting {
             launches.extend(launch_waits(&db, start_ms, now, None)?);
         }
+        order_intake(&mut entries);
         let checkpoints = super::checkpoints::for_request(&db, &id)?;
         let stages = TimelineStages::build(&db, &id, &entries, &launches, &checkpoints, now)?;
         Ok(Some(RequestTimeline {
@@ -263,6 +264,20 @@ impl Store {
             checkpoints,
             stages,
         }))
+    }
+}
+
+fn order_intake(entries: &mut [TimelineEntry]) {
+    let position = |kind| entries.iter().position(|entry| entry.event.kind == kind);
+    if let (Some(ingress), Some(body), Some(admission)) = (
+        position(TimelineKind::Intake),
+        position(TimelineKind::BodyRead),
+        position(TimelineKind::Admitted),
+    ) {
+        // Earlier gateways recorded each timestamp against a separate clock
+        // sample after admission. Restore the causal order for those rows.
+        entries[body].at_ms = entries[body].at_ms.min(entries[admission].at_ms);
+        entries[ingress].at_ms = entries[ingress].at_ms.min(entries[body].at_ms);
     }
 }
 
@@ -321,6 +336,63 @@ mod tests {
     use crate::tests::TestDir;
 
     #[test]
+    fn body_read_and_admission_close_in_order_for_live_and_existing_requests() {
+        let dir = TestDir::new();
+        let store = Store::open(&dir.0.join("intake.sqlite")).unwrap();
+        let key = store.seed_api_key("timeline-intake-fixture", None).unwrap();
+        let key = key.to_string();
+        let recent = Uuid::new_v4();
+        let now = tokio::time::Instant::now();
+        let ingress = now - std::time::Duration::from_millis(100);
+        assert!(
+            store
+                .admit_request(recent, &key, Some((ingress, now)))
+                .unwrap()
+        );
+
+        let existing = Uuid::new_v4();
+        assert!(store.admit_request(existing, &key, None).unwrap());
+        {
+            let db = store.0.lock().unwrap();
+            let admitted_ms: i64 = db
+                .query_row(
+                    "SELECT at_ms FROM request_timeline WHERE request_id=?",
+                    [existing.to_string()],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            for (at_ms, kind) in [
+                (admitted_ms + 1, TimelineKind::Intake),
+                (admitted_ms - 1, TimelineKind::BodyRead),
+            ] {
+                insert(&db, &existing.to_string(), at_ms, TimelineEvent::new(kind)).unwrap();
+            }
+        }
+
+        for request in [recent, existing] {
+            let timeline = store.request_timeline(request, None).unwrap().unwrap();
+            let stages = serde_json::to_value(timeline.stages).unwrap();
+            let stage = |label| {
+                stages
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|stage| stage["label"] == label)
+                    .unwrap()
+            };
+            let body = stage("Read request body");
+            let admission = stage("Admit request");
+            assert_eq!(body["outcome"], "completed");
+            assert_eq!(admission["outcome"], "admitted");
+            assert_eq!(body["end_ms"], admission["start_ms"]);
+            assert_eq!(admission["end_ms"], stage("Request admitted")["start_ms"]);
+            if request == recent {
+                assert_eq!(body["duration_ms"], 100.0);
+            }
+        }
+    }
+
+    #[test]
     fn only_overlapping_unready_launches_appear_in_the_wait_window() {
         let dir = TestDir::new();
         let db_path = dir.0.join("timeline.sqlite");
@@ -330,7 +402,7 @@ mod tests {
             .create_api_key("timeline", None, false, None)
             .unwrap()
             .unwrap();
-        assert!(store.admit_request(id, &key.id.to_string()).unwrap());
+        assert!(store.admit_request(id, &key.id.to_string(), None).unwrap());
         {
             let db = store.0.lock().unwrap();
             for (name, start, phase, end) in [
@@ -512,7 +584,9 @@ mod tests {
             .unwrap();
         let request = Uuid::new_v4();
         let worker = Uuid::new_v4();
-        store.admit_request(request, &key.id.to_string()).unwrap();
+        store
+            .admit_request(request, &key.id.to_string(), None)
+            .unwrap();
         store.record_timeline(
             request,
             TimelineEvent::new(TimelineKind::Dispatched).attempt(worker, 1),

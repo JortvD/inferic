@@ -190,7 +190,12 @@ impl Store {
         Ok(())
     }
 
-    pub fn admit_request(&self, id: Uuid, key_id: &str) -> Result<bool> {
+    pub fn admit_request(
+        &self,
+        id: Uuid,
+        key_id: &str,
+        intake: Option<(tokio::time::Instant, tokio::time::Instant)>,
+    ) -> Result<bool> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
         let now = now() as i64;
@@ -208,11 +213,28 @@ impl Store {
             "INSERT INTO request_timings(id,started,api_key_id,triggered_worker_start) VALUES (?,?,?,0)",
             params![id.to_string(), now, key_id],
         )?;
-        costs::admit(&tx, &id.to_string(), key_id)?;
+        let id = id.to_string();
+        costs::admit(&tx, &id, key_id)?;
+        let recorded_at = tokio::time::Instant::now();
+        let admitted_ms = timelines::utc_ms();
+        if let Some((ingress, body_read)) = intake {
+            for (at, kind) in [
+                (ingress, timelines::TimelineKind::Intake),
+                (body_read, timelines::TimelineKind::BodyRead),
+            ] {
+                let age_ms = recorded_at.saturating_duration_since(at).as_millis() as i64;
+                timelines::insert(
+                    &tx,
+                    &id,
+                    admitted_ms.saturating_sub(age_ms),
+                    timelines::TimelineEvent::new(kind),
+                )?;
+            }
+        }
         timelines::insert(
             &tx,
-            &id.to_string(),
-            timelines::utc_ms(),
+            &id,
+            admitted_ms,
             timelines::TimelineEvent::new(timelines::TimelineKind::Admitted),
         )?;
         tx.commit()?;

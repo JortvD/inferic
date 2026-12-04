@@ -10,8 +10,7 @@ use tokio::{
 pub async fn sample(
     reports: &mpsc::Sender<Report>,
     client: reqwest::Client,
-    mut serving: watch::Receiver<bool>,
-    max_num_seqs: u32,
+    mut serving: watch::Receiver<Option<u32>>,
 ) {
     let mut timer = tokio::time::interval(Duration::from_secs(5));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -28,7 +27,7 @@ pub async fn sample(
             tokio::fs::read_to_string("/proc/meminfo"),
             gpu(),
             async {
-                if !serving_now {
+                if serving_now.is_none() {
                     None
                 } else {
                     crate::engine::metrics::live_metrics(&client)
@@ -62,7 +61,7 @@ pub async fn sample(
         let engine = counters.as_ref().map(|(_, metrics)| {
             let mut engine =
                 metrics.engine_since(last_counters.as_ref().map(|(_, previous)| previous));
-            engine.max_num_seqs = Some(max_num_seqs);
+            engine.max_num_seqs = serving_now;
             engine
         });
         last_counters = counters;

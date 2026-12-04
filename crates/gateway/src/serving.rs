@@ -630,14 +630,7 @@ async fn stream(
     let mut deadline = started + DEADLINE;
     let mut recovery_started = None;
     let mut budget = app.budget.subscribe();
-    let _permit = tokio::select! {
-        gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
-        permit = app.active.acquire() => permit.map_err(|_| "server shutting down".to_owned())?,
-        _ = output.closed() => return Ok("Cancelled"),
-        _ = sleep_until(deadline) => return Err(timeout().into()),
-    };
-    let worker_wait_started = Instant::now();
-    timing.gateway_queue_ms = Some(ms(worker_wait_started - admitted));
+    let worker_wait_started = started;
     let mut ready = app.ready.subscribe();
     let mut previous_worker = None;
     let mut last_attempt_worker = None;
@@ -666,6 +659,17 @@ async fn stream(
                 return Err("Nebius worker did not become ready before the startup deadline".into());
             },
         };
+        let queued_at = Instant::now();
+        let permit = tokio::select! {
+            gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
+            permit = app.active.acquire() => permit.map_err(|_| "server shutting down".to_owned())?,
+            changed = ready.changed() => {
+                changed.map_err(|_| "server shutting down".to_owned())?;
+                continue;
+            },
+            _ = output.closed() => return Ok("Cancelled"),
+            _ = sleep_until(deadline.max(queued_at + WORKER_READY_GRACE)) => return Err(timeout().into()),
+        };
         attempt_number += 1;
         let worker_id = worker.id;
         let policy = AttemptPolicy {
@@ -674,6 +678,20 @@ async fn stream(
             output_tokens: timing.output_tokens,
         };
         let admission = app.benchmark.lock().unwrap();
+        if app
+            .ready
+            .borrow()
+            .as_ref()
+            .is_none_or(|current| !Arc::ptr_eq(current, &worker))
+        {
+            continue;
+        }
+        timing.gateway_queue_ms.get_or_insert_with(|| {
+            ms(started.saturating_duration_since(admitted) + queued_at.elapsed())
+        });
+        timing
+            .worker_wait_ms
+            .get_or_insert_with(|| ms(queued_at - worker_wait_started));
         let gate = app.budget.borrow().clone();
         if gate.blocked() {
             return Err(StreamError::Budget(gate));
@@ -689,6 +707,7 @@ async fn stream(
         );
         drop(admission);
         let Some(mut attempt) = attempt else {
+            drop(permit);
             app.store.record_timeline(
                 id,
                 TimelineEvent::new(TimelineKind::DispatchUnavailable)
@@ -720,9 +739,6 @@ async fn stream(
             engine_recovery = false;
         }
         let mut checkpoint_saved = false;
-        timing
-            .worker_wait_ms
-            .get_or_insert_with(|| ms(worker_wait_started.elapsed()));
         loop {
             let event = tokio::select! {
                 event = attempt.frames.recv() => event,

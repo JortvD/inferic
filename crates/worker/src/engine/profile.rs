@@ -1,3 +1,5 @@
+pub(crate) const AUTO_GPU_MEMORY_PERCENT: u8 = 97;
+
 use inferic_protocol::WorkerCapacity;
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -312,9 +314,7 @@ pub fn resolve(
         "linear_triton" => baseline.linear = Linear::Triton,
         "fp8_kv" => baseline.kv_dtype = KvDtype::Fp8,
         "bf16_kv" => baseline.kv_dtype = KvDtype::Bf16,
-        "larger_kv" if baseline.gpu_memory_percent.is_some() => {
-            baseline.gpu_memory_percent = Some(97);
-        }
+        "larger_kv" if baseline.gpu_memory_percent.is_some() => return None,
         "larger_kv" => baseline.kv_bytes += 4 << 30,
         _ => return None,
     }
@@ -327,8 +327,8 @@ mod tests {
 
     #[test]
     fn serving_uses_worker_capacity_for_the_engine_flags() {
-        let profile = EngineProfile::tuned(true)
-            .with_capacity(WorkerCapacity::default(), Some(96 << 30));
+        let profile =
+            EngineProfile::tuned(true).with_capacity(WorkerCapacity::default(), Some(96 << 30));
         let flags = profile.flags();
         assert!(
             flags
@@ -363,10 +363,10 @@ mod tests {
     #[test]
     fn auto_cache_and_prefill_flags_match_serving_policy() {
         let mut profile = EngineProfile::tuned(true);
-        profile.gpu_memory_percent = Some(95);
+        profile.gpu_memory_percent = Some(AUTO_GPU_MEMORY_PERCENT);
         let flags = profile.flags();
         for args in [
-            ["--gpu-memory-utilization", "0.95"],
+            ["--gpu-memory-utilization", "0.97"],
             ["--cache-aware-admission-window", "8"],
             ["--cache-aware-admission-threshold", "0.5"],
             ["--long-prefill-token-threshold", "3200"],
@@ -378,8 +378,7 @@ mod tests {
                 .iter()
                 .any(|arg| arg == "--kv-cache-memory-bytes" || arg == "--gdn-prefill-backend")
         );
-        let larger = resolve("larger_kv", profile, None).unwrap();
-        assert_eq!(larger.gpu_memory_percent, Some(97));
+        assert!(resolve("larger_kv", profile, None).is_none());
 
         let fallback = profile.fixed_kv_fallback();
         assert_eq!(fallback.graphs, Graphs::QuickDecode);

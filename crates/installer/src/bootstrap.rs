@@ -20,6 +20,7 @@ pub fn user_data(
     token: &str,
     mode: WorkerMode,
     capacity: WorkerCapacity,
+    automatic_capacity: bool,
     context: u32,
     handoff: HandoffSettings,
     early: Option<Bootstrap>,
@@ -39,6 +40,7 @@ pub fn user_data(
         revision: REVISION.into(),
         context,
         capacity,
+        automatic_capacity,
         handoff,
         bootstrap: artifacts,
     };
@@ -120,6 +122,7 @@ mod tests {
             "test-token",
             WorkerMode::Stage,
             WorkerCapacity::default(),
+            false,
             MAX_CONTEXT_WINDOW,
             HandoffSettings::default(),
             None,

@@ -1638,6 +1638,78 @@ async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() 
 }
 
 #[tokio::test]
+async fn automatic_capacity_limits_the_cold_queue_and_rechecks_after_worker_replacement() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    app.set_ready(None);
+    let public = public_router(app.clone());
+    let mut admitted = Vec::new();
+    for _ in 0..7 {
+        let response = public.clone().oneshot(request()).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        admitted.push(response);
+    }
+    assert_eq!(
+        public.clone().oneshot(request()).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+
+    let make_worker = |tokens| {
+        let (send, commands) = mpsc::unbounded_channel();
+        let worker = Arc::new(Worker::new(Uuid::new_v4(), send));
+        worker.set_engine_capacity(Some(inferic_protocol::EngineCapacity {
+            kv_capacity_tokens: Some(tokens),
+            max_num_seqs: 16,
+        }));
+        (worker, commands)
+    };
+    let (old, mut commands) = make_worker(512_000);
+    app.set_ready(Some(old.clone()));
+    let mut dispatched = Vec::new();
+    for _ in 0..2 {
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected inference on the first worker");
+        };
+        dispatched.push(id);
+    }
+    let (replacement, mut replacements) = make_worker(256_000);
+    old.stop_accepting();
+    app.set_ready(Some(replacement));
+    assert_eq!(app.demand.load(Ordering::Acquire), 7);
+    assert_eq!(
+        public.oneshot(request()).await.unwrap().status(),
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    for (index, id) in dispatched.into_iter().enumerate() {
+        frame(
+            &old,
+            id,
+            0,
+            None,
+            vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+        )
+        .await;
+        if index == 0 {
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_millis(20), replacements.recv())
+                    .await
+                    .is_err()
+            );
+        }
+    }
+    assert!(matches!(
+        receive(&mut replacements).await,
+        Command::Infer { .. }
+    ));
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(20), replacements.recv())
+            .await
+            .is_err()
+    );
+    drop(admitted);
+}
+
+#[tokio::test]
 async fn pause_rejects_new_requests_and_allows_queued_requests_to_run() {
     let dir = TestDir::new();
     let app = app(&dir);
@@ -1936,6 +2008,7 @@ impl LoopbackWorker {
     async fn ready(&mut self) {
         self.send(Report::Ready {
             context: MAX_CONTEXT_WINDOW,
+            engine_capacity: None,
         })
         .await;
     }
@@ -2063,6 +2136,7 @@ async fn startup_slot_accepts_reconnection_and_fences_old_socket() {
     worker
         .send(Report::Ready {
             context: MAX_CONTEXT_WINDOW,
+            engine_capacity: None,
         })
         .await;
     let Some(SlotEvent::Connected(replacement)) = events.recv().await else {
@@ -4103,7 +4177,7 @@ async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacit
         };
         let (mut socket, _) = connect(runner).await.unwrap();
         assert!(matches!(command(&mut socket, |_| true).await, Command::Reliable { sequence: 1, .. }));
-        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW }).await;
+        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW, engine_capacity: None }).await;
         let SlotEvent::Connected(ready) = events.recv().await.unwrap() else { panic!("ready"); };
         app.ready.send_replace(Some(ready.clone()));
         let mut streams = Vec::new();
@@ -4146,7 +4220,7 @@ async fn active_worker_reconnect_replays_unacknowledged_commands_at_full_capacit
         }
         report(&mut socket, Report::ControlAck { sequence: last_command }).await;
         frame_reliable(&mut socket, 1, streams[0].0, 0, text_delta("first")).await;
-        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW }).await;
+        report(&mut socket, Report::Ready { context: MAX_CONTEXT_WINDOW, engine_capacity: None }).await;
         let SlotEvent::Connected(reconnected) = events.recv().await.unwrap() else { panic!("reconnect ready"); };
         assert!(Arc::ptr_eq(&ready, &reconnected));
         app.ready.send_replace(Some(reconnected));

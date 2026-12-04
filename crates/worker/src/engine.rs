@@ -16,8 +16,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
-use inferic_protocol::Report;
 use inferic_protocol::control::WORKER_STARTUP_TIMEOUT_SECS;
+use inferic_protocol::{EngineCapacity, Report};
 use profile::{EngineProfile, Graphs, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -255,6 +255,92 @@ pub struct Engine {
 }
 
 impl Engine {
+    pub async fn measured_capacity(&self, client: &Client) -> EngineCapacity {
+        EngineCapacity {
+            kv_capacity_tokens: metrics::live_metrics(client)
+                .await
+                .and_then(|sample| sample.engine.kv_capacity_tokens),
+            max_num_seqs: self.baseline.max_num_seqs,
+        }
+    }
+
+    async fn resize_for_cache(
+        &mut self,
+        config: &Config,
+        reports: &mpsc::Sender<Report>,
+        client: &Client,
+    ) -> Result<()> {
+        let Some(tokens) = self.measured_capacity(client).await.kv_capacity_tokens else {
+            return Ok(());
+        };
+        let slots = EngineCapacity::coding_slots(tokens)
+            .min(u64::from(self.baseline.prefill_budget / 3)) as u32;
+        if slots <= self.baseline.max_num_seqs {
+            return Ok(());
+        }
+        let expanded = EngineProfile {
+            max_num_seqs: slots,
+            ..self.baseline
+        };
+        let resize = async {
+            self.restart_with_phase(
+                config,
+                expanded,
+                reports,
+                client,
+                (
+                    "engine_resize",
+                    "Expand vLLM sequence slots for measured KV capacity",
+                ),
+            )
+            .await?;
+            verify_serving_profile(&self.root, expanded).await
+        };
+        match tokio::time::timeout(Duration::from_secs(180), resize).await {
+            Ok(Ok(())) => {
+                self.baseline = expanded;
+                self.runtime_cache = None;
+                Ok(())
+            }
+            outcome => {
+                let reason = match outcome {
+                    Ok(Err(error)) => format!("{error:#}"),
+                    Err(_) => "the resized engine exceeded its three-minute startup budget".into(),
+                    Ok(Ok(())) => unreachable!(),
+                };
+                self.restart_with_phase(
+                    config,
+                    self.baseline,
+                    reports,
+                    client,
+                    (
+                        "engine_resize_fallback",
+                        "Restore the profiled vLLM sequence slots",
+                    ),
+                )
+                .await
+                .with_context(|| {
+                    format!("could not restore the profiled engine after resizing failed: {reason}")
+                })?;
+                let phase = Phase::start(
+                    reports,
+                    "sequence_sizing",
+                    "Size worker sequence slots",
+                    None,
+                    None,
+                )
+                .await;
+                phase
+                    .skipped(format!(
+                        "Kept {} sequence slots after resizing failed: {reason}",
+                        self.baseline.max_num_seqs
+                    ))
+                    .await;
+                Ok(())
+            }
+        }
+    }
+
     pub async fn verify_weights(&self, reports: &mpsc::Sender<Report>) -> Result<usize> {
         let missing = stream::iter(&self.files)
             .map(|file| async move {
@@ -538,17 +624,18 @@ pub async fn start(
     } else {
         Vec::new()
     };
-    Ok((
-        Engine {
-            docker,
-            baseline,
-            files,
-            root: root.to_path_buf(),
-            patch_mounts,
-            runtime_cache,
-        },
-        reclaim,
-    ))
+    let mut engine = Engine {
+        docker,
+        baseline,
+        files,
+        root: root.to_path_buf(),
+        patch_mounts,
+        runtime_cache,
+    };
+    if config.automatic_capacity {
+        engine.resize_for_cache(config, reports, client).await?;
+    }
+    Ok((engine, reclaim))
 }
 
 #[expect(
@@ -568,7 +655,7 @@ async fn start_profiles(
     let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
     let mut tuned = EngineProfile::tuned(model_in_ram);
     if config.capacity.kv_cache_gib == 0 {
-        tuned.gpu_memory_percent = Some(95);
+        tuned.gpu_memory_percent = Some(profile::AUTO_GPU_MEMORY_PERCENT);
         // Include image encoder workspace when sizing the KV pool.
         tuned.skip_mm_profiling = false;
     }

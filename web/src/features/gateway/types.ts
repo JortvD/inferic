@@ -31,7 +31,16 @@ export type OfferExclusion =
   | "no_compatible_image"
   | "image_check_unavailable";
 
+export interface EffectiveCapacity {
+  active_requests: number;
+  total_requests: number;
+  kv_capacity_tokens: number | null;
+  worker_sequence_slots: number | null;
+  using_fallback: boolean;
+}
+
 export interface CapacitySettings {
+  sizing: "automatic" | "manual";
   active_requests: number;
   total_requests: number;
   worker: {
@@ -91,6 +100,7 @@ export interface GatewayStatus {
   inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };
   inference_limits: InferenceLimits;
   capacity: CapacitySettings;
+  effective_capacity: EffectiveCapacity;
   gpu_scores: Record<string, number>;
   spot_penalty: SpotPenaltySettings;
 }

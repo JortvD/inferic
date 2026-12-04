@@ -459,10 +459,21 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
             schedule.status(jiff::Timestamp::now()),
         )
     };
-    let (capacity, inference_settings, inference_limits) = {
+    let (capacity, effective_capacity, inference_settings, inference_limits) = {
         let capacity = *app.capacity.lock().unwrap();
         let settings = *app.inference.lock().unwrap();
-        (capacity, settings, settings.limits(capacity.worker))
+        let effective = capacity.effective(
+            app.ready
+                .borrow()
+                .as_ref()
+                .and_then(|worker| worker.engine_capacity()),
+        );
+        (
+            capacity,
+            effective,
+            settings,
+            settings.limits(capacity.worker),
+        )
     };
     let current = current_worker(&app)?;
     let planned_migration = app.migration.lock().unwrap().settings;
@@ -497,6 +508,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "planned_migration": planned_migration,
         "migration_candidate": migration_candidate,
         "capacity": capacity,
+        "effective_capacity": effective_capacity,
         "inference_settings": inference_settings,
         "inference_limits": inference_limits,
     })))
@@ -1184,7 +1196,7 @@ async fn save_capacity(
         .validate()
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     let _admission = app.benchmark.lock().unwrap();
-    let mut capacity = app.capacity.lock().unwrap();
+    let capacity = *app.capacity.lock().unwrap();
     let inference = *app.inference.lock().unwrap();
     inference
         .validate(settings.worker)
@@ -1197,8 +1209,8 @@ async fn save_capacity(
     app.store
         .put(capacity::SETTING, &settings)
         .map_err(internal)?;
-    app.active.resize(settings.active_requests);
-    app.admission.resize(settings.total_requests);
+    let mut capacity = app.capacity.lock().unwrap();
+    app.apply_capacity(settings, app.ready.borrow().as_deref());
     *capacity = settings;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1210,8 +1222,8 @@ async fn save_inference(
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
     let _admission = app.benchmark.lock().unwrap();
-    let capacity = app.capacity.lock().unwrap();
-    let mut inference = app.inference.lock().unwrap();
+    let capacity = *app.capacity.lock().unwrap();
+    let inference = *app.inference.lock().unwrap();
     settings
         .validate(capacity.worker)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
@@ -1223,7 +1235,7 @@ async fn save_inference(
     app.store
         .put(inference::SETTING, &settings)
         .map_err(internal)?;
-    *inference = settings;
+    *app.inference.lock().unwrap() = settings;
     Ok(StatusCode::NO_CONTENT)
 }
 

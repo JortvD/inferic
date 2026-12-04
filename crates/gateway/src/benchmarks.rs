@@ -219,14 +219,7 @@ pub async fn report(app: &Shared, worker: &Arc<Worker>, id: Uuid, event: Event) 
     {
         if !terminal.restored {
             worker.stop_accepting();
-            app.ready.send_if_modified(|ready| {
-                if ready.as_ref().is_some_and(|w| w.id == worker_id) {
-                    ready.take();
-                    true
-                } else {
-                    false
-                }
-            });
+            app.clear_ready_if(|w| w.id == worker_id);
             if let Some(slot) = app
                 .slot
                 .lock()

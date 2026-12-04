@@ -466,7 +466,7 @@ impl<'a> Candidate<'a> {
                 crate::worker::prepare_handoff(app, worker.id);
             }
             *active = candidate.take();
-            app.ready.send_replace(Some(ready.clone()));
+            app.set_ready(Some(ready.clone()));
             Ok(())
         }) else {
             return Ok(Progress::Waiting);
@@ -626,7 +626,7 @@ mod tests {
                 .unwrap();
             app.store.worker_ready(record.id, 100).unwrap();
             *app.slot.lock().unwrap() = Some(slot);
-            app.ready.send_replace(Some(worker.clone()));
+            app.set_ready(Some(worker.clone()));
         }
         (record, worker, events, output)
     }
@@ -785,7 +785,7 @@ mod tests {
         assert!(matches!(promoted, Progress::Promoted(_)));
         assert_eq!(app.ready.borrow().as_ref().unwrap().id, ready_record.id);
 
-        app.ready.send_replace(None);
+        app.set_ready(None);
         app.slot.lock().unwrap().take();
         app.draining.lock().unwrap().clear();
         app.demand.store(0, Ordering::Release);

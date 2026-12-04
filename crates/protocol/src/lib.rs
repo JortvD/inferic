@@ -153,9 +153,24 @@ pub struct WorkerConfig {
     #[serde(default)]
     pub capacity: WorkerCapacity,
     #[serde(default)]
+    pub automatic_capacity: bool,
+    #[serde(default)]
     pub handoff: HandoffSettings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrap: Option<BootstrapObject>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct EngineCapacity {
+    pub kv_capacity_tokens: Option<u64>,
+    pub max_num_seqs: u32,
+}
+
+impl EngineCapacity {
+    pub fn coding_slots(kv_capacity_tokens: u64) -> u64 {
+        // Use 80% of group-aware capacity and plan for 200 Ki tokens per agent.
+        (kv_capacity_tokens / 256_000).max(1)
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -508,6 +523,8 @@ pub enum Report {
     },
     Ready {
         context: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        engine_capacity: Option<EngineCapacity>,
     },
     WorkerPhase {
         update: WorkerPhase,

@@ -57,6 +57,32 @@ pub(crate) struct App {
 }
 
 impl App {
+    pub(crate) fn apply_capacity(&self, settings: CapacitySettings, worker: Option<&Worker>) {
+        let limits = settings.effective(worker.and_then(Worker::engine_capacity));
+        self.active.resize(limits.active_requests);
+        self.admission.resize(limits.total_requests);
+    }
+
+    pub(crate) fn set_ready(&self, worker: Option<Arc<Worker>>) {
+        let settings = self.capacity.lock().unwrap();
+        self.apply_capacity(*settings, worker.as_deref());
+        self.ready.send_replace(worker);
+    }
+
+    pub(crate) fn clear_ready_if(&self, matches: impl FnOnce(&Arc<Worker>) -> bool) {
+        let settings = self.capacity.lock().unwrap();
+        if self.ready.send_if_modified(|ready| {
+            if ready.as_ref().is_some_and(matches) {
+                ready.take();
+                true
+            } else {
+                false
+            }
+        }) {
+            self.apply_capacity(*settings, None);
+        }
+    }
+
     pub(crate) fn inference_limits(&self) -> crate::inference::Limits {
         let capacity = self.capacity.lock().unwrap();
         self.inference.lock().unwrap().limits(capacity.worker)

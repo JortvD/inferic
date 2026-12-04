@@ -745,6 +745,7 @@ mod tests {
             revision: String::new(),
             context: 1,
             capacity: Default::default(),
+            automatic_capacity: false,
             handoff: Default::default(),
             bootstrap: None,
         };

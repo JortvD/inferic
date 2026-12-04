@@ -63,7 +63,7 @@ export default function InferenceSettings() {
           </Field>
         </div>
       </SettingsForm>
-      <CapacityForm capacity={status.capacity} refresh={refresh} />
+      <CapacityForm key={status.capacity.sizing} capacity={status.capacity} effective={status.effective_capacity} refresh={refresh} />
     </>
   );
 }

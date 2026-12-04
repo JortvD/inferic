@@ -142,8 +142,8 @@ async fn run_until_termination(
                 if benchmark_available {
                     send_report(&mut connected, &Report::BenchmarkAvailable).await?;
                 }
-                if let Some(context) = ready {
-                    send_report(&mut connected, &Report::Ready { context }).await?;
+                if let Some((context, engine_capacity)) = ready {
+                    send_report(&mut connected, &Report::Ready { context, engine_capacity }).await?;
                 }
             }
             let mut ping = tokio::time::interval(Duration::from_secs(15));
@@ -452,7 +452,13 @@ fn startup_snapshot(report: &Report) -> Option<Report> {
             update: update.clone(),
         }),
         Report::Resources { sample } => Some(Report::Resources { sample: *sample }),
-        Report::Ready { context } => Some(Report::Ready { context: *context }),
+        Report::Ready {
+            context,
+            engine_capacity,
+        } => Some(Report::Ready {
+            context: *context,
+            engine_capacity: *engine_capacity,
+        }),
         Report::EngineRecovering => Some(Report::EngineRecovering),
         Report::BenchmarkAvailable => Some(Report::BenchmarkAvailable),
         _ => None,
@@ -462,12 +468,15 @@ fn startup_snapshot(report: &Report) -> Option<Report> {
 fn remember_startup(
     report: Report,
     phases: &mut Vec<inferic_protocol::WorkerPhase>,
-    ready: &mut Option<u32>,
+    ready: &mut Option<(u32, Option<inferic_protocol::EngineCapacity>)>,
     resources: &mut Option<inferic_protocol::WorkerResources>,
     benchmark_available: &mut bool,
 ) {
     match report {
-        Report::Ready { context } => *ready = Some(context),
+        Report::Ready {
+            context,
+            engine_capacity,
+        } => *ready = Some((context, engine_capacity)),
         Report::EngineRecovering => {
             *ready = None;
             *benchmark_available = false;
@@ -513,6 +522,7 @@ mod tests {
             revision: String::new(),
             context: 65536,
             capacity: Default::default(),
+            automatic_capacity: false,
             handoff: Default::default(),
             bootstrap: None,
         }
@@ -690,7 +700,10 @@ mod tests {
                 .await
                 .unwrap();
             reports
-                .send(Report::Ready { context: 65536 })
+                .send(Report::Ready {
+                    context: 65536,
+                    engine_capacity: None,
+                })
                 .await
                 .unwrap();
             assert!(matches!(receive(&mut socket).await, Report::Ready { .. }));
@@ -727,7 +740,7 @@ mod tests {
                 reconnect.await.unwrap();
                 let mut second = accept_async(listener.accept().await.unwrap().0).await.unwrap();
                 assert!(matches!(receive(&mut second).await, Report::WorkerPhase { update } if update.status == PhaseStatus::Done));
-                assert!(matches!(receive(&mut second).await, Report::Ready { context: 65536 }));
+                assert!(matches!(receive(&mut second).await, Report::Ready { context: 65536, engine_capacity: None }));
             });
             let (report, mut outgoing) = mpsc::channel(16);
             let (commands, _incoming) = mpsc::channel(16);
@@ -738,7 +751,7 @@ mod tests {
             report.send(phase(PhaseStatus::Running)).await.unwrap();
             did_close.await.unwrap();
             report.send(phase(PhaseStatus::Done)).await.unwrap();
-            report.send(Report::Ready { context: 65536 }).await.unwrap();
+            report.send(Report::Ready { context: 65536, engine_capacity: None }).await.unwrap();
             resume.send(()).unwrap();
             server.await.unwrap();
             drop(report);
@@ -777,7 +790,7 @@ mod tests {
             assert!(matches!(receive(&mut socket).await, Report::ControlAck { sequence: 1 }));
 
             reports.send(Report::EngineRecovering).await.unwrap();
-            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            reports.send(Report::Ready { context: 65536, engine_capacity: None }).await.unwrap();
             // Both writes reached the old socket, but the Gateway did not apply
             // either report before the transport went away.
             receive(&mut socket).await;
@@ -792,7 +805,7 @@ mod tests {
                 receive(&mut socket).await,
                 Report::Reliable { sequence: 1, message } if matches!(*message, Report::EngineRecovering)
             ));
-            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536, engine_capacity: None }));
             socket
                 .send(Message::Text(
                     serde_json::to_string(&Command::ControlAck { sequence: 1 })
@@ -807,7 +820,7 @@ mod tests {
                 .await
                 .unwrap();
             assert!(matches!(receive(&mut socket).await, Report::ControlAck { sequence: 1 }));
-            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536, engine_capacity: None }));
             drop(reports);
             transport.await.unwrap().unwrap();
         })
@@ -831,13 +844,13 @@ mod tests {
             let mut socket = accept_async(listener.accept().await.unwrap().0)
                 .await
                 .unwrap();
-            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            reports.send(Report::Ready { context: 65536, engine_capacity: None }).await.unwrap();
             assert!(matches!(receive(&mut socket).await, Report::Ready { .. }));
             socket.close(None).await.unwrap();
             attachment.wait_for(|attached| !*attached).await.unwrap();
 
             reports.send(Report::EngineRecovering).await.unwrap();
-            reports.send(Report::Ready { context: 65536 }).await.unwrap();
+            reports.send(Report::Ready { context: 65536, engine_capacity: None }).await.unwrap();
             // The one-slot channel must be drained before the handshake completes.
             drop(reports.reserve().await.unwrap());
             let mut socket = accept_async(listener.accept().await.unwrap().0)
@@ -847,7 +860,7 @@ mod tests {
                 receive(&mut socket).await,
                 Report::Reliable { sequence: 1, message } if matches!(*message, Report::EngineRecovering)
             ));
-            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536 }));
+            assert!(matches!(receive(&mut socket).await, Report::Ready { context: 65536, engine_capacity: None }));
             drop(reports);
             transport.await.unwrap().unwrap();
         })

@@ -72,6 +72,7 @@ async fn main() -> Result<()> {
     let store = store::Store::open(std::path::Path::new(&env("INFERIC_DB", "inferic.sqlite3")))?;
     let capacity: capacity::CapacitySettings = store.get(capacity::SETTING)?.unwrap_or_default();
     capacity.validate().map_err(anyhow::Error::msg)?;
+    let effective = capacity.effective(None);
     let inference: inference::Settings = store.get(inference::SETTING)?.unwrap_or_default();
     inference
         .validate(capacity.worker)
@@ -122,8 +123,8 @@ async fn main() -> Result<()> {
         wake: Notify::new(),
         capacity: Mutex::new(capacity),
         inference: Mutex::new(inference),
-        admission: capacity::Limit::new(capacity.total_requests),
-        active: capacity::Limit::new(capacity.active_requests),
+        admission: capacity::Limit::new(effective.total_requests),
+        active: capacity::Limit::new(effective.active_requests),
         paused: AtomicBool::new(paused),
         budget: watch::channel(Default::default()).0,
         installing: AtomicBool::new(false),

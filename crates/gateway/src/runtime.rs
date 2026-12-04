@@ -458,7 +458,8 @@ async fn open_worker_slot(
     {
         return Ok(None);
     }
-    let capacity = app.capacity.lock().unwrap().worker;
+    let capacity_settings = *app.capacity.lock().unwrap();
+    let capacity = capacity_settings.launch_worker();
     let context = app
         .inference
         .lock()
@@ -471,6 +472,7 @@ async fn open_worker_slot(
         &token,
         WorkerMode::Infer,
         capacity,
+        capacity_settings.sizing == crate::capacity::Sizing::Automatic,
         context,
         *app.handoff.lock().unwrap(),
         bootstrap,
@@ -545,14 +547,7 @@ fn enqueue_cleanup(app: &Shared, record: &SlotRecord, reason: &str, end: WorkerE
     };
     app.store.worker_releasing(record.id, reason, end)?;
     app.store.enqueue_worker_cleanup(record, key)?;
-    app.ready.send_if_modified(|ready| {
-        if ready.as_ref().is_some_and(|worker| worker.id == record.id) {
-            ready.take();
-            true
-        } else {
-            false
-        }
-    });
+    app.clear_ready_if(|worker| worker.id == record.id);
     if slot
         .as_ref()
         .is_some_and(|slot| slot.record.id == record.id)
@@ -620,7 +615,7 @@ fn finish_worker_role(
         {
             app.store.transition_workers(Some(record.id), None)?;
             worker.stop_accepting();
-            app.ready.send_replace(None);
+            app.set_ready(None);
             app.draining
                 .lock()
                 .unwrap()
@@ -637,7 +632,7 @@ fn finish_worker_role(
         {
             app.store.transition_workers(Some(record.id), None)?;
             // No other worker is serving at this point. A viable candidate can take over.
-            app.ready.send_replace(None);
+            app.set_ready(None);
             app.draining
                 .lock()
                 .unwrap()
@@ -760,7 +755,7 @@ async fn attribute_shutdown(
 }
 
 async fn cleanup(app: &Shared, cloud: &installer::Installation, record: &SlotRecord) -> Result<()> {
-    app.ready.send_replace(None);
+    app.set_ready(None);
     app.slot.lock().unwrap().take();
     state(app, "cleaning_up", None);
     release_resources(app, cloud, record).await
@@ -1078,12 +1073,7 @@ async fn run_worker(
                     }
                 }
                 Some(SlotEvent::ControlDetached(reason)) => {
-                    app.ready.send_if_modified(|ready| {
-                        if ready.as_ref().is_some_and(|worker| worker.id == id) {
-                            ready.take();
-                            true
-                        } else { false }
-                    });
+                    app.clear_ready_if(|worker| worker.id == id);
                     idle_since = None;
                     replacement_ready = None;
                     reconnect_deadline = Some(Instant::now() + Duration::from_secs(inferic_protocol::control::ACTIVE_GRACE_SECS));
@@ -1268,7 +1258,7 @@ fn publish_ready(app: &Shared, worker: Arc<worker::Worker>, began: Instant) -> b
         app.store
             .worker_ready(worker.id, (now - began).as_millis() as u64),
     );
-    app.ready.send_replace(Some(worker));
+    app.set_ready(Some(worker));
     state(app, "ready", None);
     true
 }

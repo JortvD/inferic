@@ -70,13 +70,12 @@ async fn main() -> Result<()> {
     let (commands, incoming) = mpsc::channel::<Command>(sequences.max(16));
     let (notice, notified) = watch::channel(None);
     let inference = config.mode == WorkerMode::Infer;
-    let (serving, serving_state) = watch::channel(false);
+    let (serving, serving_state) = watch::channel(None);
     if inference {
         let reports = reports.clone();
         let client = engine_client()?;
-        let max_num_seqs = config.capacity.max_num_seqs;
         tokio::spawn(async move {
-            resources::sample(&reports, client, serving_state, max_num_seqs).await;
+            resources::sample(&reports, client, serving_state).await;
         });
     }
     let (attached, mut attachment) = watch::channel(false);
@@ -130,7 +129,7 @@ async fn service(
     reports: &mpsc::Sender<Report>,
     mut commands: mpsc::Receiver<Command>,
     mut notice: watch::Receiver<Option<Instant>>,
-    serving: watch::Sender<bool>,
+    serving: watch::Sender<Option<u32>>,
 ) -> Result<()> {
     let root = Path::new("/var/lib/inferic");
     if config.mode == WorkerMode::Stage {
@@ -211,12 +210,14 @@ async fn service(
         finished: Arc::default(),
     };
     tracing::info!(context = config.context, "worker is ready for inference");
+    let engine_capacity = engine.measured_capacity(&inference.client).await;
     reports
         .send(Report::Ready {
             context: config.context,
+            engine_capacity: Some(engine_capacity),
         })
         .await?;
-    serving.send_replace(true);
+    serving.send_replace(Some(engine_capacity.max_num_seqs));
     let mut tasks = Requests::default();
     let mut outgoing = None;
     let (drain_window, export_window) = config.handoff.export_window();
@@ -260,7 +261,7 @@ async fn service(
                 for (_, (task, _)) in tasks.0.drain() {
                     task.abort();
                 }
-                serving.send_replace(false);
+                serving.send_replace(None);
                 reports.send(Report::EngineRecovering).await?;
                 let oom = error.is::<engine::GpuOom>();
                 let profile = {
@@ -283,8 +284,9 @@ async fn service(
                     engine.runtime_cache = None;
                 }
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
-                reports.send(Report::Ready { context: config.context }).await?;
-                serving.send_replace(true);
+                let engine_capacity = engine.measured_capacity(&inference.client).await;
+                reports.send(Report::Ready { context: config.context, engine_capacity: Some(engine_capacity) }).await?;
+                serving.send_replace(Some(engine_capacity.max_num_seqs));
                 reports.send(Report::BenchmarkAvailable).await?;
                 continue;
             },
@@ -385,7 +387,7 @@ async fn service(
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
             {
                 drop(engine_exit);
-                serving.send_replace(false);
+                serving.send_replace(None);
                 benchmark::service(
                     id,
                     mode,
@@ -409,7 +411,7 @@ async fn service(
                     )
                     .await;
                 }
-                serving.send_replace(true);
+                serving.send_replace(Some(engine.baseline.max_num_seqs));
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
             }
             Command::BenchmarkStart { id, .. } => {

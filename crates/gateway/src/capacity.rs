@@ -1,13 +1,23 @@
-use inferic_protocol::WorkerCapacity;
+use inferic_protocol::{EngineCapacity, WorkerCapacity};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use tokio::sync::{AcquireError, OwnedSemaphorePermit, Semaphore, TryAcquireError};
 
 pub(crate) const SETTING: &str = "request_capacity";
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Sizing {
+    #[default]
+    Manual,
+    Automatic,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct CapacitySettings {
+    #[serde(default)]
+    pub sizing: Sizing,
     pub active_requests: usize,
     pub total_requests: usize,
     pub worker: WorkerCapacity,
@@ -16,6 +26,7 @@ pub(crate) struct CapacitySettings {
 impl Default for CapacitySettings {
     fn default() -> Self {
         Self {
+            sizing: Sizing::Automatic,
             active_requests: 16,
             total_requests: 32,
             worker: WorkerCapacity::default(),
@@ -23,7 +34,47 @@ impl Default for CapacitySettings {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct EffectiveCapacity {
+    pub active_requests: usize,
+    pub total_requests: usize,
+    pub kv_capacity_tokens: Option<u64>,
+    pub worker_sequence_slots: Option<u32>,
+    pub using_fallback: bool,
+}
+
 impl CapacitySettings {
+    pub fn effective(self, engine: Option<EngineCapacity>) -> EffectiveCapacity {
+        let kv_capacity_tokens = engine.and_then(|capacity| capacity.kv_capacity_tokens);
+        let worker_sequence_slots = engine.map(|capacity| capacity.max_num_seqs.max(1));
+        let automatic = self.sizing == Sizing::Automatic;
+        let (active_requests, total_requests) = if automatic {
+            let active = kv_capacity_tokens.map_or(4, EngineCapacity::coding_slots);
+            let active = active.min(u64::from(worker_sequence_slots.unwrap_or(4))) as usize;
+            (active, (active * 5).div_ceil(3))
+        } else {
+            (self.active_requests, self.total_requests)
+        };
+        EffectiveCapacity {
+            active_requests,
+            total_requests,
+            kv_capacity_tokens,
+            worker_sequence_slots,
+            using_fallback: automatic && kv_capacity_tokens.is_none(),
+        }
+    }
+
+    pub fn launch_worker(self) -> WorkerCapacity {
+        if self.sizing == Sizing::Automatic {
+            WorkerCapacity {
+                max_num_seqs: WorkerCapacity::default().max_num_seqs,
+                ..self.worker
+            }
+        } else {
+            self.worker
+        }
+    }
+
     pub fn validate(self) -> Result<(), &'static str> {
         if !(1..=512).contains(&self.active_requests)
             || !(self.active_requests..=1024).contains(&self.total_requests)
@@ -33,7 +84,7 @@ impl CapacitySettings {
             );
         }
         self.worker.validate()?;
-        if self.worker.max_num_seqs < self.active_requests as u32 {
+        if self.sizing == Sizing::Manual && self.worker.max_num_seqs < self.active_requests as u32 {
             return Err("Worker sequence slots must cover the gateway's active request limit.");
         }
         Ok(())
@@ -129,6 +180,43 @@ fn retire(state: &mut LimitState, permit: OwnedSemaphorePermit) -> Option<OwnedS
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn automatic_limits_follow_cache_capacity_and_initialized_sequence_slots() {
+        let settings = CapacitySettings::default();
+        assert_eq!(settings.sizing, Sizing::Automatic);
+        for (tokens, slots, active, admitted) in [
+            (None, 16, 4, 7),
+            (Some(1), 16, 1, 2),
+            (Some(1_000_000), 16, 3, 5),
+            (Some(2_000_000), 16, 7, 12),
+            (Some(8_000_000), 64, 31, 52),
+            (Some(8_000_000), 16, 16, 27),
+        ] {
+            let limits = settings.effective(Some(EngineCapacity {
+                kv_capacity_tokens: tokens,
+                max_num_seqs: slots,
+            }));
+            assert_eq!(
+                (limits.active_requests, limits.total_requests),
+                (active, admitted)
+            );
+            assert_eq!(limits.using_fallback, tokens.is_none());
+        }
+    }
+
+    #[test]
+    fn saved_limits_without_a_sizing_mode_keep_manual_admission() {
+        let settings: CapacitySettings = serde_json::from_value(serde_json::json!({
+            "active_requests": 24, "total_requests": 40,
+            "worker": {"max_num_seqs": 24, "max_num_batched_tokens": 4096, "kv_cache_gib": 0},
+        }))
+        .unwrap();
+        assert_eq!(settings.sizing, Sizing::Manual);
+        let limits = settings.effective(None);
+        assert_eq!((limits.active_requests, limits.total_requests), (24, 40));
+        assert!(!limits.using_fallback);
+    }
 
     #[tokio::test]
     async fn resize_retires_in_use_permits_and_leaves_existing_work_alive() {

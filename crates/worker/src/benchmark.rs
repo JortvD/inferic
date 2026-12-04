@@ -221,7 +221,12 @@ impl Session<'_> {
         self.planned = vec!["baseline"];
         self.planned.extend_from_slice(profile::SIMPLE);
         if self.mode == Mode::Deep {
-            self.planned.extend_from_slice(profile::DEEP);
+            self.planned.extend(
+                profile::DEEP
+                    .iter()
+                    .copied()
+                    .filter(|id| *id != "larger_kv" || baseline.gpu_memory_percent.is_none()),
+            );
             self.planned.push("combined");
         }
         self.coverage().await?;

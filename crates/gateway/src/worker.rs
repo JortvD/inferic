@@ -92,6 +92,7 @@ pub(crate) struct Worker {
     pub(crate) id: Uuid,
     pub(crate) send: mpsc::UnboundedSender<Command>,
     requests: Mutex<WorkerRequests>,
+    engine_capacity: Mutex<Option<inferic_protocol::EngineCapacity>>,
     pub(crate) benchmark_available: AtomicBool,
     pub(crate) planned_drain: AtomicBool,
 }
@@ -145,7 +146,16 @@ impl Worker {
                 assigned: false,
                 pending: HashMap::new(),
             }),
+            engine_capacity: Mutex::default(),
         }
+    }
+
+    pub(crate) fn engine_capacity(&self) -> Option<inferic_protocol::EngineCapacity> {
+        *self.engine_capacity.lock().unwrap()
+    }
+
+    pub(crate) fn set_engine_capacity(&self, capacity: Option<inferic_protocol::EngineCapacity>) {
+        *self.engine_capacity.lock().unwrap() = capacity;
     }
 
     pub(crate) fn benchmark_eligible(&self) -> bool {
@@ -1112,17 +1122,7 @@ async fn worker_socket(
                         Report::EngineRecovering => {
                             app.metrics.clear_worker_sample(id);
                             worker.online(false);
-                            app.ready.send_if_modified(|ready| {
-                                if ready
-                                    .as_ref()
-                                    .is_some_and(|candidate| Arc::ptr_eq(candidate, &worker))
-                                {
-                                    ready.take();
-                                    true
-                                } else {
-                                    false
-                                }
-                            });
+                            app.clear_ready_if(|candidate| Arc::ptr_eq(candidate, &worker));
                             let _ = events.0.send(SlotEvent::EngineRecovering);
                             worker.announce(|| WorkerEvent::EngineRestart);
                         }
@@ -1155,8 +1155,12 @@ async fn worker_socket(
                                 sample,
                             ));
                         }
-                        Report::Ready { context } => {
+                        Report::Ready {
+                            context,
+                            engine_capacity,
+                        } => {
                             if context == app.inference_limits().context_window {
+                                worker.set_engine_capacity(engine_capacity);
                                 worker.online(true);
                                 worker.announce(|| WorkerEvent::Wait {
                                     kind: WaitKind::WorkerReconnect,
@@ -1350,17 +1354,7 @@ async fn worker_socket(
             };
             slot.connected = false;
             let assigned = worker.requests.lock().unwrap().assigned;
-            app.ready.send_if_modified(|ready| {
-                if ready
-                    .as_ref()
-                    .is_some_and(|ready| Arc::ptr_eq(ready, &worker))
-                {
-                    ready.take();
-                    true
-                } else {
-                    false
-                }
-            });
+            app.clear_ready_if(|ready| Arc::ptr_eq(ready, &worker));
             if assigned {
                 worker.announce(|| WorkerEvent::Wait {
                     kind: WaitKind::WorkerReconnect,
@@ -1393,17 +1387,7 @@ async fn worker_socket(
     if !preempting && !app.draining.lock().unwrap().contains_key(&id) {
         release_handoff_checkpoint(&app, id);
     }
-    app.ready.send_if_modified(|ready| {
-        if ready
-            .as_ref()
-            .is_some_and(|ready| Arc::ptr_eq(ready, &worker))
-        {
-            ready.take();
-            true
-        } else {
-            false
-        }
-    });
+    app.clear_ready_if(|ready| Arc::ptr_eq(ready, &worker));
     if let Some(reason) = disconnect {
         {
             record_spot(app.store.worker_log(

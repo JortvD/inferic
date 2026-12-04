@@ -23,7 +23,9 @@ The Compose build builds a checksum-pinned Rust frontend from the Qwen4 vLLM sou
 
 ## Placement and cold startup
 
-- Confirm `/v1/models` and generated client settings report the default 262,144-token context with the automatic KV budget.
+- With no ready worker, verify that `/v1/models` advertises the configured agent context. Confirm that generated Codex settings use 262,144 context tokens and a 229,376-token compaction threshold by default, and verify a saved override.
+- Cold-start the smallest supported GPU and a GPU with enough KV cache for the native window. Record the vLLM model endpoint, `/v1/models`, and the active worker limit in **Settings → Inference**. Verify that they agree and that the larger worker reaches 1,048,576 tokens. Test a request near each resolved limit, then restart vLLM and compare all three readings again. Repeat with a smaller explicit KV budget to exercise a KV-limited worker. Run a benchmark and verify that candidates share its resolved context and the restored engine uses automatic context.
+- During a replacement on a smaller worker, confirm that a request exhausting its context reports a context error. Repeat with an explicit output cap reached before the worker’s context limit.
 - Record the eligible offers before each launch and check the chosen hourly price against the dashboard. Confirm the GPU remains stopped before the first inference request and is deleted after the idle timeout.
 - Run at least three cold starts with empty guest disks on each supported GPU family. Compare time to first output with the previous build in the same region and on the same preset. Repeat with the bucket in another region. Record placement and capacity waits separately.
 - In Workers, compare **Download and verify model weights** and **Pull and unpack the pinned vLLM image**. These phases overlap. Record their combined wall time, the Docker preparation time, and whether the pull used the containerd Transfer Service. Compare the zstd image with eight concurrent unpacks against the previous gzip image on the same preset.
@@ -31,11 +33,16 @@ The Compose build builds a checksum-pinned Rust frontend from the Qwen4 vLLM sou
 - Verify over-cap and unavailable offers fall through to the next eligible project or produce a capacity wait. Let one capacity wait run to the request’s worker-wait deadline.
 - On a B200 and the smallest eligible GPU, cold-start with automatic KV sizing, confirm the resolved cache capacity, and run text and image requests. On the B200, hold 16 concurrent long-context turns through a burst of cold prompts. Record aggregate output throughput, p95 time to first useful output, and stream gaps. Confirm an explicit KV budget still takes precedence.
 
+## Tax and spending
+
+- Compare measured GPU, disk, object storage, operation, and transfer charges with tax unset, at 0%, and at a fractional rate. Reopen an earlier period and verify that request, token, live, and benchmark estimates reflect the current rate. Confirm that missing usage remains visible and that spot quotes and placement still use before-tax values.
+- Use measured GPU time to reach exactly 80% and 100% of daily and monthly limits after tax. Save a rate that crosses a threshold in the current period and verify warning or blocking behavior without waiting for another GPU allocation.
+
 ## Preemption and recovery
 
 - While Codex is streaming, stop the active GPU VM from the Nebius console. Repeat before first output, mid-text, mid-reasoning, during streamed tool arguments, and with multiple turns in flight.
 - Where multiple GPU types or regions qualify, arrange a price or capacity difference that causes the replacement to use a different GPU or region. Confirm the second worker reads the same manifest, the original Codex stream continues, and the client receives each text fragment or completed tool call once.
-- Record at least three time-to-resume measurements using the dashboard's recovery timing. Record capacity waits separately from artifact and engine startup phases.
+- Record at least three time-to-resume measurements using the dashboard’s recovery timing. Compare warm requests, cold starts, capacity waits, worker loss, GPU import and fallback, cancellation, and historical requests in the timeline. Check desktop and mobile layouts, zoom, fit, stage details, and keyboard selection in **Chronological steps**.
 
 - Run the copied Codex command and wait for readiness before sending a prompt. Verify the default five-minute startup warm timeout, then repeat with a shorter custom timeout. Send a prompt on a separate run and verify the standard idle timeout takes over.
 - With a worker serving requests, configure GPU scores so an eligible alternate offer clears the planned migration threshold. Verify that new requests continue to reach the original worker throughout replacement startup and move to the replacement at cutover. Confirm active streams finish or recover through checkpoint handoff, the migration appears in both workers’ history, and the original VM is released. Repeat with an unavailable replacement and verify the original worker continues serving.

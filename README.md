@@ -4,9 +4,9 @@ Inferic is a self-hosted inference gateway built to keep requests running when l
 
 The gateway and dashboard run on a host you manage. GPU workers run Qwen4-35B-A3B-FP8 on Nebius, with optional shutdown GPU checkpoints in private Nebius Object Storage. Connect Codex, Claude Code, OpenCode, or your own application through the inference API.
 
-Qwen4 workers require a single GPU with at least 80 GB of advertised VRAM. The default context limit is 262,144 tokens. New GPU workers download the pinned model directly from Hugging Face and verify it before serving.
+Qwen4 workers require a single GPU with at least 80 GB of advertised VRAM. vLLM selects a context window up to Qwen4’s native 1,048,576 tokens based on available KV cache. Codex defaults to 262,144 tokens with compaction at 229,376. New GPU workers download the pinned model directly from Hugging Face and verify it before serving.
 
-- **Control GPU costs.** Workers start on demand and shut down when idle. Set an hourly price cap and daily or monthly GPU spending limits.
+- **Control GPU costs.** Workers start on demand and shut down when idle. Set a before-tax hourly price cap, daily or monthly GPU spending limits, and an optional tax percentage for estimates and spending limits.
 - **Recover from worker interruptions.** Inferic can start a replacement worker and resume generation from gateway memory. The replacement can reuse a GPU checkpoint from shutdown or recompute its cache.
 - **See what happened.** The dashboard shows worker status, request attempts, checkpoint activity, and estimated costs.
 

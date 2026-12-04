@@ -43,16 +43,16 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 | Find past workers | **Workers → Worker history**. Filter by status, GPU, region, spot preemption, and UTC start date. |
 | Tune automatic GPU swaps | **Settings → Worker → Planned migration**. Enabled by default with a 20% minimum score-per-dollar improvement. |
 | Tune shutdown handoff | **Settings → Worker → Shutdown handoff**. New workers default to 20 seconds to drain, 30 seconds to export, 32 concurrent uploads, and an 8 GiB staging cache. The worker reserves the final eight seconds for gateway registration. When saved settings request more than 50 seconds of drain and export, the worker shortens the drain first. |
-| Diagnose a slow or interrupted request | **Requests** for timing across worker attempts and checkpoint activity |
+| Diagnose a slow or interrupted request | **Requests** for gateway, startup, inference, and recovery timing by worker attempt |
 | Keep a worker ready during office hours | **Settings → Worker → Warm schedule** |
 | Change how long a worker warmed by Codex waits for its first prompt | **Settings → Worker → Startup warm timeout**. Defaults to five minutes after readiness. |
 | Set price and placement rules | **Settings → GPU placement** for the GPU price cap, allowed regions, performance scores, and temporary offer penalties |
 | Change how long a new GPU allocation can take | **Settings → Worker → Allocation timeout**. Defaults to 120 seconds. |
 | Change how long a ready worker stays online without requests | **Settings → Worker → Idle timeout**. Defaults to 15 minutes. |
-| Set the model context window and when Codex compacts | **Settings → Inference**. Automatic values use the worker KV cache budget. |
+| Set the agent context window and when Codex compacts | **Settings → Inference**, which also shows the active worker’s resolved limit |
 | Limit GPU spending | **Settings → Costs → GPU spending limits** |
 | Send operational notifications | **Settings → Webhooks** |
-| Improve cost estimates | **Settings → Costs → Cloud cost rates** for disk, object storage, and transfer rates |
+| Improve cost estimates | **Settings → Costs → Cloud cost rates** for before-tax disk, object storage, and transfer rates and an optional tax percentage |
 | Manage credentials for a client | **Keys** to generate a key, check its usage and estimated cost, or select keys and choose **Revoke selected**. Administrators can filter by owner. |
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**. Automatic request capacity reserves 20% of vLLM’s measured KV capacity and budgets 204,800 tokens per active coding request. The admission limit is five-thirds of the active limit, rounded up. While capacity is unknown, the gateway allows up to four active and seven admitted requests. Saved manual settings remain available. A worker KV cache setting of 0 lets vLLM size its pool against a 97% GPU memory target, with a conservative fixed-budget fallback. Codex auto-compaction defaults to 229,376 tokens with a 262,144-token context. Recopy the dashboard command or update a saved Codex profile to apply the new threshold.
@@ -61,9 +61,15 @@ Planned migration compares fresh spot quotes for the serving GPU and eligible re
 
 Before a planned restart, select **Settings → Worker → Drain for restart** and wait for **Paused**. Use **Drain and pause** to keep requests paused across restarts until you select **Allow launches**.
 
-## GPU spending limits
+The worker starts with `--max-model-len auto`. vLLM resolves the largest context supported by its available KV cache, up to 1,048,576 tokens. Settings shows the resolved worker limit next to the independent agent settings. Benchmarks pin each candidate to the worker’s serving limit and restore automatic context selection afterward.
 
-Set either limit in **Settings → Costs → GPU spending limits**. Daily and monthly periods reset at midnight UTC at the start of the next day and month, respectively. Operators can leave either field blank to disable its limit. Estimates count recorded GPU allocation time, including idle time and shutdown, from the start of the current period. The dashboard identifies gaps in the estimate. Limits use known GPU spend and exclude disk, object storage, transfer, and other provider charges.
+On a request, select a timeline stage to see its duration, outcome, and worker. Use **Chronological steps** to reach closely spaced stages with the keyboard. vLLM queue and prefill durations are measured by the engine. Their placement on the gateway timeline is approximate. Historical requests show the evidence retained at the time.
+
+## Cloud costs and GPU spending limits
+
+In **Settings → Costs → Cloud cost rates**, enter before-tax unit rates and optionally set the tax percentage. A blank tax field shows before-tax estimates. Entering 0% explicitly marks estimates as tax-inclusive at a zero rate. The current rate applies to measured costs across all dates, including benchmark estimates. Provider quotes, offer comparisons, placement, and spot price caps use before-tax prices.
+
+Set either limit in **Settings → Costs → GPU spending limits**. Saving the tax percentage reevaluates both current periods, including their 80% warnings and cutoffs. Daily and monthly periods reset at midnight UTC at the start of the next day and month, respectively. Operators can leave either field blank to disable its limit. Estimates count recorded GPU allocation time, including idle time and shutdown, from the start of the current period. The dashboard identifies gaps in the estimate. Limits use known GPU spend and exclude disk, object storage, transfer, and other provider charges.
 
 At either limit, Inferic rejects new inference with HTTP 503 and code `inferic_spending_limit`. It releases queued requests from the queue, lets requests already running on the worker finish, and stops managed GPU workers. Spend can exceed the limit while requests finish or Nebius releases resources. When both limits allow inference again and cleanup is complete, the next request or active warm schedule can start a worker. Manual pause continues to apply.
 

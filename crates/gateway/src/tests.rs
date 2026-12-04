@@ -1798,7 +1798,7 @@ async fn dropping_the_response_cancels_generation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
+async fn cold_stream_has_heartbeats_until_the_worker_startup_deadline() {
     let dir = TestDir::new();
     let app = app(&dir);
     let response = public_router(app).oneshot(request()).await.unwrap();
@@ -1806,6 +1806,9 @@ async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
     let heartbeat = body.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&heartbeat).contains(": inferic"));
     tokio::time::advance(Duration::from_secs(601)).await;
+    let heartbeat = body.next().await.unwrap().unwrap();
+    assert!(String::from_utf8_lossy(&heartbeat).contains(": inferic"));
+    tokio::time::advance(Duration::from_secs(crate::runtime::WORKER_STARTUP_TIMEOUT_SECS)).await;
     let mut terminal = None;
     while let Some(frame) = body.next().await {
         if let Some(event) = sse_data(&frame.unwrap()).into_iter().next() {
@@ -1819,7 +1822,7 @@ async fn cold_stream_has_heartbeats_and_a_ten_minute_deadline() {
         terminal["response"]["error"],
         json!({
             "code": "inferic_inference_failed",
-            "message": "Nebius inference made no progress for ten minutes"
+            "message": "Nebius worker did not become ready before the startup deadline"
         })
     );
 }

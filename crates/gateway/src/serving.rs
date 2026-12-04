@@ -662,7 +662,9 @@ async fn stream(
             gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
             worker = wait_worker(&mut ready, previous_worker) => worker?,
             _ = output.closed() => return Ok("Cancelled"),
-            _ = sleep_until(worker_deadline) => return Err(timeout().into()),
+            _ = sleep_until(worker_deadline) => {
+                return Err("Nebius worker did not become ready before the startup deadline".into());
+            },
         };
         attempt_number += 1;
         let worker_id = worker.id;

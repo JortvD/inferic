@@ -39,8 +39,10 @@ impl Hub {
     }
 
     fn with_origin(client: Client, origin: Url, in_ram: bool) -> Self {
+        // Keep other shards eligible while the final ranges of a few shards finish.
+        // The global semaphore still caps concurrent transfers.
         let (files, connection_limit, ranges_per_file) =
-            if in_ram { (8, 64, 12) } else { (4, 12, 4) };
+            if in_ram { (32, 64, 8) } else { (4, 12, 4) };
         Self {
             client,
             origin,
@@ -251,7 +253,7 @@ mod tests {
         let ram = Hub::new(true).unwrap();
         assert_eq!(
             (ram.files, ram.connection_limit, ram.ranges_per_file),
-            (8, 64, 12)
+            (32, 64, 8)
         );
         let disk = Hub::new(false).unwrap();
         assert!(disk.connection_limit < ram.connection_limit);

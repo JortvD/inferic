@@ -4,7 +4,6 @@ use serde::{Deserialize, Serialize};
 
 pub(crate) const SETTING: &str = "inference_settings";
 const MIN_CONTEXT_WINDOW: u32 = 4096;
-const AUTO_COMPACT_LIMIT: u32 = 131_072;
 const GENERATION_HEADROOM: u32 = 32_768;
 // Allow for ten QSA layers plus the MTP layer, two K/V heads of 256
 // elements, and the per-layer index cache. This is above the NVFP4
@@ -43,9 +42,7 @@ impl Settings {
     fn compaction_limit(self, context_window: u32) -> u32 {
         let generation_headroom = GENERATION_HEADROOM.min(context_window / 2);
         self.auto_compact_token_limit.unwrap_or(
-            (context_window - generation_headroom)
-                .min(context_window.saturating_mul(9) / 10)
-                .min(AUTO_COMPACT_LIMIT),
+            (context_window - generation_headroom).min(context_window.saturating_mul(9) / 10),
         )
     }
 
@@ -91,6 +88,6 @@ mod tests {
         );
         let full = Settings::default().limits(WorkerCapacity::default());
         assert_eq!(full.context_window, MAX_CONTEXT_WINDOW);
-        assert_eq!(full.auto_compact_token_limit, 131_072);
+        assert_eq!(full.auto_compact_token_limit, 229_376);
     }
 }

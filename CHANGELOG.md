@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.3.0
+
 - Pin Qwen4-35B-A3B-FP8 and its matching vLLM runtime. New workers download and verify this snapshot during startup, with up to 64 Hugging Face connections across 32 RAM-backed shard jobs.
 - Serve inference through vLLM’s Rust API server, with token checkpoint replay for Responses, Chat Completions, and Messages.
 - Use NVFP4 attention KV and FP8 index KV with Qwen4. Start with full decode and piecewise prefill CUDA graphs and verify both capture sets before serving. Start the graph readiness timeout after weight verification and allow up to 18 minutes for a cold worker to become ready.

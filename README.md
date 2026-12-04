@@ -21,7 +21,7 @@ You'll need Docker Compose and OpenSSL on the gateway host, a Nebius tenant with
 Replace `https://inferic.example.com` with your public HTTPS origin.
 
 ```bash
-git clone --branch v0.2.1 https://github.com/JortvD/inferic.git
+git clone --branch v0.3.0 https://github.com/JortvD/inferic.git
 cd inferic
 ./setup.sh https://inferic.example.com
 docker compose up --build -d gateway

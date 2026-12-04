@@ -1,4 +1,3 @@
-pub(crate) mod fastokens;
 pub(crate) mod metrics;
 pub(crate) mod profile;
 mod runtime_cache;
@@ -251,7 +250,6 @@ pub struct Engine {
     pub baseline: EngineProfile,
     pub root: PathBuf,
     pub patch_mounts: Vec<String>,
-    pub tokenizer_probe: Option<Value>,
     pub(super) runtime_cache: Option<PathBuf>,
     files: Vec<Artifact>,
 }
@@ -520,7 +518,7 @@ pub async fn start(
     } else {
         tokio::try_join!(&mut model, inference).map(|((), checkpoint)| checkpoint)
     };
-    let (baseline, tokenizer_probe, runtime_cache) = match started {
+    let (baseline, runtime_cache) = match started {
         Ok(checkpoint) => checkpoint,
         Err(error) => {
             let _ = tokio::time::timeout(
@@ -547,7 +545,6 @@ pub async fn start(
             files,
             root: root.to_path_buf(),
             patch_mounts,
-            tokenizer_probe,
             runtime_cache,
         },
         reclaim,
@@ -567,48 +564,9 @@ async fn start_profiles(
     model_in_ram: bool,
     client: &Client,
     mut weights_ready: watch::Receiver<bool>,
-) -> Result<(EngineProfile, Option<Value>, Option<PathBuf>)> {
-    let tokenizer_phase = Phase::start(
-        reports,
-        "tokenizer_parity",
-        "Verify fastokens tokenizer parity",
-        None,
-        None,
-    )
-    .await;
-    let tokenizer_probe = match fastokens::prepare(docker, root, &config.image).await {
-        Ok(evidence) if fastokens::passed(&evidence) => {
-            tokenizer_phase
-                .done(
-                    Some(format!(
-                        "Fastokens {} passed all fixtures.",
-                        fastokens::VERSION
-                    )),
-                    None,
-                )
-                .await;
-            Some(evidence)
-        }
-        Ok(_) => {
-            tokenizer_phase
-                .skipped(
-                    "Tokenizer parity or activation failed. Using the standard tokenizer.".into(),
-                )
-                .await;
-            None
-        }
-        Err(error) => {
-            tracing::warn!(%error, "fastokens parity probe failed");
-            tokenizer_phase
-                .skipped(
-                    "Could not verify the bundled tokenizer. Using the standard tokenizer.".into(),
-                )
-                .await;
-            None
-        }
-    };
+) -> Result<(EngineProfile, Option<PathBuf>)> {
     let gpu_memory = crate::resources::gpu().await.map(|(_, _, total)| total);
-    let mut tuned = EngineProfile::tuned(model_in_ram, tokenizer_probe.is_some());
+    let mut tuned = EngineProfile::tuned(model_in_ram);
     if config.capacity.kv_cache_gib == 0 {
         tuned.gpu_memory_percent = Some(95);
         // Include image encoder workspace when sizing the KV pool.
@@ -788,7 +746,7 @@ Trying the next startup profile."
     if let Some(cache) = cache.filter(|_| !restored) {
         cache.publish(reports.clone());
     }
-    Ok((selected, tokenizer_probe, directory))
+    Ok((selected, directory))
 }
 
 async fn kv_readiness_summary(root: &Path, profile: EngineProfile) -> String {
@@ -1050,7 +1008,6 @@ async fn start_engine(
         Err(error) => return Err(error.into()),
     }
     let evidence_mount = format!("{}:/inferic-profile", path(&evidence)?);
-    let fastokens_mount = format!("{}:/inferic-fastokens:ro", path(&root.join("fastokens"))?);
     let port = PORT.to_string();
     let frontend = format!(
         "VLLM_RUST_FRONTEND_PATH={}",
@@ -1091,15 +1048,8 @@ async fn start_engine(
         "-v",
         &evidence_mount,
         "-e",
-        if profile.fastokens {
-            "PYTHONPATH=/inferic-fastokens:/inferic-startup:/inferic-kv"
-        } else {
-            "PYTHONPATH=/inferic-startup:/inferic-kv"
-        },
+        "PYTHONPATH=/inferic-startup:/inferic-kv",
     ];
-    if profile.fastokens {
-        args.extend(["-e", "VLLM_USE_FASTOKENS=1", "-v", &fastokens_mount]);
-    }
     // Qwen4 uses breakable graphs for mixed batches under the v2 runner.
     // Keep the compiled-decode benchmark on its explicit torch.compile path.
     args.extend([
@@ -1444,7 +1394,7 @@ mod tests {
     fn fixed_mtp_accepts_the_configured_decode_graphs() {
         let profile = EngineProfile {
             graphs: Graphs::CompiledDecode,
-            ..EngineProfile::tuned(true, true)
+            ..EngineProfile::tuned(true)
         };
         let observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 36, 48]));
         verify_fixed_mtp(profile, 2, &observed).unwrap();
@@ -1465,7 +1415,7 @@ mod tests {
     fn fixed_mtp_reports_the_runtime_field_that_did_not_match() {
         let profile = EngineProfile {
             graphs: Graphs::CompiledDecode,
-            ..EngineProfile::tuned(true, true)
+            ..EngineProfile::tuned(true)
         };
         let mut observed = fixed_mtp_snapshot(json!([3, 6, 12]));
         let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
@@ -1492,7 +1442,7 @@ mod tests {
 
     #[test]
     fn fixed_mtp_requires_both_mixed_graph_capture_sets() {
-        let profile = EngineProfile::tuned(true, true);
+        let profile = EngineProfile::tuned(true);
         let mut observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 36, 48]));
         observed["graph_mode"] = json!("FULL_AND_PIECEWISE");
         observed["compile_mode"] = json!("NONE");
@@ -1509,7 +1459,7 @@ mod tests {
             kv_cache_gib: 40,
             ..WorkerCapacity::default()
         };
-        let tuned = EngineProfile::tuned(true, true).with_capacity(capacity, None);
+        let tuned = EngineProfile::tuned(true).with_capacity(capacity, None);
         let error = verify_serving_profile(&root, tuned).await.unwrap_err();
         assert_eq!(
             error.to_string(),

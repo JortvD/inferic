@@ -24,6 +24,7 @@ enum Event {
     GraphsCaptured(u64),
     ProfileComplete(u64),
     StartApi,
+    Tokenizer(&'static str),
 }
 
 fn duration_ms(tail: &str) -> Option<u64> {
@@ -39,6 +40,16 @@ fn duration_ms(tail: &str) -> Option<u64> {
 
 fn parse(line: &str) -> Option<Event> {
     let line = line.to_ascii_lowercase();
+    if line.contains("rustfrontend") && line.contains("tiktoken.model") {
+        if line.contains("loading tokenizer with riptoken") {
+            return Some(Event::Tokenizer("riptoken"));
+        }
+        if line.contains("loading tokenizer with tiktoken-rs")
+            || line.contains("falling back to tiktoken-rs")
+        {
+            return Some(Event::Tokenizer("tiktoken-rs"));
+        }
+    }
     if line.contains("starting to load model") || line.contains("loading model from scratch") {
         return Some(Event::StartModel);
     }
@@ -221,6 +232,7 @@ pub(super) struct Startup<'a> {
     seen: HashSet<(u64, Event)>,
     graph_pass: usize,
     exact: HashMap<String, (u64, PhaseStatus, u64)>,
+    tokenizer: Option<(u64, &'static str)>,
 }
 
 impl<'a> Startup<'a> {
@@ -237,6 +249,7 @@ impl<'a> Startup<'a> {
             seen: HashSet::new(),
             graph_pass: 1,
             exact: HashMap::new(),
+            tokenizer: None,
         }
     }
 
@@ -520,6 +533,7 @@ impl<'a> Startup<'a> {
                 )
                 .await;
             }
+            Event::Tokenizer(backend) => self.tokenizer = Some((at, backend)),
         }
     }
 
@@ -532,6 +546,24 @@ impl<'a> Startup<'a> {
                 "The model endpoint responded with the configured context window.",
             )
             .await;
+            if let Some((started, backend)) = self.tokenizer {
+                let _ = self
+                    .reports
+                    .send(Report::WorkerPhase {
+                        update: WorkerPhase {
+                            key: format!("{}/tokenizer", self.key),
+                            title: "Load the Rust tokenizer".into(),
+                            status: PhaseStatus::Done,
+                            elapsed_ms: at.saturating_sub(started),
+                            measured_start_ms: Some(started),
+                            detail: Some(format!(
+                                "The Rust frontend loaded tiktoken.model with {backend}."
+                            )),
+                            transfer: None,
+                        },
+                    })
+                    .await;
+            }
         }
         for stage in Stage::ALL {
             if let Some(step) = &mut self.steps[stage as usize]
@@ -552,6 +584,26 @@ impl<'a> Startup<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn identifies_rust_backend_evidence_for_qwen_native_tiktoken() {
+        assert_eq!(
+            parse(
+                "(RustFrontend pid=4) INFO loading tokenizer with riptoken (BPE file) path=/model/tiktoken.model"
+            ),
+            Some(Event::Tokenizer("riptoken"))
+        );
+        assert_eq!(
+            parse(
+                "(RustFrontend pid=4) WARNING failed to load tokenizer with riptoken; falling back to tiktoken-rs path=/model/tiktoken.model"
+            ),
+            Some(Event::Tokenizer("tiktoken-rs"))
+        );
+        assert_eq!(
+            parse("loading tokenizer with riptoken (BPE file) path=/model/tiktoken.model"),
+            None
+        );
+    }
 
     #[test]
     fn recognizes_vllm_startup_log_formats() {

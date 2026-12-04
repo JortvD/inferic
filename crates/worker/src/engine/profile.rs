@@ -71,7 +71,6 @@ pub struct EngineProfile {
     pub model_in_ram: bool,
     pub gpu_checkpoint: bool,
     pub skip_mm_profiling: bool,
-    pub fastokens: bool,
     pub speculation: Speculation,
     pub max_num_seqs: u32,
     pub prefill_budget: u32,
@@ -84,11 +83,10 @@ pub struct EngineProfile {
 }
 
 impl EngineProfile {
-    pub fn tuned(model_in_ram: bool, fastokens: bool) -> Self {
+    pub fn tuned(model_in_ram: bool) -> Self {
         Self {
             graphs: Graphs::Mixed(1024),
             gdn_prefill: GdnPrefill::Auto,
-            fastokens,
             speculation: Speculation::Fixed(2),
             ..Self::serving(true, model_in_ram, true)
         }
@@ -115,7 +113,6 @@ impl EngineProfile {
             model_in_ram,
             gpu_checkpoint,
             skip_mm_profiling: fast,
-            fastokens: false,
             speculation: Speculation::Off,
             max_num_seqs: capacity.max_num_seqs,
             prefill_budget: capacity.max_num_batched_tokens,
@@ -251,7 +248,6 @@ impl GdnPrefill {
 pub const SIMPLE: &[&str] = &[
     "decode_quick",
     "mixed_1024",
-    "mixed_fastokens",
     "mtp_1",
     "mtp_3",
     "mtp_off",
@@ -295,12 +291,6 @@ pub fn resolve(
         "mixed_1024" => baseline.graphs = Graphs::Mixed(1024),
         "mixed_2048" => baseline.graphs = Graphs::Mixed(2048),
         "mixed_4096" => baseline.graphs = Graphs::Mixed(4096),
-        "mixed_fastokens" => {
-            baseline.graphs = Graphs::Mixed(1024);
-            baseline.fastokens = true;
-        }
-        "fastokens" => baseline.fastokens = true,
-        "fastokens_off" => baseline.fastokens = false,
         "mtp_off" => baseline.speculation = Speculation::Off,
         "mtp_1" => baseline.speculation = Speculation::Fixed(1),
         "mtp_2" => baseline.speculation = Speculation::Fixed(2),
@@ -337,7 +327,7 @@ mod tests {
 
     #[test]
     fn serving_uses_worker_capacity_for_the_engine_flags() {
-        let profile = EngineProfile::tuned(true, true)
+        let profile = EngineProfile::tuned(true)
             .with_capacity(WorkerCapacity::default(), Some(96 << 30));
         let flags = profile.flags();
         assert!(
@@ -372,7 +362,7 @@ mod tests {
 
     #[test]
     fn auto_cache_and_prefill_flags_match_serving_policy() {
-        let mut profile = EngineProfile::tuned(true, true);
+        let mut profile = EngineProfile::tuned(true);
         profile.gpu_memory_percent = Some(95);
         let flags = profile.flags();
         for args in [
@@ -401,9 +391,8 @@ mod tests {
     }
 
     #[test]
-    fn tuned_serving_enables_fixed_mtp_independently_of_verified_tokenizer() {
-        let profile = EngineProfile::tuned(true, true);
-        assert!(profile.fastokens);
+    fn tuned_serving_enables_fixed_mtp_with_mixed_graphs() {
+        let profile = EngineProfile::tuned(true);
         assert!(profile.gpu_checkpoint);
         assert_eq!(profile.kv_dtype, KvDtype::Nvfp4);
         assert_eq!(profile.speculation, Speculation::Fixed(2));
@@ -427,10 +416,7 @@ mod tests {
             resolve("bf16_kv", profile, None).unwrap().kv_dtype,
             KvDtype::Bf16
         );
-        let untokenized = resolve("fastokens_off", profile, None).unwrap();
-        assert_eq!(untokenized, EngineProfile::tuned(true, false));
         let no_mtp = resolve("mtp_off", profile, None).unwrap();
-        assert!(no_mtp.fastokens);
         assert_eq!(no_mtp.speculation, Speculation::Off);
     }
 

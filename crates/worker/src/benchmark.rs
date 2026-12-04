@@ -6,7 +6,7 @@ mod measure;
 use crate::{
     Config,
     engine::{
-        ENGINE_NAME, Engine, fastokens,
+        ENGINE_NAME, Engine,
         profile::{self, AttentionBackend, EngineProfile, GdnPrefill, Graphs, Linear, Speculation},
     },
 };
@@ -52,7 +52,6 @@ pub async fn service(
         skipped: BTreeMap::new(),
         scopes: (0, 0),
         switched: false,
-        parity: None,
         baseline_effective: Value::Null,
     };
     let run = session.run();
@@ -136,7 +135,6 @@ struct Session<'a> {
     skipped: BTreeMap<String, String>,
     scopes: (usize, usize),
     switched: bool,
-    parity: Option<bool>,
     baseline_effective: Value,
 }
 
@@ -220,14 +218,7 @@ impl Session<'_> {
 
     async fn search(&mut self) -> Result<()> {
         let baseline = self.engine.baseline;
-        self.planned = vec![
-            "baseline",
-            if baseline.fastokens {
-                "fastokens_off"
-            } else {
-                "fastokens"
-            },
-        ];
+        self.planned = vec!["baseline"];
         self.planned.extend_from_slice(profile::SIMPLE);
         if self.mode == Mode::Deep {
             self.planned.extend_from_slice(profile::DEEP);
@@ -264,7 +255,6 @@ impl Session<'_> {
             .ok()
             .and_then(Result::ok)
         );
-        hardware["fastokens_bundled"] = json!(fastokens::VERSION);
         hardware["patch_sha256"] = json!(hex::encode(Sha256::digest(
             [
                 include_str!("../vllm-startup.patch"),
@@ -278,14 +268,6 @@ impl Session<'_> {
             json!({"version":benchmark::CORPUS_VERSION,"seed":benchmark::CORPUS_SEED});
         self.journal.emit(Evidence::Hardware(hardware)).await?;
         self.baseline_effective = self.effective().await;
-        if let Some(evidence) = &self.engine.tokenizer_probe {
-            self.parity = Some(true);
-            self.journal
-                .emit(Evidence::Transition(json!({
-                    "state": "tokenizer_parity", "passed": true, "evidence": evidence
-                })))
-                .await?;
-        }
         self.scopes = measure::calibrated_contexts(self.client)
             .await
             .context("context calibration")?;
@@ -388,28 +370,6 @@ impl Session<'_> {
             {
                 self.skip(id, "The requested profile is already covered")
                     .await?;
-                continue;
-            }
-            if selected.fastokens && self.parity.is_none() {
-                self.journal
-                    .put_phase("tokenizer_parity", Some(id), false, 0);
-                let evidence =
-                    fastokens::prepare(&self.engine.docker, &self.engine.root, &self.config.image)
-                        .await;
-                let passed = evidence.as_ref().is_ok_and(fastokens::passed);
-                self.journal
-                    .emit(Evidence::Transition(json!({
-                        "state":"tokenizer_parity","passed":passed,"evidence":evidence.ok()
-                    })))
-                    .await?;
-                self.parity = Some(passed);
-            }
-            if selected.fastokens && self.parity != Some(true) {
-                self.skip(
-                    id,
-                    "Fastokens failed tokenizer parity or did not activate on the pinned image",
-                )
-                .await?;
                 continue;
             }
             let trial = self.trial(id, selected, "screen", true, false, 1).await?;
@@ -916,7 +876,6 @@ fn combine(
             };
         }
         merge!(graphs);
-        merge!(fastokens);
         merge!(speculation);
         merge!(prefill_budget);
         merge!(attention);

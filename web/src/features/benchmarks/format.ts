@@ -7,7 +7,6 @@ const names: Record<string, string> = {
   decode_compiled: "Compiled decode",
   decode_quick: "Quick decode",
   bf16_kv: "BF16 KV cache",
-  mixed_fastokens: "Short mixed + fastokens",
   mtp_adaptive: "Adaptive MTP",
   combined: "Combined profile",
   solo: "Solo interactive",

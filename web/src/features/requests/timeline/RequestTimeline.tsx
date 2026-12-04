@@ -7,7 +7,6 @@ import { usePolling } from "@/hooks/usePolling";
 
 import { formatResponseId } from "../format";
 import { checkpointSummary, formatDiagnostics } from "./diagnostics";
-import { records, waitLabels } from "./model";
 import { TimelineChart } from "./TimelineChart";
 import type { Timeline } from "./types";
 
@@ -28,11 +27,12 @@ export function RequestTimeline({
   const now = useClock(running ? 1_000 : null);
   const responseId = formatResponseId(id);
 
-  const last = timeline?.entries.at(-1)?.at_ms ?? now;
-  const { points, intervals, currentWaits } = timeline
-    ? records(timeline, running ? Math.max(last, now) : last)
-    : { points: [], intervals: [], currentWaits: new Map<string, number>() };
-
+  const stages = (timeline?.stages ?? []).map((stage) =>
+    running && stage.outcome === "running" && now > stage.end_ms
+      ? { ...stage, end_ms: now, duration_ms: now - stage.start_ms }
+      : stage,
+  );
+  const current = stages.filter((stage) => stage.outcome === "running");
   const measurements = timeline?.checkpoints ?? [];
   return (
     <section aria-label="Request timeline" className="space-y-3">
@@ -40,18 +40,18 @@ export function RequestTimeline({
         <code className="break-all text-xs">{responseId}</code>
         <Button
           onClick={() => {
-            void copy(formatDiagnostics(responseId, [...points, ...intervals], measurements));
+            void copy(formatDiagnostics(responseId, stages, measurements));
           }}
           disabled={!timeline}
         >
           Copy diagnostics
         </Button>
       </div>
-      {running && !!currentWaits.size && (
-        <ul aria-label="Current waits" className="space-y-1 text-sm text-amber-900">
-          {[...currentWaits].map(([reason, since]) => (
-            <li key={reason}>
-              {waitLabels[reason] ?? reason} · {Math.max(0, Math.floor((now - since) / 1000))}s
+      {running && current.length > 0 && (
+        <ul aria-label="Current steps" className="space-y-1 text-sm text-slate-700">
+          {current.map((stage) => (
+            <li key={stage.id}>
+              {stage.label} · {Math.floor(stage.duration_ms / 1000)}s
             </li>
           ))}
         </ul>
@@ -63,9 +63,7 @@ export function RequestTimeline({
       )}
       {error && <Notice tone="error">{error}</Notice>}
       {!timeline && !error && <p className={muted}>Loading timeline…</p>}
-      {timeline && !(points.length || intervals.length) && (
-        <p className={muted}>No timeline entries for this request.</p>
-      )}
+      {timeline && !stages.length && <p className={muted}>No timeline entries for this request.</p>}
       {!!measurements.length && (
         <details>
           <summary className="cursor-pointer text-sm font-medium">Checkpoint measurements</summary>
@@ -76,9 +74,7 @@ export function RequestTimeline({
           </ul>
         </details>
       )}
-      {!!(points.length || intervals.length) && (
-        <TimelineChart points={points} intervals={intervals} workerLinks={workerLinks} />
-      )}
+      {!!stages.length && <TimelineChart key={id} stages={stages} workerLinks={workerLinks} />}
     </section>
   );
 }

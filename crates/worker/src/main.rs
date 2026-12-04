@@ -516,6 +516,7 @@ async fn service(
                 inference.storage = inference.storage.with_reports(scoped, &flow);
                 let attempt = InferenceRequest {
                     id,
+                    number,
                     api,
                     request,
                     prefix,
@@ -583,6 +584,7 @@ struct Inference {
 
 struct InferenceRequest {
     id: Uuid,
+    number: u32,
     api: InferenceApi,
     request: Option<Arc<str>>,
     prefix: ReplayPrefix,
@@ -776,6 +778,7 @@ impl Inference {
     async fn run(&self, attempt: InferenceRequest) -> Result<()> {
         let InferenceRequest {
             id,
+            number,
             api,
             request,
             prefix,
@@ -786,7 +789,14 @@ impl Inference {
             resume_output_tokens,
             flow,
         } = attempt;
+        let progress = |progress| Report::RequestProgress { id, progress };
+        self.reports
+            .send(progress(inferic_protocol::RequestProgress::RequestReceived))
+            .await?;
         if api == InferenceApi::CountTokens {
+            self.reports
+                .send(progress(inferic_protocol::RequestProgress::EngineRequested))
+                .await?;
             let body = request.context("missing token-count request")?;
             let response = self
                 .client
@@ -829,13 +839,20 @@ impl Inference {
         });
         let busy = self.importing.try_lock().is_err();
         let decision = checkpoint_policy.decision(estimates, work_bytes, candidate_bytes, busy);
+        if number > 1 || decision.imports() {
+            self.reports
+                .send(progress(
+                    inferic_protocol::RequestProgress::RecoveryDecision { decision },
+                ))
+                .await?;
+        }
         let mut recovery = inferic_protocol::checkpoints::Recovery {
             decision: Some(decision),
             work_bytes,
             ..Default::default()
         };
         if let Some(gpu) = gpu.filter(|_| decision.imports()) {
-            let (queue, elapsed, imported) = self.restore_gpu(id, &gpu).await;
+            let (queue, elapsed, imported) = self.restore_gpu(id, number, &gpu).await;
             recovery.import_queue_ms = Some(queue);
             recovery.import_ms = Some(elapsed);
             recovery.import_bytes = Some(imported.unwrap_or(candidate_bytes));
@@ -851,6 +868,9 @@ impl Inference {
             body: &body,
             prefix,
         };
+        self.reports
+            .send(progress(inferic_protocol::RequestProgress::EngineRequested))
+            .await?;
         let (ordinal, frame, prefill_ms) = generate(
             &self.client,
             &self.reports,
@@ -956,13 +976,18 @@ impl Inference {
         }
     }
 
-    async fn restore_gpu(&self, id: Uuid, gpu: &GpuCheckpoint) -> (u64, u64, Option<u64>) {
+    async fn restore_gpu(
+        &self,
+        id: Uuid,
+        attempt: u32,
+        gpu: &GpuCheckpoint,
+    ) -> (u64, u64, Option<u64>) {
         let started = Instant::now();
         let title = "Restore GPU checkpoint";
         let request = id.simple().to_string();
         let phase = Phase::start(
             &self.reports,
-            format!("gpu_import/{id}"),
+            format!("gpu_import/{id}/{attempt}"),
             title,
             Some(format!(
                 "Check the cache layout and load compatible blocks for request {}.",

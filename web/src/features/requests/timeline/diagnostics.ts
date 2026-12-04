@@ -1,6 +1,6 @@
 import { elapsed } from "./format";
-import { decisions } from "./model";
-import type { Checkpoint, TimelineInterval, TimelinePoint } from "./types";
+import { decisions, lanes, metricLabels, stageOutcome } from "./model";
+import type { Checkpoint, Stage } from "./types";
 
 export function checkpointSummary({ attempt, pressure: p, recovery: r }: Checkpoint) {
   const average = (sum: number, count: number) => (count ? Math.round(sum / count).toLocaleString() : "—");
@@ -26,24 +26,25 @@ export function checkpointSummary({ attempt, pressure: p, recovery: r }: Checkpo
   return [`Attempt ${attempt}`, ...counters, ...recovery].join(" · ");
 }
 
-export function formatDiagnostics(
-  responseId: string,
-  records: (TimelinePoint | TimelineInterval)[],
-  measurements: Checkpoint[],
-) {
-  const lines = [...records]
-    .sort((a, b) => a.at_ms - b.at_ms)
-    .map((row) =>
-      [
-        new Date(row.at_ms).toISOString(),
-        row.label,
-        "end" in row ? elapsed(row.end - row.at_ms) : "",
-        row.attempt === undefined ? "" : `attempt ${row.attempt}`,
-        row.worker ?? "",
-        row.code ?? "",
-      ]
-        .filter(Boolean)
-        .join(" · "),
-    );
+export function formatDiagnostics(responseId: string, records: Stage[], measurements: Checkpoint[]) {
+  const lines = records.map((stage) =>
+    [
+      new Date(stage.start_ms).toISOString(),
+      lanes[stage.lane].label,
+      stage.label,
+      elapsed(stage.duration_ms),
+      stage.approximate ? "approximate placement" : "",
+      stage.attempt == null ? "" : `attempt ${stage.attempt}`,
+      stage.worker,
+      stageOutcome(stage),
+      stage.decision ? decisions[stage.decision] : "",
+      ...Object.entries(metricLabels).flatMap(([key, label]) => {
+        const value = stage.metrics?.[key as keyof typeof metricLabels];
+        return value == null ? [] : [`${label} ${value}`];
+      }),
+    ]
+      .filter(Boolean)
+      .join(" · "),
+  );
   return [responseId, ...lines, ...measurements.map(checkpointSummary)].join("\n");
 }

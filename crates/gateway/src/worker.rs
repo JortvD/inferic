@@ -248,6 +248,7 @@ pub(crate) enum WorkerEvent {
         received: tokio::time::Instant,
     },
     ReplayAccepted(u64),
+    Progress(inferic_protocol::RequestProgress, tokio::time::Instant),
     CacheSaved(Arc<GpuCheckpoint>),
     CheckpointMeasurement {
         pressure: inferic_protocol::checkpoints::Pressure,
@@ -1133,6 +1134,14 @@ async fn worker_socket(
                                 &worker,
                                 id,
                                 WorkerEvent::CheckpointMeasurement { pressure, recovery },
+                            )
+                            .await;
+                        }
+                        Report::RequestProgress { id, progress } => {
+                            deliver(
+                                &worker,
+                                id,
+                                WorkerEvent::Progress(progress, tokio::time::Instant::now()),
                             )
                             .await;
                         }

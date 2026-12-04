@@ -1,85 +1,72 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { Button } from "@/components/Button";
 
 import { elapsed } from "./format";
 import { timelineExtent, timelineLayout, timelinePadding } from "./layout";
+import { lanes } from "./model";
 import { TimelineSelection } from "./TimelineSelection";
-import type { TimelineInterval, TimelinePoint } from "./types";
+import type { Stage } from "./types";
 
-export function TimelineChart({
-  points,
-  intervals,
-  workerLinks,
-}: {
-  points: TimelinePoint[];
-  intervals: TimelineInterval[];
-  workerLinks: boolean;
-}) {
+export function TimelineChart({ stages, workerLinks }: { stages: Stage[]; workerLinks: boolean }) {
   const viewport = useRef<HTMLDivElement>(null);
   const desiredScroll = useRef<number | null>(null);
+  const [width, setWidth] = useState(520);
   const [scale, setScale] = useState<number>();
   const [selectedId, setSelectedId] = useState<string>();
-  const { origin, duration } = timelineExtent(points, intervals);
-  const padding = timelinePadding;
-  const fit = useCallback(
-    () => Math.max(1, (viewport.current?.clientWidth ?? 520) - timelinePadding * 2) / duration,
-    [duration],
-  );
+  const { origin, duration } = timelineExtent(stages);
+  const fit = Math.max(1, width - timelinePadding * 2) / duration;
+  const px = scale ?? fit;
+
   useLayoutEffect(() => {
-    if (scale === undefined && viewport.current) setScale(fit());
+    const node = viewport.current;
+    if (!node) return;
+    const update = () => setWidth(node.clientWidth);
+    const observer = new ResizeObserver(update);
+    observer.observe(node);
+    update();
+    return () => observer.disconnect();
+  }, []);
+  useLayoutEffect(() => {
     if (desiredScroll.current != null && viewport.current) {
       viewport.current.scrollLeft = desiredScroll.current;
       desiredScroll.current = null;
     }
-  }, [fit, scale]);
-  const px = scale ?? 0.1;
+  }, [px]);
+
   function zoom(factor: number) {
     if (!viewport.current) return;
-    const newScale = Math.min(Math.max(1, fit()), Math.max(fit() / 4, px * factor));
-    if (newScale === px) return;
-    const centre = viewport.current.clientWidth / 2;
+    const next = Math.min(Math.max(1, fit), Math.max(fit / 4, px * factor));
+    if (next === px) return;
+    const center = viewport.current.clientWidth / 2;
     desiredScroll.current = Math.max(
       0,
-      ((viewport.current.scrollLeft + centre - padding) * newScale) / px + padding - centre,
+      ((viewport.current.scrollLeft + center - timelinePadding) * next) / px + timelinePadding - center,
     );
-    setScale(newScale);
+    setScale(next);
   }
 
-  const { x, ticks, groups, tracks } = timelineLayout(points, intervals, origin, duration, px);
-  const selected: TimelinePoint | TimelineInterval | undefined =
-    [...points, ...intervals].find((point) => point.id === selectedId) ?? points[0] ?? intervals[0];
-  const selectedGroup = groups.find((group) => group.some((point) => point.id === selected?.id));
+  const { x, ticks, attempts } = timelineLayout(stages, origin, duration, px);
+  const selected = stages.find((stage) => stage.id === selectedId) ?? stages[0];
+
+  if (!selected) return null;
 
   return (
-    <div className="space-y-2.5">
+    <div className="min-w-0 space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-600">
-        <div className="flex flex-wrap items-center gap-3">
-          <span>Elapsed time</span>
-          {tracks.some((track) => track[0]?.lane === "launch") && (
-            <span className="flex items-center gap-1">
-              <span className="size-2 rounded-sm bg-indigo-400" /> Launch
-            </span>
-          )}
-          {tracks.some((track) => track[0]?.lane === "wait") && (
-            <span className="flex items-center gap-1">
-              <span className="size-2 rounded-sm bg-amber-400" /> Wait
-            </span>
-          )}
-        </div>
-        <div className="flex gap-1.5" aria-label="Timeline zoom">
-          <Button className="min-h-7 px-2 py-0 text-xs" aria-label="Zoom out" onClick={() => zoom(0.5)}>
+        <span>Elapsed time</span>
+        <div className="flex gap-1.5" role="group" aria-label="Timeline zoom">
+          <Button aria-label="Zoom out" onClick={() => zoom(0.5)}>
             −
           </Button>
-          <Button className="min-h-7 px-2 py-0 text-xs" aria-label="Zoom in" onClick={() => zoom(2)}>
+          <Button aria-label="Zoom in" onClick={() => zoom(2)}>
             +
           </Button>
           <Button
-            className="min-h-7 px-2 py-0 text-xs"
             aria-label="Fit timeline"
             onClick={() => {
               if (viewport.current) viewport.current.scrollLeft = 0;
-              setScale(fit());
+              setScale(undefined);
             }}
           >
             Fit
@@ -93,14 +80,7 @@ export function TimelineChart({
         aria-label="Scrollable request timeline"
         className="overflow-x-auto rounded-lg border border-slate-200 bg-slate-50/60 focus-visible:ring-2 focus-visible:ring-accent"
       >
-        <div
-          className="relative min-w-full"
-          style={{ width: duration * px + padding * 2, height: 66 + 28 * tracks.length }}
-        >
-          <div
-            className="absolute top-11 h-px bg-slate-300"
-            style={{ left: padding, width: duration * px }}
-          />
+        <div className="relative min-w-full pb-2 pt-8" style={{ width: duration * px + timelinePadding * 2 }}>
           {ticks.map((tick) => (
             <div
               key={tick}
@@ -113,78 +93,68 @@ export function TimelineChart({
               </span>
             </div>
           ))}
-          {groups.map((group) => {
-            const first = group[0];
-            const active = group.some((point) => point.id === selected?.id);
-            const title =
-              (group.length > 1 ? group.length + " events" : first.label) +
-              " at +" +
-              elapsed(first.at_ms - origin);
-            return (
-              <button
-                key={first.id}
-                type="button"
-                aria-label={title}
-                aria-pressed={active}
-                title={title}
-                className={
-                  "absolute top-8 grid size-6 -translate-x-1/2 place-items-center rounded-full border text-xs font-semibold shadow-xs " +
-                  (active
-                    ? "border-accent bg-accent text-white"
-                    : "border-slate-300 bg-white text-slate-700 hover:border-accent")
-                }
-                style={{ left: x(first.at_ms) }}
-                onClick={() => setSelectedId(first.id)}
-              >
-                {group.length > 1 ? group.length : <span className="size-1.5 rounded-full bg-current" />}
-              </button>
-            );
-          })}
-          {tracks.flatMap((track, row) =>
-            track.map((interval) => {
-              const title = interval.label + " · " + elapsed(interval.end - interval.at_ms);
-              return (
-                <button
-                  key={interval.id}
-                  type="button"
-                  className={
-                    "absolute h-5 min-w-2 rounded border focus-visible:z-10 " +
-                    (interval.lane === "launch"
-                      ? "border-indigo-300 bg-indigo-100"
-                      : "border-amber-300 bg-amber-100") +
-                    (selected?.id === interval.id ? " ring-2 ring-accent" : " hover:brightness-95")
-                  }
-                  style={{
-                    left: x(interval.at_ms),
-                    top: 63 + row * 28,
-                    width: x(interval.end) - x(interval.at_ms),
-                  }}
-                  title={title}
-                  aria-pressed={selected?.id === interval.id}
-                  aria-label={title}
-                  onClick={() => setSelectedId(interval.id)}
-                />
-              );
-            }),
-          )}
-        </div>
-      </div>
-      {selectedGroup && selectedGroup.length > 1 && (
-        <div aria-label="Events at this position" className="flex flex-wrap gap-1.5">
-          {selectedGroup.map((point) => (
-            <Button
-              key={point.id}
-              className="min-h-7 px-2 py-0 text-xs"
-              aria-pressed={point.id === selected?.id}
-              variant={point.id === selected?.id ? "primary" : "plain"}
-              onClick={() => setSelectedId(point.id)}
-            >
-              {point.label}
-            </Button>
+          {attempts.map(({ attempt, lanes: tracks }) => (
+            <section key={attempt ?? 0} aria-label={attempt == null ? "Request" : `Attempt ${attempt}`}>
+              <h3 className="sticky left-0 z-10 w-fit rounded-r bg-slate-100 px-2 py-1 text-xs font-semibold">
+                {attempt == null ? "Request" : `Attempt ${attempt}`}
+              </h3>
+              {tracks.map(({ lane, rows }) => (
+                <div key={lane}>
+                  <div className="sticky left-0 z-10 w-fit px-2 py-1 text-xs font-medium text-slate-700">
+                    {lanes[lane].label}
+                  </div>
+                  {rows.map((row, index) => (
+                    <div className="relative h-6" key={index}>
+                      {row.stages.map((stage) => {
+                        const title = `${stage.label} · ${elapsed(stage.duration_ms)}`;
+                        const active = selected.id === stage.id;
+                        return (
+                          <button
+                            key={stage.id}
+                            type="button"
+                            aria-label={title}
+                            aria-pressed={active}
+                            title={title}
+                            className={`absolute top-0 h-5 min-w-2.5 truncate rounded border px-0.5 text-left text-[11px] focus-visible:z-10 focus-visible:outline-2 focus-visible:outline-accent ${lanes[lane].color} ${active ? "ring-2 ring-accent" : "hover:brightness-95"} ${stage.approximate ? "border-dashed" : ""}`}
+                            style={{ left: x(stage.start_ms), width: x(stage.end_ms) - x(stage.start_ms) }}
+                            onClick={() => setSelectedId(stage.id)}
+                          >
+                            {x(stage.end_ms) - x(stage.start_ms) > 40 ? stage.label : ""}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ))}
+                </div>
+              ))}
+            </section>
           ))}
         </div>
-      )}
-      {selected && <TimelineSelection selected={selected} origin={origin} workerLinks={workerLinks} />}
+      </div>
+      <TimelineSelection selected={selected} origin={origin} workerLinks={workerLinks} />
+      <details>
+        <summary className="cursor-pointer rounded text-sm font-medium focus-visible:outline-2 focus-visible:outline-accent">
+          Chronological steps ({stages.length})
+        </summary>
+        <ol className="mt-1 max-h-72 overflow-y-auto rounded-lg border border-slate-200">
+          {stages.map((stage) => (
+            <li key={stage.id} className="border-b border-slate-100 last:border-b-0">
+              <button
+                type="button"
+                aria-pressed={selected.id === stage.id}
+                className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-baseline gap-2 px-2 py-1.5 text-left text-sm hover:bg-slate-50 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-accent aria-pressed:bg-slate-100"
+                onClick={() => setSelectedId(stage.id)}
+              >
+                <span className="tabular-nums text-slate-600">+{elapsed(stage.start_ms - origin)}</span>
+                <span>
+                  {stage.label}
+                  {stage.attempt == null ? "" : ` · Attempt ${stage.attempt}`}
+                </span>
+              </button>
+            </li>
+          ))}
+        </ol>
+      </details>
     </div>
   );
 }

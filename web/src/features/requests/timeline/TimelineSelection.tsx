@@ -1,40 +1,54 @@
 import { link } from "@/components/styles";
 
 import { elapsed } from "./format";
-import type { TimelineInterval, TimelinePoint } from "./types";
+import { decisions, lanes, metricLabels, stageOutcome } from "./model";
+import type { Stage } from "./types";
 
 export function TimelineSelection({
   selected,
   origin,
   workerLinks,
 }: {
-  selected: TimelinePoint | TimelineInterval;
+  selected: Stage;
   origin: number;
   workerLinks: boolean;
 }) {
+  const { worker, attempt, metrics, decision } = selected;
   return (
-    <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1 rounded-lg border border-slate-200 px-3 py-2 text-sm">
-      <span className="font-medium">{selected.label}</span>
-      <time
-        className="tabular-nums text-slate-600"
-        dateTime={new Date(selected.at_ms).toISOString()}
-        title={new Date(selected.at_ms).toISOString()}
-      >
-        +{elapsed(selected.at_ms - origin)} · {new Date(selected.at_ms).toISOString().slice(11, 23)} UTC
-      </time>
-      {"end" in selected && typeof selected.end === "number" && (
-        <span>Duration {elapsed(selected.end - selected.at_ms)}</span>
+    <div aria-live="polite" className="rounded-lg border border-slate-200 px-3 py-2 text-sm">
+      <div className="flex flex-wrap items-baseline gap-x-3 gap-y-1">
+        <span className="font-medium">{selected.label}</span>
+        <span className="text-slate-600">{lanes[selected.lane].label}</span>
+        <time
+          className="tabular-nums text-slate-600"
+          dateTime={new Date(selected.start_ms).toISOString()}
+          title={new Date(selected.start_ms).toISOString()}
+        >
+          +{elapsed(selected.start_ms - origin)}
+        </time>
+        <span>Duration {elapsed(selected.duration_ms)}</span>
+        <span className="capitalize">{stageOutcome(selected)}</span>
+        {selected.approximate && <span className="text-slate-600">Approximate placement</span>}
+        {attempt != null && <span>Attempt {attempt}</span>}
+        {worker &&
+          (workerLinks ? (
+            <a href={"/workers/" + worker} className={link} title={worker}>
+              Worker {worker.slice(0, 8)}
+            </a>
+          ) : (
+            <span title={worker}>Worker {worker.slice(0, 8)}</span>
+          ))}
+      </div>
+      {(decision || metrics) && (
+        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-600">
+          {decision && <span>{decisions[decision] ?? decision.replaceAll("_", " ")}</span>}
+          {Object.entries(metrics ?? {}).map(([key, value]) => (
+            <span key={key}>
+              {metricLabels[key as keyof typeof metricLabels]} {value.toLocaleString()}
+            </span>
+          ))}
+        </div>
       )}
-      {selected.attempt !== undefined && <span>Attempt {selected.attempt}</span>}
-      {selected.worker &&
-        (workerLinks ? (
-          <a href={"/workers/" + selected.worker} className={link} title={selected.worker}>
-            Worker {selected.worker.slice(0, 8)}
-          </a>
-        ) : (
-          <span title={selected.worker}>Worker {selected.worker.slice(0, 8)}</span>
-        ))}
-      {selected.code && <span className="text-xs text-slate-600">{selected.code.replaceAll("_", " ")}</span>}
     </div>
   );
 }

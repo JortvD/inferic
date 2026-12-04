@@ -1,7 +1,3 @@
-type Event = { at_ms: number; kind: string; worker?: string; attempt?: number; code?: string };
-
-type Launch = { worker: string; start_ms: number; end_ms: number; outcome: string };
-
 type Pressure = {
   buffered_bytes: number;
   high_water_bytes: number;
@@ -28,15 +24,32 @@ type Recovery = {
 
 export type Checkpoint = { attempt: number; worker: string; pressure: Pressure; recovery: Recovery | null };
 
-export type Timeline = { entries: Event[]; launches: Launch[]; checkpoints: Checkpoint[] };
+export type Lane = "gateway" | "worker_startup" | "inference" | "recovery";
 
-export type TimelinePoint = {
+export type Stage = {
   id: string;
-  at_ms: number;
+  lane: Lane;
   label: string;
-  worker?: string;
-  attempt?: number;
-  code?: string;
+  start_ms: number;
+  end_ms: number;
+  duration_ms: number;
+  outcome: string;
+  worker: string | null;
+  attempt: number | null;
+  approximate: boolean;
+  decision?: string;
+  metrics?: Partial<{
+    output_tokens: number;
+    prompt_tokens: number;
+    cached_tokens: number;
+    queue_ms: number;
+    prefill_ms: number;
+    bytes: number;
+    total_bytes: number;
+    files: number;
+    total_files: number;
+    replay_frames: number;
+  }>;
 };
 
-export type TimelineInterval = TimelinePoint & { end: number; lane: "launch" | "wait" };
+export type Timeline = { stages: Stage[]; checkpoints: Checkpoint[] };

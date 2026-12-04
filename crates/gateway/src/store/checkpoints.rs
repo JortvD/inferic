@@ -18,10 +18,10 @@ pub(super) const SCHEMA: &str = "
 
 #[derive(Serialize)]
 pub(crate) struct Measurement {
-    attempt: u32,
+    pub(super) attempt: u32,
     worker: String,
     pressure: Pressure,
-    recovery: Option<Recovery>,
+    pub(super) recovery: Option<Recovery>,
 }
 
 impl Store {

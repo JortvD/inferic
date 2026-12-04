@@ -260,6 +260,14 @@ impl InferenceApi {
     }
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(tag = "step", rename_all = "snake_case")]
+pub enum RequestProgress {
+    RequestReceived,
+    EngineRequested,
+    RecoveryDecision { decision: checkpoints::Decision },
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
@@ -481,6 +489,10 @@ pub enum Report {
         pressure: checkpoints::Pressure,
         recovery: Option<checkpoints::Recovery>,
     },
+    RequestProgress {
+        id: Uuid,
+        progress: RequestProgress,
+    },
     RequestWait {
         id: Uuid,
         kind: WaitKind,
@@ -576,6 +588,7 @@ impl Report {
             | Self::CheckpointMeasurement { id, .. }
             | Self::Draining { id }
             | Self::RequestWait { id, .. }
+            | Self::RequestProgress { id, .. }
             | Self::Failed { id: Some(id), .. } => Some(*id),
             _ => None,
         }

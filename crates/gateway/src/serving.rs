@@ -8,7 +8,7 @@ use crate::{
     replay::{EventStream, Replay},
     request_timing::{RequestTiming, ms, useful},
     responses,
-    store::timelines::{TimelineEvent, TimelineKind, response_id},
+    store::timelines::{Metrics as StageMetrics, TimelineEvent, TimelineKind, response_id},
     worker::{Worker, WorkerEvent},
 };
 use axum::{
@@ -262,6 +262,10 @@ fn admit(
     let demand = Demand::new(app.clone(), id, permit, policy, api, public_instructions);
     drop(reservation);
     let admitted = Instant::now();
+    app.store
+        .record_timeline_at(id, ingress, TimelineEvent::new(TimelineKind::Intake));
+    app.store
+        .record_timeline_at(id, body_read, TimelineEvent::new(TimelineKind::BodyRead));
     let mut timing = RequestTiming::default();
     timing.body_read_ms = ms(body_read - ingress);
     timing.admission_ms = ms(admitted - body_read);
@@ -390,6 +394,8 @@ struct Attempt {
     frames: mpsc::UnboundedReceiver<WorkerEvent>,
     finished: bool,
     number: u32,
+    output_tokens: u64,
+    last_token: Option<Instant>,
 }
 
 impl Attempt {
@@ -427,6 +433,8 @@ impl Attempt {
                 frames,
                 finished: false,
                 number,
+                output_tokens: 0,
+                last_token: None,
             },
             gpu,
         ))
@@ -528,6 +536,18 @@ enum Dispatch {
 
 impl Drop for Attempt {
     fn drop(&mut self) {
+        if let Some(last) = self.last_token {
+            self.app.store.record_timeline_at(
+                self.id,
+                last,
+                TimelineEvent::new(TimelineKind::GenerationEnded)
+                    .attempt(self.worker.id, self.number)
+                    .metrics(StageMetrics {
+                        output_tokens: Some(self.output_tokens),
+                        ..Default::default()
+                    }),
+            );
+        }
         crate::app::record_spot(self.app.store.cost_attempt(
             self.worker.id,
             self.id,
@@ -686,10 +706,19 @@ async fn run(
                 }
             }),
         };
+        demand
+            .app
+            .store
+            .record_timeline(id, TimelineEvent::new(TimelineKind::DeliveryStarted));
         if let Ok(Some(queued)) =
             tokio::time::timeout(Duration::from_secs(2), send(&output, &error)).await
         {
             timing.complete(ingress, queued, &error);
+            demand.app.store.record_timeline_at(
+                id,
+                queued,
+                TimelineEvent::new(TimelineKind::Delivered),
+            );
         }
     }
     timing.summarize();
@@ -733,6 +762,7 @@ async fn stream(
     let mut attempt_number = 0;
     let mut local_retry_used = false;
     let mut engine_recovery = false;
+    let mut sent_client_output = false;
     let chat_identity =
         (demand.api == InferenceApi::ChatCompletions).then(|| chat::Identity::new(id));
     loop {
@@ -757,6 +787,11 @@ async fn stream(
             },
         };
         let queued_at = Instant::now();
+        attempt_number += 1;
+        let worker_id = worker.id;
+        let record = |kind| TimelineEvent::new(kind).attempt(worker_id, attempt_number);
+        app.store
+            .record_timeline_at(id, queued_at, record(TimelineKind::WorkerAvailable));
         let permit = tokio::select! {
             gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
             permit = app.active.acquire() => permit.map_err(|_| "server shutting down".to_owned())?,
@@ -767,8 +802,6 @@ async fn stream(
             _ = output.closed() => return Ok("Cancelled"),
             _ = sleep_until(deadline.max(queued_at + WORKER_READY_GRACE)) => return Err(timeout().into()),
         };
-        attempt_number += 1;
-        let worker_id = worker.id;
         let context_window = worker
             .context()
             .unwrap_or_else(|| app.inference_limits().context_window);
@@ -816,6 +849,17 @@ async fn stream(
             }
             continue;
         };
+        let dispatch_kind = if attempt_number > 1 {
+            record(TimelineKind::DispatchStarted)
+                .code("replay")
+                .metrics(StageMetrics {
+                    replay_frames: Some(journal.next),
+                    ..Default::default()
+                })
+        } else {
+            record(TimelineKind::DispatchStarted)
+        };
+        app.store.record_timeline(id, dispatch_kind);
         deadline = deadline.max(Instant::now() + WORKER_READY_GRACE);
         let dispatched = tokio::select! {
             result = attempt.dispatch(replay, gpu, policy) => result?,
@@ -824,6 +868,14 @@ async fn stream(
             _ = sleep_until(deadline) => return Err(timeout().into()),
         };
         if let Dispatch::Interrupted { engine_restart } = dispatched {
+            app.store.record_timeline(
+                id,
+                record(TimelineKind::DispatchInterrupted).code(if engine_restart {
+                    "engine_recovery"
+                } else {
+                    "worker_disconnected"
+                }),
+            );
             previous_worker = (!engine_restart).then_some(worker_id);
             recovery_started.get_or_insert_with(Instant::now);
             continue;
@@ -834,13 +886,13 @@ async fn stream(
             Some(previous) if previous == worker_id => TimelineKind::Retried,
             Some(_) => TimelineKind::Replaced,
         };
-        let record = |kind| TimelineEvent::new(kind).attempt(worker_id, attempt_number);
         app.store.record_timeline(id, record(dispatch));
         if engine_recovery {
             app.store
                 .record_timeline(id, record(TimelineKind::WaitEnded).code("engine_recovery"));
             engine_recovery = false;
         }
+        let mut engine_timing = StageMetrics::default();
         loop {
             let event = tokio::select! {
                 event = attempt.frames.recv() => event,
@@ -889,10 +941,16 @@ async fn stream(
                         if event["type"] != "inferic.timing" {
                             return true;
                         }
+                        let duration = |field: &str| {
+                            event[field]
+                                .as_f64()
+                                .filter(|n| (0.0..=86_400_000.0).contains(n))
+                        };
+                        engine_timing.queue_ms = duration("queue_ms");
+                        engine_timing.prefill_ms = duration("prefill_ms");
                         if recovery_started.is_none() && timing.first_model_token_ms.is_none() {
-                            timing.vllm_queue_ms = event["queue_ms"].as_f64().filter(|n| *n >= 0.0);
-                            timing.vllm_prefill_ms =
-                                event["prefill_ms"].as_f64().filter(|n| *n >= 0.0);
+                            timing.vllm_queue_ms = engine_timing.queue_ms;
+                            timing.vllm_prefill_ms = engine_timing.prefill_ms;
                         }
                         false
                     });
@@ -933,6 +991,23 @@ async fn stream(
                         pressure,
                         recovery,
                     ));
+                    continue;
+                }
+                WorkerEvent::Progress(progress, received) => {
+                    let event = match progress {
+                        inferic_protocol::RequestProgress::RequestReceived => {
+                            record(TimelineKind::RequestReceived)
+                        }
+                        inferic_protocol::RequestProgress::EngineRequested => {
+                            record(TimelineKind::EngineRequested)
+                        }
+                        inferic_protocol::RequestProgress::RecoveryDecision { decision } => {
+                            let mut event = record(TimelineKind::RecoveryDecision);
+                            event.decision = Some(decision);
+                            event
+                        }
+                    };
+                    app.store.record_timeline_at(id, received, event);
                     continue;
                 }
                 WorkerEvent::ReplayAccepted(_) => {
@@ -1008,6 +1083,15 @@ async fn stream(
                 }
             };
             if tokens > 0 {
+                if attempt.last_token.is_none() {
+                    app.store.record_timeline_at(
+                        id,
+                        received,
+                        record(TimelineKind::FirstModelToken).metrics(engine_timing),
+                    );
+                }
+                attempt.last_token = Some(received);
+                attempt.output_tokens += tokens as u64;
                 app.metrics.record_tokens(tokens);
                 if let Some(latency_ms) = timing.tokens(ingress, received, tokens as u64) {
                     app.metrics.record_first_model_token(latency_ms);
@@ -1015,19 +1099,40 @@ async fn stream(
                 deadline = Instant::now() + DEADLINE;
             }
             for event in &events {
+                let terminal = terminal_kind(event);
+                if terminal.is_some() {
+                    app.store.record_timeline_at(
+                        id,
+                        received,
+                        record(TimelineKind::DeliveryStarted),
+                    );
+                }
                 let Some(queued) = tokio::time::timeout_at(deadline, send(output, event))
                     .await
                     .map_err(|_| timeout())?
                 else {
                     return Ok("Cancelled");
                 };
-                if useful(event) || chat::useful(event) || anthropic::useful(event) {
+                let useful_output =
+                    useful(event) || chat::useful(event) || anthropic::useful(event);
+                if !sent_client_output && (useful_output || visible_model_delta(event)) {
+                    app.store.record_timeline_at(
+                        id,
+                        queued,
+                        record(TimelineKind::FirstClientOutput),
+                    );
+                    sent_client_output = true;
+                }
+                if useful_output {
                     if timing.first_useful_output_ms.is_none() {
                         let latency_ms = ms(queued - ingress);
                         timing.first_useful_output_ms = Some(latency_ms);
                         app.metrics.record_first_output(latency_ms);
-                        app.store
-                            .record_timeline(id, record(TimelineKind::FirstUsefulOutput));
+                        app.store.record_timeline_at(
+                            id,
+                            queued,
+                            record(TimelineKind::FirstUsefulOutput),
+                        );
                     }
                     if let Some(begin) = recovery_started.take() {
                         app.store
@@ -1036,11 +1141,20 @@ async fn stream(
                         timing.recoveries += 1;
                     }
                 }
-                if let Some(outcome) = terminal_kind(event) {
+                if let Some(outcome) = terminal {
                     attempt.finished = true;
                     crate::worker::purge_checkpoints(app, id);
                     let _ = attempt.worker.send.send(Command::Completed { id });
                     timing.complete(ingress, queued, event);
+                    app.store.record_timeline_at(
+                        id,
+                        queued,
+                        record(TimelineKind::Delivered).metrics(StageMetrics {
+                            prompt_tokens: timing.prompt_tokens,
+                            cached_tokens: timing.cached_tokens,
+                            ..Default::default()
+                        }),
+                    );
                     if let Some(begin) = recovery_started.take() {
                         app.store
                             .record_timeline(id, record(TimelineKind::Recovered));
@@ -1055,6 +1169,30 @@ async fn stream(
                 end: journal.next,
             });
         }
+    }
+}
+
+fn visible_model_delta(event: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.is_empty());
+    match event["type"].as_str() {
+        Some(
+            "response.reasoning_text.delta"
+            | "response.reasoning_summary_text.delta"
+            | "response.function_call_arguments.delta"
+            | "response.custom_tool_call_input.delta",
+        ) => nonempty(&event["delta"]),
+        Some("content_block_delta") => ["thinking", "partial_json"]
+            .iter()
+            .any(|field| nonempty(&event["delta"][field])),
+        _ if event["object"] == "chat.completion.chunk" => {
+            let delta = &event["choices"][0]["delta"];
+            nonempty(&delta["reasoning"])
+                || nonempty(&delta["reasoning_content"])
+                || delta["tool_calls"]
+                    .as_array()
+                    .is_some_and(|calls| !calls.is_empty())
+        }
+        _ => false,
     }
 }
 

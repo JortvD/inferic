@@ -471,6 +471,12 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
         assert!(entries.iter().any(|event| event["kind"] == "retried" && event["attempt"] == 2));
         assert!(entries.iter().any(|event| event["code"] == "worker_reconnect"));
         assert_eq!(entries.last().unwrap()["code"], "completed");
+        let stages = timeline["stages"].as_array().unwrap();
+        assert!(stages.iter().any(|stage| stage["label"] == "Engine restart" && stage["attempt"] == 1));
+        assert!(stages.iter().any(|stage| stage["label"] == "Generation"
+            && stage["attempt"] == 2 && stage["metrics"]["output_tokens"] == 1));
+        assert!(stages.iter().any(|stage| stage["label"] == "Deliver terminal response"
+            && stage["outcome"] == "delivered"));
         let costs = gateway.get("/api/costs?days=1").await;
         let key = app.store.authenticate_api_key(TOKEN).unwrap().unwrap();
         assert_eq!(costs["inference"]["completed"], 1);

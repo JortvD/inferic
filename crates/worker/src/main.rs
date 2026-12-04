@@ -432,7 +432,7 @@ async fn service(
                     .filter(|prefix| prefix.attempt == attempt && prefix.frames == first)
                 else {
                     send_attempt_report(
-                        &reports,
+                        reports,
                         id,
                         attempt,
                         Report::Failed {
@@ -448,7 +448,7 @@ async fn service(
                 };
                 prefix.append(chunks);
                 send_attempt_report(
-                    &reports,
+                    reports,
                     id,
                     attempt,
                     Report::ReplayAccepted {
@@ -460,7 +460,7 @@ async fn service(
             }
             Command::ReplayPrefix { id, attempt, .. } => {
                 replay_prefixes.remove(&id);
-                send_attempt_report(&reports, id, attempt, Report::Draining { id }).await?;
+                send_attempt_report(reports, id, attempt, Report::Draining { id }).await?;
             }
             Command::Infer {
                 id,
@@ -488,7 +488,7 @@ async fn service(
                     }
                     _ => {
                         send_attempt_report(
-                            &reports,
+                            reports,
                             id,
                             number,
                             Report::Failed {
@@ -549,7 +549,7 @@ async fn service(
             }
             Command::Infer { id, attempt, .. } => {
                 replay_prefixes.remove(&id);
-                send_attempt_report(&reports, id, attempt, Report::Draining { id }).await?;
+                send_attempt_report(reports, id, attempt, Report::Draining { id }).await?;
             }
             Command::Cancel { id } | Command::Completed { id } => {
                 replay_prefixes.remove(&id);

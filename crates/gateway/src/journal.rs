@@ -136,8 +136,11 @@ impl ReplayState {
                 };
                 Chunk {
                     tokens: ids
-                        .chunks_exact(4)
-                        .map(|id| u32::from_le_bytes(id.try_into().unwrap()))
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .copied()
+                        .map(u32::from_le_bytes)
                         .collect(),
                     text: String::from_utf8(text.to_vec()).unwrap(),
                     finish_reason,

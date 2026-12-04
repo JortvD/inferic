@@ -271,7 +271,6 @@ fn admit(
     timing.admission_ms = ms(admitted - body_read);
     tokio::spawn(run(
         demand,
-        id,
         Journal::new(id, replay),
         output_limit,
         output,
@@ -618,7 +617,6 @@ fn invalid_engine_request(status: Option<StatusCode>) -> bool {
 
 async fn run(
     mut demand: Demand,
-    id: Uuid,
     mut journal: Journal,
     output_limit: Option<u64>,
     output: Events,
@@ -626,6 +624,7 @@ async fn run(
     admitted: Instant,
     mut timing: RequestTiming,
 ) {
+    let id = demand.id;
     let result = stream(
         &demand,
         &mut journal,

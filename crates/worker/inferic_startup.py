@@ -51,7 +51,8 @@ def wait_for_weights():
     if marker.is_file():
         return
     with phase("wait_weights"):
-        deadline = time.monotonic() + 300
+        # The gateway separately bounds the full worker startup at twelve minutes.
+        deadline = time.monotonic() + 600
         while not marker.is_file():
             if time.monotonic() >= deadline:
                 raise TimeoutError("Inferic timed out waiting for verified model weights")

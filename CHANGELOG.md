@@ -4,7 +4,7 @@
 
 - Pin Qwen4-35B-A3B-FP8 and its matching vLLM runtime. New workers download and verify this snapshot during startup.
 - Serve inference through vLLM’s Rust API server, with token checkpoint replay for Responses, Chat Completions, and Messages.
-- Use NVFP4 attention KV and FP8 index KV with Qwen4. Start with full decode and piecewise prefill CUDA graphs and verify both capture sets before serving.
+- Use NVFP4 attention KV and FP8 index KV with Qwen4. Start with full decode and piecewise prefill CUDA graphs and verify both capture sets before serving. Start the graph readiness timeout after weight verification.
 
 ## v0.2.1
 

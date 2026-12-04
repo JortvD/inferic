@@ -27,7 +27,7 @@ use std::{
     sync::atomic::{AtomicU64, AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 const PORT: u16 = 18765;
 pub(crate) const ENGINE_NAME: &str = "inferic-engine";
@@ -370,7 +370,6 @@ impl Engine {
                 &self.patch_mounts,
                 &config.image,
                 client,
-                deadline,
                 profile,
                 if profile == self.baseline {
                     self.runtime_cache.as_deref()
@@ -437,6 +436,7 @@ pub async fn start(
     let hub = Hub::new(plan.model_in_ram)?;
     let gate = weights::WeightGate::reset(root).await?;
     let (metadata_ready, metadata_received) = oneshot::channel();
+    let (weights_verified, weights_ready) = watch::channel(false);
     let model = async {
         restore_model(&metadata, &hub, reports, root, plan.model_in_ram, true).await?;
         weights::check_index(root, &metadata, &shards).await?;
@@ -444,7 +444,9 @@ pub async fn start(
         restore_model(&shards, &hub, reports, root, plan.model_in_ram, false).await?;
         gate.publish()
             .await
-            .context("publish verified weight barrier")
+            .context("publish verified weight barrier")?;
+        weights_verified.send_replace(true);
+        Ok::<(), anyhow::Error>(())
     };
     let runtime = async {
         let runtime = restore_runtime(reports, &config.image, root, plan.layer_budget).await?;
@@ -507,6 +509,7 @@ pub async fn start(
         &patch_mounts,
         plan.model_in_ram,
         client,
+        weights_ready,
     );
     let started = if model_complete {
         inference.await
@@ -547,6 +550,10 @@ pub async fn start(
     ))
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The engine profile selection needs the launch inputs and the verified weight signal."
+)]
 async fn start_profiles(
     docker: &EngineDocker,
     config: &Config,
@@ -555,6 +562,7 @@ async fn start_profiles(
     patch_mounts: &[String],
     model_in_ram: bool,
     client: &Client,
+    mut weights_ready: watch::Receiver<bool>,
 ) -> Result<(EngineProfile, Option<Value>, Option<PathBuf>)> {
     let tokenizer_phase = Phase::start(
         reports,
@@ -610,7 +618,8 @@ async fn start_profiles(
     } else {
         false
     };
-    let deadline = Instant::now() + Duration::from_secs(300);
+    let startup_budget = Duration::from_secs(300);
+    let mut deadline = (*weights_ready.borrow()).then(|| Instant::now() + startup_budget);
     let mut profiles = [
         (
             "engine_mtp",
@@ -670,29 +679,55 @@ async fn start_profiles(
         .await;
             let mut milestones = startup::Startup::new(reports, key, &phase);
             let attempt_cache = cache.as_ref().filter(|_| profile == mixed);
-            let attempt_deadline = if profile == mixed {
-                deadline - Duration::from_secs(90)
-            } else {
-                deadline
-            };
-            let result = tokio::time::timeout_at(
-                attempt_deadline.into(),
-                start_engine(
+            let (result, attempt_deadline) = {
+                let launch = start_engine(
                     docker,
                     config.context,
                     root,
                     patch_mounts,
                     &config.image,
                     client,
-                    attempt_deadline,
                     profile,
                     attempt_cache.map(runtime_cache::RuntimeCache::directory),
                     &mut milestones,
-                ),
-            )
-            .await
-            .context("vLLM startup attempt timed out")
-            .and_then(|result| result);
+                );
+                tokio::pin!(launch);
+
+                // Launch while the worker fetches the shards. Compilation and
+                // graph capture get their own budget after the weight barrier.
+                let early = if deadline.is_none() {
+                    tokio::select! {
+                        biased;
+                        verified = weights_ready.wait_for(|ready| *ready) => {
+                            verified.context("model weights were not verified")?;
+                            deadline = Some(Instant::now() + startup_budget);
+                            None
+                        }
+                        result = &mut launch => Some(result),
+                    }
+                } else {
+                    None
+                };
+                let attempt_deadline = deadline.map(|deadline| {
+                    if profile == mixed {
+                        deadline - Duration::from_secs(90)
+                    } else {
+                        deadline
+                    }
+                });
+                let result = if let Some(result) = early {
+                    result
+                } else {
+                    tokio::time::timeout_at(
+                        attempt_deadline.expect("engine startup deadline").into(),
+                        launch,
+                    )
+                    .await
+                    .context("vLLM startup attempt timed out")
+                    .and_then(|result| result)
+                };
+                (result, attempt_deadline)
+            };
             milestones
                 .finish(
                     result
@@ -702,14 +737,20 @@ async fn start_profiles(
                     result.is_ok(),
                 )
                 .await;
-            let result = tokio::time::timeout_at(attempt_deadline.into(), async {
-                result?;
-                verify_serving_profile(root, profile).await?;
-                readiness_checks(reports, key, client).await
-            })
-            .await
-            .context("vLLM readiness checks timed out")
-            .and_then(|result| result);
+            let result = match result {
+                Ok(_) => {
+                    let readiness_deadline =
+                        attempt_deadline.unwrap_or_else(|| Instant::now() + startup_budget);
+                    tokio::time::timeout_at(readiness_deadline.into(), async {
+                        verify_serving_profile(root, profile).await?;
+                        readiness_checks(reports, key, client).await
+                    })
+                    .await
+                    .context("vLLM readiness checks timed out")
+                    .and_then(|result| result)
+                }
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(()) => {
                     phase
@@ -719,7 +760,8 @@ async fn start_profiles(
                 }
                 Err(error) => {
                     let error = engine_error(docker, error).await;
-                    let retry = profiles.peek().is_some() && Instant::now() < deadline;
+                    let retry = profiles.peek().is_some()
+                        && deadline.is_none_or(|deadline| Instant::now() < deadline);
                     if retry {
                         phase
                             .failed(&anyhow::anyhow!(
@@ -977,7 +1019,6 @@ async fn start_engine(
     patch_mounts: &[String],
     image: &str,
     client: &Client,
-    deadline: Instant,
     profile: EngineProfile,
     runtime_cache: Option<&Path>,
     startup: &mut startup::Startup<'_>,
@@ -1158,10 +1199,6 @@ async fn start_engine(
             {
                 return Ok(startup::now_ms());
             }
-            ensure!(
-                Instant::now() < deadline,
-                "vLLM did not become ready before the engine deadline"
-            );
             ensure!(
                 docker
                     .output(["inspect", "--format", "{{.State.Running}}", ENGINE_NAME])

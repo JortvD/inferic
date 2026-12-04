@@ -67,7 +67,7 @@ impl RuntimeCache {
             "runtime-cache-v3",
             config.image,
             config.revision,
-            config.context,
+            "auto",
             std::env::consts::ARCH,
             gpu,
             profile,

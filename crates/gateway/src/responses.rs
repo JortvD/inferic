@@ -20,7 +20,9 @@ pub async fn models(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     authorize(&headers, &app)?;
-    let context_window = app.inference_limits().context_window;
+    let context_window = app
+        .serving_context()
+        .unwrap_or_else(|| app.inference_limits().context_window);
     Ok(Json(
         json!({"object":"list","data":[{"id":"inferic","object":"model","created":0,
         "owned_by":"inferic","max_model_len":context_window}]}),

@@ -511,6 +511,7 @@ async fn dashboard(State(app): State<Shared>) -> Result<Json<Value>, ApiError> {
         "effective_capacity": effective_capacity,
         "inference_settings": inference_settings,
         "inference_limits": inference_limits,
+        "serving_context_window": app.serving_context(),
     })))
 }
 
@@ -1196,16 +1197,10 @@ async fn save_capacity(
         .validate()
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
     let _admission = app.benchmark.lock().unwrap();
-    let capacity = *app.capacity.lock().unwrap();
     let inference = *app.inference.lock().unwrap();
     inference
         .validate(settings.worker)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    require_context_change_idle(
-        &app,
-        inference.limits(capacity.worker),
-        inference.limits(settings.worker),
-    )?;
     app.store
         .put(capacity::SETTING, &settings)
         .map_err(internal)?;
@@ -1223,36 +1218,14 @@ async fn save_inference(
     same_origin(&headers)?;
     let _admission = app.benchmark.lock().unwrap();
     let capacity = *app.capacity.lock().unwrap();
-    let inference = *app.inference.lock().unwrap();
     settings
         .validate(capacity.worker)
         .map_err(|error| api_error(StatusCode::BAD_REQUEST, error))?;
-    require_context_change_idle(
-        &app,
-        inference.limits(capacity.worker),
-        settings.limits(capacity.worker),
-    )?;
     app.store
         .put(inference::SETTING, &settings)
         .map_err(internal)?;
     *app.inference.lock().unwrap() = settings;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn require_context_change_idle(
-    app: &Shared,
-    current: inference::Limits,
-    next: inference::Limits,
-) -> Result<(), ApiError> {
-    if current.context_window != next.context_window
-        && (app.demand.load(Ordering::Acquire) > 0 || app.current_worker_id().is_some())
-    {
-        return Err(api_error(
-            StatusCode::CONFLICT,
-            "Drain and pause the worker before changing the context window.",
-        ));
-    }
-    Ok(())
 }
 
 #[derive(Deserialize)]

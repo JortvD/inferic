@@ -2,7 +2,6 @@ import { Field } from "@/components/Field";
 import { Input } from "@/components/Input";
 import { Notice } from "@/components/Notice";
 import { SettingsForm } from "@/components/SettingsForm";
-import { link } from "@/components/styles";
 import { useGatewayStatus } from "@/features/gateway/useGatewayStatus";
 
 import { CapacityForm } from "./CapacityForm";
@@ -18,19 +17,11 @@ export default function InferenceSettings() {
       {loadError && <Notice tone="warning">{loadError}</Notice>}
       <SettingsForm
         id="context"
-        title="Context and compaction"
+        title="Agent context and compaction"
         endpoint="/api/inference/settings"
         version={JSON.stringify(settings)}
         refresh={refresh}
-        description={
-          <>
-            Leave a field blank to use its automatic value. To change the context window, drain and pause in{" "}
-            <a className={link} href="/settings?tab=worker#worker-launches">
-              Worker
-            </a>
-            , then allow launches after saving. Copy a new Codex command to use the saved values.
-          </>
-        }
+        description="Leave a field blank to use its default. Copy a new Codex command to use the saved values."
         payload={(values) => ({
           context_window: values.get("context") === "" ? null : Number(values.get("context")),
           auto_compact_token_limit: values.get("compaction") === "" ? null : Number(values.get("compaction")),
@@ -38,8 +29,8 @@ export default function InferenceSettings() {
       >
         <div className={fields}>
           <Field
-            label="Context window (tokens)"
-            hint={`Estimated ceiling: ${limits.max_context_window.toLocaleString()} tokens with the current KV cache budget.`}
+            label="Agent context window (tokens)"
+            hint={`Agent ceiling: ${limits.max_context_window.toLocaleString()} tokens.`}
           >
             <Input
               type="number"
@@ -63,7 +54,15 @@ export default function InferenceSettings() {
           </Field>
         </div>
       </SettingsForm>
-      <CapacityForm key={status.capacity.sizing} capacity={status.capacity} effective={status.effective_capacity} refresh={refresh} />
+      <p className="text-sm text-muted-foreground">
+        Active worker context window: {status.serving_context_window?.toLocaleString() ?? "No ready worker"}
+      </p>
+      <CapacityForm
+        key={status.capacity.sizing}
+        capacity={status.capacity}
+        effective={status.effective_capacity}
+        refresh={refresh}
+      />
     </>
   );
 }

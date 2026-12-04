@@ -98,6 +98,7 @@ export interface GatewayStatus {
   migration_candidate: string | null;
   allocation_timeout_seconds: number;
   handoff: HandoffSettings;
+  serving_context_window: number | null;
   inference_settings: { context_window: number | null; auto_compact_token_limit: number | null };
   inference_limits: InferenceLimits;
   capacity: CapacitySettings;

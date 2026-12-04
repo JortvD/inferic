@@ -85,6 +85,10 @@ impl App {
         }
     }
 
+    pub(crate) fn serving_context(&self) -> Option<u32> {
+        self.ready.borrow().as_deref().and_then(Worker::context)
+    }
+
     pub(crate) fn inference_limits(&self) -> crate::inference::Limits {
         let capacity = self.capacity.lock().unwrap();
         self.inference.lock().unwrap().limits(capacity.worker)

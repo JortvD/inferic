@@ -735,7 +735,6 @@ async fn stream(
     let mut engine_recovery = false;
     let chat_identity =
         (demand.api == InferenceApi::ChatCompletions).then(|| chat::Identity::new(id));
-    let context_window = app.inference_limits().context_window;
     loop {
         let Some(replay) = journal.replay.as_ref() else {
             return Err(
@@ -770,6 +769,9 @@ async fn stream(
         };
         attempt_number += 1;
         let worker_id = worker.id;
+        let context_window = worker
+            .context()
+            .unwrap_or_else(|| app.inference_limits().context_window);
         let policy = AttemptPolicy {
             api: demand.api,
             mode: demand.policy,

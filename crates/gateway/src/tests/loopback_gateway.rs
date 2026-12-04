@@ -379,7 +379,11 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
         worker.send_reliable(Report::EngineRecovering).await;
         gateway.wait_for_worker_state("engine_recovering").await;
         assert!(matches!(worker.receive().await, Command::Cancel { id: cancelled } if cancelled == id));
-        worker.ready().await;
+        assert_eq!(get_models(&gateway).await, 262_144);
+        worker.send_reliable(Report::Ready {
+            context: 1_048_576,
+            engine_capacity: None,
+        }).await;
         let Command::Infer {
             id: retried,
             attempt: 2,
@@ -391,6 +395,7 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
             panic!("expected a retry on the recovered engine");
         };
         assert_eq!(retried, id);
+        assert_eq!(get_models(&gateway).await, 1_048_576);
         assert_eq!(resume_output_tokens, 1);
         assert_eq!(tail.len(), 1);
         assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![1]);
@@ -476,6 +481,22 @@ async fn codex_exec_survives_loopback_worker_engine_restart_after_socket_loss() 
     })
     .await
     .expect("loopback Gateway and Codex should finish the recovery fixture");
+}
+
+async fn get_models(gateway: &LoopbackGateway) -> u64 {
+    let response: Value = gateway
+        .client
+        .get(format!("http://{}/v1/models", gateway.public))
+        .bearer_auth(TOKEN)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    response["data"][0]["max_model_len"].as_u64().unwrap()
 }
 
 struct SseReader {

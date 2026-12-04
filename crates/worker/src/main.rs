@@ -195,11 +195,12 @@ async fn service(
         importing: Arc::default(),
         finished: Arc::default(),
     };
-    tracing::info!(context = config.context, "worker is ready for inference");
+    let mut context = engine::serving_context(&inference.client).await?;
+    tracing::info!(context, "worker is ready for inference");
     let engine_capacity = engine.measured_capacity(&inference.client).await;
     reports
         .send(Report::Ready {
-            context: config.context,
+            context,
             engine_capacity: Some(engine_capacity),
         })
         .await?;
@@ -269,7 +270,8 @@ async fn service(
                 }
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
                 let engine_capacity = engine.measured_capacity(&inference.client).await;
-                reports.send(Report::Ready { context: config.context, engine_capacity: Some(engine_capacity) }).await?;
+                context = engine::serving_context(&inference.client).await?;
+                reports.send(Report::Ready { context, engine_capacity: Some(engine_capacity) }).await?;
                 serving.send_replace(Some(engine_capacity.max_num_seqs));
                 reports.send(Report::BenchmarkAvailable).await?;
                 continue;
@@ -349,11 +351,11 @@ async fn service(
             {
                 drop(engine_exit);
                 serving.send_replace(None);
-                benchmark::service(
+                let restored = benchmark::service(
                     id,
                     mode,
                     config,
-                    &engine,
+                    (&engine, context),
                     reports,
                     &mut commands,
                     &mut notice,
@@ -371,7 +373,11 @@ async fn service(
                     )
                     .await;
                 }
-                serving.send_replace(Some(engine.baseline.max_num_seqs));
+                let Some((resolved, engine_capacity)) = restored else {
+                    return Ok(());
+                };
+                context = resolved;
+                serving.send_replace(Some(engine_capacity.max_num_seqs));
                 engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
             }
             Command::BenchmarkStart { id, .. } => {

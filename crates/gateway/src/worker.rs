@@ -28,7 +28,7 @@ use std::{
     collections::{HashMap, HashSet},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -92,6 +92,7 @@ pub(crate) struct Worker {
     pub(crate) send: mpsc::UnboundedSender<Command>,
     requests: Mutex<WorkerRequests>,
     engine_capacity: Mutex<Option<inferic_protocol::EngineCapacity>>,
+    context: AtomicU32,
     pub(crate) benchmark_available: AtomicBool,
     pub(crate) planned_drain: AtomicBool,
 }
@@ -146,7 +147,16 @@ impl Worker {
                 pending: HashMap::new(),
             }),
             engine_capacity: Mutex::default(),
+            context: AtomicU32::default(),
         }
+    }
+
+    pub(crate) fn context(&self) -> Option<u32> {
+        std::num::NonZeroU32::new(self.context.load(Ordering::Acquire)).map(|limit| limit.get())
+    }
+
+    pub(crate) fn set_context(&self, context: u32) {
+        self.context.store(context, Ordering::Release);
     }
 
     pub(crate) fn engine_capacity(&self) -> Option<inferic_protocol::EngineCapacity> {
@@ -1147,7 +1157,8 @@ async fn worker_socket(
                             context,
                             engine_capacity,
                         } => {
-                            if context == app.inference_limits().context_window {
+                            if context != 0 {
+                                worker.set_context(context);
                                 worker.set_engine_capacity(engine_capacity);
                                 worker.online(true);
                                 worker.announce(|| WorkerEvent::Wait {
@@ -1156,10 +1167,7 @@ async fn worker_socket(
                                 });
                                 let _ = events.0.send(SlotEvent::Connected(worker.clone()));
                             } else {
-                                events.failed(
-                                    "worker context window differs from the configured profile"
-                                        .into(),
-                                );
+                                events.failed("worker reported an invalid context window".into());
                                 return None;
                             }
                         }

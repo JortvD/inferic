@@ -13,7 +13,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use evidence::Journal;
 use inferic_protocol::{
-    Command, Report,
+    Command, EngineCapacity, Report,
     benchmark::{self, Evidence, Mode, Scenario, Status, Terminal},
 };
 use reqwest::Client;
@@ -30,17 +30,18 @@ pub async fn service(
     id: Uuid,
     mode: Mode,
     config: &Config,
-    engine: &Engine,
+    (engine, context): (&Engine, u32),
     reports: &mpsc::Sender<Report>,
     commands: &mut mpsc::Receiver<Command>,
     notice: &mut watch::Receiver<Option<Instant>>,
-) -> Result<()> {
+) -> Result<Option<(u32, EngineCapacity)>> {
     let journal = Journal::new(id, reports.clone());
     let (cancel, cancelled) = watch::channel(false);
     let client = crate::client(false)?;
     let mut session = Session {
         config,
         engine,
+        context,
         reports,
         client: &client,
         journal: journal.clone(),
@@ -61,7 +62,7 @@ pub async fn service(
     tokio::pin!(run, host, metrics, logs);
     let mut resend = tokio::time::interval(Duration::from_secs(3));
     let mut preempted = false;
-    let terminal = loop {
+    let mut terminal = loop {
         tokio::select! {
             biased;
             update = notice.changed(), if !preempted => {
@@ -74,7 +75,7 @@ pub async fn service(
             command = commands.recv() => match command {
                 Some(Command::BenchmarkAck { id: run, sequence }) if run == id => journal.acknowledge(sequence),
                 Some(Command::BenchmarkCancel { id: run }) if run == id => { cancel.send_replace(true); }
-                None => return Ok(()),
+                None => return Ok(None),
                 _ => {}
             },
             result = &mut run => break result,
@@ -90,6 +91,30 @@ pub async fn service(
         false,
         0,
     );
+    let ready = if terminal.restored {
+        match crate::engine::serving_context(&client).await {
+            Ok(context) => {
+                let capacity = engine.measured_capacity(&client).await;
+                reports
+                    .send(Report::Ready {
+                        context,
+                        engine_capacity: Some(capacity),
+                    })
+                    .await?;
+                Some((context, capacity))
+            }
+            Err(_) => {
+                terminal = Terminal {
+                    status: Status::Failed,
+                    restored: false,
+                    reason: Some("Could not read the restored engine context limit".into()),
+                };
+                None
+            }
+        }
+    } else {
+        None
+    };
     let restored = terminal.restored;
     // Critical reports already queued remain in order. Give ACKs a bounded flush window.
     let deadline = Instant::now() + Duration::from_secs(if preempted { 15 } else { 20 });
@@ -104,7 +129,7 @@ pub async fn service(
             result = &mut send, if terminal_sequence.is_none() => terminal_sequence = Some(result?),
             command = commands.recv() => match command {
                 Some(Command::BenchmarkAck { id: run, sequence }) if run == id => journal.acknowledge(sequence),
-                None => return Ok(()),
+                None => return Ok(None),
                 _ => {}
             },
             _ = resend.tick() => journal.resend(),
@@ -118,12 +143,13 @@ pub async fn service(
         restored || preempted,
         "benchmark could not restore the serving engine"
     );
-    Ok(())
+    Ok(ready)
 }
 
 struct Session<'a> {
     config: &'a Config,
     engine: &'a Engine,
+    context: u32,
     reports: &'a mpsc::Sender<Report>,
     client: &'a Client,
     journal: Arc<Journal>,
@@ -154,7 +180,7 @@ impl Session<'_> {
         } else {
             // A failing baseline may have exited while the normal Docker wait was suspended.
             self.engine
-                .check_serving(self.config.context, self.reports, self.client)
+                .check_serving(self.context, self.reports, self.client)
                 .await
         };
         let coverage = self.coverage().await;
@@ -235,7 +261,7 @@ impl Session<'_> {
         hardware["weight_source"] = json!("hugging_face");
         hardware["model_revision"] = json!(self.config.revision);
         hardware["tokenizer_revision"] = json!(self.config.revision);
-        hardware["context_limit"] = json!(self.config.context);
+        hardware["context_limit"] = json!(self.context);
         hardware["worker_id"] = json!(self.config.id);
         hardware["pinned_image"] = json!(self.config.image);
         hardware["release"] = json!(self.config.release);
@@ -570,7 +596,13 @@ impl Session<'_> {
             self.switched = true;
             match self
                 .engine
-                .restart(self.config, profile, self.reports, self.client)
+                .restart(
+                    self.config,
+                    profile,
+                    Some(self.context),
+                    self.reports,
+                    self.client,
+                )
                 .await
             {
                 Ok(()) => {}
@@ -693,7 +725,13 @@ impl Session<'_> {
         )
         .await?;
         self.engine
-            .restart(self.config, self.engine.baseline, self.reports, self.client)
+            .restart(
+                self.config,
+                self.engine.baseline,
+                None,
+                self.reports,
+                self.client,
+            )
             .await?;
         let effective = self.effective().await;
         for key in [

@@ -273,6 +273,67 @@ async fn context_exhaustion_is_distinct_from_an_output_limit() {
 }
 
 #[tokio::test]
+async fn model_listing_and_recovered_context_exhaustion_use_the_serving_limit() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let router = public_router(app.clone());
+    let models = || async {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/v1/models")
+                    .header("authorization", format!("Bearer {TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+        serde_json::from_slice::<Value>(&body).unwrap()["data"][0]["max_model_len"]
+            .as_u64()
+            .unwrap()
+    };
+    assert_eq!(models().await, u64::from(MAX_CONTEXT_WINDOW));
+    let (first, mut first_commands) = worker(&app);
+    first.set_context(1_048_576);
+    assert_eq!(models().await, 1_048_576);
+
+    let response = router.clone().oneshot(request()).await.unwrap();
+    let Command::Infer { id, .. } = receive(&mut first_commands).await else {
+        panic!("expected first attempt");
+    };
+    first.disconnect();
+    let (replacement, mut replacement_commands) = worker(&app);
+    replacement.set_context(196_608);
+    assert_eq!(models().await, 196_608);
+    assert!(matches!(
+        receive(&mut replacement_commands).await,
+        Command::Infer { attempt: 2, .. }
+    ));
+    frame(
+        &replacement,
+        id,
+        0,
+        None,
+        vec![json!({
+            "type":"response.incomplete",
+            "response":{"status":"incomplete",
+                "incomplete_details":{"reason":"max_output_tokens"},
+                "usage":{"input_tokens":196_600,"output_tokens":8}}
+        })],
+    )
+    .await;
+    let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(
+        sse_data(&body)[0]["response"]["error"]["code"],
+        "context_length_exceeded"
+    );
+    assert_eq!(app.inference_limits().auto_compact_token_limit, 229_376);
+}
+
+#[tokio::test]
 async fn vllm_context_rejection_is_a_terminal_context_error() {
     let dir = TestDir::new();
     let app = app(&dir);

@@ -282,6 +282,7 @@ impl Engine {
             self.restart_with_phase(
                 config,
                 expanded,
+                None,
                 reports,
                 client,
                 (
@@ -307,6 +308,7 @@ impl Engine {
                 self.restart_with_phase(
                     config,
                     self.baseline,
+                    None,
                     reports,
                     client,
                     (
@@ -369,15 +371,8 @@ impl Engine {
         client: &Client,
     ) -> Result<()> {
         tokio::time::timeout(Duration::from_secs(60), async {
-            let info: Value = client
-                .get(format!("http://127.0.0.1:{PORT}/v1/models"))
-                .send()
-                .await?
-                .error_for_status()?
-                .json()
-                .await?;
             ensure!(
-                info["data"][0]["max_model_len"] == context,
+                serving_context(client).await? == context,
                 "serving context limit changed"
             );
             readiness_checks(reports, "benchmark_serving", client).await
@@ -390,12 +385,14 @@ impl Engine {
         &self,
         config: &Config,
         profile: EngineProfile,
+        context: Option<u32>,
         reports: &mpsc::Sender<Report>,
         client: &Client,
     ) -> Result<()> {
         self.restart_with_phase(
             config,
             profile,
+            context,
             reports,
             client,
             ("benchmark_engine", "Restart benchmark engine"),
@@ -422,6 +419,7 @@ impl Engine {
         self.restart_with_phase(
             config,
             profile,
+            None,
             reports,
             client,
             ("recovery_engine", "Restart inference engine"),
@@ -434,6 +432,7 @@ impl Engine {
         &self,
         config: &Config,
         profile: EngineProfile,
+        context: Option<u32>,
         reports: &mpsc::Sender<Report>,
         client: &Client,
         (key, title): (&'static str, &'static str),
@@ -449,7 +448,7 @@ impl Engine {
             }
             let ready = start_engine(
                 &self.docker,
-                config.context,
+                context,
                 &self.root,
                 &self.patch_mounts,
                 &config.image,
@@ -727,7 +726,7 @@ async fn start_profiles(
             let (result, attempt_deadline) = {
                 let mut launch = Box::pin(start_engine(
                     docker,
-                    config.context,
+                    None,
                     root,
                     patch_mounts,
                     &config.image,
@@ -1052,13 +1051,32 @@ pub async fn wait_for_exit(docker: &EngineDocker) -> anyhow::Error {
     }
 }
 
+pub async fn serving_context(client: &Client) -> Result<u32> {
+    let models: Value = client
+        .get(format!("http://127.0.0.1:{PORT}/v1/models"))
+        .timeout(Duration::from_secs(40))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await?;
+    resolved_context(&models).context("vLLM did not report a valid context window")
+}
+
+fn resolved_context(models: &Value) -> Option<u32> {
+    models["data"][0]["max_model_len"]
+        .as_u64()
+        .and_then(|limit| u32::try_from(limit).ok())
+        .filter(|limit| *limit != 0)
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "The engine launch uses explicit runtime, model, and readiness inputs."
 )]
 async fn start_engine(
     docker: &EngineDocker,
-    context: u32,
+    context: Option<u32>,
     root: &Path,
     patch_mounts: &[String],
     image: &str,
@@ -1081,7 +1099,7 @@ async fn start_engine(
         path(&root.join(weights::DIRECTORY))?,
         weights::MOUNT
     );
-    let context_limit = context.to_string();
+    let context_limit = context.map_or_else(|| "auto".into(), |limit| limit.to_string());
     let profile_flags = profile.flags();
     let evidence = root.join("engine-profile");
     tokio::fs::create_dir_all(&evidence).await?;
@@ -1225,16 +1243,9 @@ async fn start_engine(
         "vLLM container started, waiting for model loading"
     );
     let wait = async {
-        let url = format!("http://127.0.0.1:{PORT}/v1/models");
         loop {
-            if let Ok(response) = client
-                .get(&url)
-                .timeout(Duration::from_secs(40))
-                .send()
-                .await
-                .and_then(reqwest::Response::error_for_status)
-                && let Ok(value) = response.json::<Value>().await
-                && value["data"][0]["max_model_len"] == context
+            if let Ok(actual) = serving_context(client).await
+                && context.is_none_or(|expected| actual == expected)
             {
                 return Ok(startup::now_ms());
             }
@@ -1445,6 +1456,24 @@ async fn probe(client: &Client, url: &str, progress: impl Fn(&str, usize)) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_a_native_or_kv_limited_context_from_model_readiness() {
+        for limit in [1_048_576, 196_608] {
+            assert_eq!(
+                resolved_context(&json!({"data":[{"max_model_len":limit}]})),
+                Some(limit)
+            );
+        }
+        for invalid in [
+            json!({"data":[]}),
+            json!({"data":[{"max_model_len":0}]}),
+            json!({"data":[{"max_model_len":-1}]}),
+        ] {
+            assert_eq!(resolved_context(&invalid), None);
+        }
+    }
+
     use inferic_protocol::WorkerCapacity;
 
     #[test]

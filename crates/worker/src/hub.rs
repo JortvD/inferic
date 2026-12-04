@@ -40,7 +40,7 @@ impl Hub {
 
     fn with_origin(client: Client, origin: Url, in_ram: bool) -> Self {
         let (files, connection_limit, ranges_per_file) =
-            if in_ram { (8, 32, 12) } else { (4, 12, 4) };
+            if in_ram { (8, 64, 12) } else { (4, 12, 4) };
         Self {
             client,
             origin,
@@ -247,11 +247,11 @@ mod tests {
     use sha2::{Digest, Sha256};
 
     #[test]
-    fn ram_downloads_use_faultics_parallel_limits() {
+    fn ram_downloads_use_sixty_four_connections() {
         let ram = Hub::new(true).unwrap();
         assert_eq!(
             (ram.files, ram.connection_limit, ram.ranges_per_file),
-            (8, 32, 12)
+            (8, 64, 12)
         );
         let disk = Hub::new(false).unwrap();
         assert!(disk.connection_limit < ram.connection_limit);

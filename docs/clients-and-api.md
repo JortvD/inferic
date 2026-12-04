@@ -68,7 +68,7 @@ A detached turn can run for up to two minutes. Terminal events are retained for 
 
 Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses, Chat Completions, or Messages POST. Auto uses observations from the same GPU platform and model revision to compare predicted import and prefill times. Failed or incompatible GPU checkpoint imports fall back to prefix recomputation.
 
-At the idle timeout or during planned migration, Inferic can save up to two recent sessions’ resident GPU state in the private checkpoint bucket. Exports share the configured handoff budget and are limited to 16 GiB per departing worker. Snapshots expire after 24 hours. Codex supplies its session metadata automatically. Other clients can send a stable `Inferic-Session-Id` along with the same API key on each turn. The replacement reuses compatible blocks when available and recomputes missing context.
+Prompts and generation prefixes remain in gateway memory for the life of the request. A replacement can resume after worker loss while the gateway is running. GPU cache uploads occur during shutdown for requests that are still active after the drain period. Codex supplies session metadata automatically. Other clients can send a stable `Inferic-Session-Id` with the same API key on each turn to scope prefix reuse on the serving worker.
 
 The default context limit is 262,144 tokens. Explicit context settings and a small KV budget can lower that limit.
 

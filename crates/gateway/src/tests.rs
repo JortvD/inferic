@@ -121,6 +121,7 @@ fn app_with_store(store: store::Store) -> Shared {
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
         capacity: Mutex::new(capacity),
+        replay_budget: Arc::new(crate::journal::ReplayBudget::new(capacity.replay_bytes())),
         inference: Mutex::default(),
         admission: crate::capacity::Limit::new(capacity.total_requests),
         active: crate::capacity::Limit::new(capacity.active_requests),
@@ -148,6 +149,10 @@ fn worker(app: &Shared) -> (Arc<Worker>, mpsc::UnboundedReceiver<Command>) {
     let worker = Arc::new(Worker::new(Uuid::new_v4(), send));
     app.ready.send_replace(Some(worker.clone()));
     (worker, commands)
+}
+
+fn prepared_request(request: &str) -> Value {
+    serde_json::from_str(request).unwrap()
 }
 
 fn request() -> Request<Body> {
@@ -192,7 +197,7 @@ async fn responses_translate_codex_effort_for_qwen() {
             panic!("expected inference");
         };
         assert_eq!(
-            request.unwrap()["reasoning"],
+            prepared_request(&request.unwrap())["reasoning"],
             json!({"effort": expected, "summary": "auto"})
         );
         drop(response);
@@ -1470,7 +1475,7 @@ async fn draining_rejection_waits_for_replacement_without_failing_the_slot() {
 }
 
 #[tokio::test]
-async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() {
+async fn live_stream_keeps_tool_identity_and_resumes_from_gateway_memory() {
     let dir = TestDir::new();
     let app = app(&dir);
     let (first, mut first_commands) = worker(&app);
@@ -1571,48 +1576,33 @@ async fn live_stream_keeps_tool_identity_and_resumes_with_unacknowledged_tail() 
 }
 
 #[tokio::test]
-async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() {
+async fn replacement_gets_the_request_and_full_token_prefix() {
     let dir = TestDir::new();
     let app = app(&dir);
     let (first, mut commands) = worker(&app);
     let response = public_router(app.clone()).oneshot(request()).await.unwrap();
     let mut stream = response.into_body().into_data_stream();
-    let Command::Infer { id, request, .. } = receive(&mut commands).await else {
+    let Command::Infer {
+        id,
+        request: Some(original),
+        ..
+    } = receive(&mut commands).await
+    else {
         panic!("expected inference");
     };
-    assert!(request.is_some());
-    let object = |key: &str| inferic_protocol::CheckpointObject {
-        key: key.into(),
-        bytes: 42,
-        sha256: "a".repeat(64),
-    };
-    deliver(&first, id, WorkerEvent::InputSaved(object("request"))).await;
-    frame(
-        &first,
-        id,
-        0,
-        Some(chunk(vec![1], "one")),
-        vec![text_delta("one")],
-    )
-    .await;
-    deliver(
-        &first,
-        id,
-        WorkerEvent::BatchSaved(inferic_protocol::CheckpointBatch {
-            first: 0,
-            end: 1,
-            object: object("first batch"),
-        }),
-    )
-    .await;
-    frame(
-        &first,
-        id,
-        1,
-        Some(chunk(vec![2], "two")),
-        vec![text_delta("two")],
-    )
-    .await;
+    for (ordinal, text) in ["one", "two"].into_iter().enumerate() {
+        frame(
+            &first,
+            id,
+            ordinal as u64,
+            Some(chunk(vec![ordinal as u32 + 1], text)),
+            vec![text_delta(text)],
+        )
+        .await;
+        assert!(
+            matches!(receive(&mut commands).await, Command::Consumed { end, .. } if end == ordinal as u64 + 1)
+        );
+    }
     let mut visible = Vec::new();
     while visible.len() < 2 {
         visible.extend(sse_data(&stream.next().await.unwrap().unwrap()));
@@ -1620,21 +1610,183 @@ async fn replacement_gets_storage_references_and_only_the_unacknowledged_tail() 
     first.disconnect();
     let (_replacement, mut commands) = worker(&app);
     let Command::Infer {
-        request,
-        input,
-        batches,
+        request: Some(resumed),
         tail,
         ..
     } = receive(&mut commands).await
     else {
         panic!("expected resume");
     };
-    assert!(request.is_none());
-    assert_eq!(input.unwrap().key, "request");
-    assert_eq!(batches.len(), 1);
-    assert_eq!(batches[0].object.key, "first batch");
-    assert_eq!(tail.len(), 1);
-    assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![2]);
+    assert_eq!(resumed, original);
+    assert_eq!(tail.len(), 2);
+    for (ordinal, pending) in tail.iter().enumerate() {
+        assert!(pending.frame.events.is_empty());
+        assert_eq!(
+            pending.frame.chunk.as_ref().unwrap().tokens,
+            vec![ordinal as u32 + 1]
+        );
+    }
+}
+
+#[tokio::test]
+async fn large_replay_prefix_waits_for_receipt_and_retries_from_the_start() {
+    let dir = TestDir::new();
+    let app = app(&dir);
+    let (first, mut commands) = worker(&app);
+    let response = public_router(app.clone()).oneshot(request()).await.unwrap();
+    let mut body = response.into_body().into_data_stream();
+    let Command::Infer { id, .. } = receive(&mut commands).await else {
+        panic!("expected inference");
+    };
+    let large_text = "fixture ".repeat(inferic_protocol::REPLAY_SEGMENT_TARGET / 8);
+    frame(
+        &first,
+        id,
+        0,
+        Some(chunk(vec![1], &large_text)),
+        vec![text_delta("first")],
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::Consumed { end: 1, .. }
+    ));
+    frame(
+        &first,
+        id,
+        1,
+        Some(chunk(vec![2], "small tail")),
+        vec![text_delta("second")],
+    )
+    .await;
+    assert!(matches!(
+        receive(&mut commands).await,
+        Command::Consumed { end: 2, .. }
+    ));
+    first.disconnect();
+
+    for number in [2, 3] {
+        let (replacement, mut commands) = worker(&app);
+        let Command::ReplayPrefix {
+            id: replay_id,
+            attempt,
+            first,
+            chunks,
+        } = receive(&mut commands).await
+        else {
+            panic!("expected a separate transfer for the large frame");
+        };
+        assert_eq!((replay_id, attempt, first), (id, number, 0));
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].frame.chunk.as_ref().unwrap().text, large_text);
+        assert!(
+            commands.try_recv().is_err(),
+            "wait for the worker to accept the prefix"
+        );
+        if number == 2 {
+            replacement.disconnect();
+            continue;
+        }
+        deliver(&replacement, id, WorkerEvent::ReplayAccepted(1)).await;
+        let Command::Infer {
+            id: dispatched,
+            prefix_frames,
+            tail,
+            ..
+        } = receive(&mut commands).await
+        else {
+            panic!("expected final inference command");
+        };
+        assert_eq!((dispatched, prefix_frames, tail.len()), (id, 1, 1));
+        assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![2]);
+        frame(
+            &replacement,
+            id,
+            2,
+            None,
+            vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+        )
+        .await;
+    }
+    let mut deltas = Vec::new();
+    while let Some(event) = body.next().await {
+        deltas.extend(
+            sse_data(&event.unwrap())
+                .into_iter()
+                .filter_map(|event| event["delta"].as_str().map(str::to_owned)),
+        );
+    }
+    assert_eq!(deltas, ["first", "second"]);
+    assert_eq!(app.replay_budget.sample().0, 0);
+}
+
+#[tokio::test]
+async fn replay_memory_admission_and_overflow_do_not_stop_the_live_stream() {
+    for worker_survives in [true, false] {
+        let dir = TestDir::new();
+        let app = app(&dir);
+        let (active, mut commands) = worker(&app);
+        let router = public_router(app.clone());
+        let reply = router.clone().oneshot(request()).await.unwrap();
+        let mut body = reply.into_body().into_data_stream();
+        let Command::Infer { id, .. } = receive(&mut commands).await else {
+            panic!("expected inference");
+        };
+        let (used, _, _) = app.replay_budget.sample();
+        app.replay_budget.resize(used);
+        let rejected = router.oneshot(request()).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rejected.headers()["retry-after"], "1");
+
+        frame(
+            &active,
+            id,
+            0,
+            Some(chunk(vec![1], "visible")),
+            vec![text_delta("visible")],
+        )
+        .await;
+        assert!(matches!(
+            receive(&mut commands).await,
+            Command::Consumed { end: 1, .. }
+        ));
+        assert_eq!(app.replay_budget.sample(), (0, used, 1));
+
+        if worker_survives {
+            frame(
+                &active,
+                id,
+                1,
+                None,
+                vec![json!({"type":"response.completed","response":{"id":"fixture","output":[]}})],
+            )
+            .await;
+        } else {
+            active.disconnect();
+        }
+        let mut events = Vec::new();
+        while let Some(event) = body.next().await {
+            events.extend(sse_data(&event.unwrap()));
+        }
+        assert_eq!(events[0]["delta"], "visible");
+        assert_eq!(
+            events[1]["type"],
+            if worker_survives {
+                "response.completed"
+            } else {
+                "response.failed"
+            }
+        );
+        let timeline =
+            serde_json::to_value(app.store.request_timeline(id, None).unwrap().unwrap()).unwrap();
+        assert!(
+            timeline["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| entry["kind"] == "replay_memory_exhausted")
+        );
+    }
 }
 
 #[tokio::test]
@@ -2176,7 +2328,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         let Command::Infer { id, request, .. } = first.receive().await else {
             panic!("expected Codex request");
         };
-        let request = request.unwrap();
+        let request = prepared_request(&request.unwrap());
         assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
         assert!(
             !request["input"]
@@ -2234,7 +2386,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
             panic!("expected tool result request");
         };
         assert!(tail.is_empty());
-        let request = request.unwrap();
+        let request = prepared_request(&request.unwrap());
         assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
         let tool_results: Vec<_> = request["input"]
             .as_array()
@@ -2307,6 +2459,7 @@ async fn real_codex_exec_recovers_with_inline_image_input() {
         else {
             panic!("expected a new request with the resumed session's history");
         };
+        let request = prepared_request(&request);
         assert!(request["instructions"].as_str().unwrap().contains(GUIDE));
         let input = request["input"].as_array().unwrap();
         assert!(!input.iter().any(|item| item["role"] == "developer"));
@@ -3030,7 +3183,7 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     let points: Vec<Value> =
         serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
     assert_eq!(points.len(), 2);
-    assert_eq!(points[0]["pending_checkpoint_bytes"], 0);
+    assert_eq!(points[0]["gateway"]["replay_memory_bytes"], 0);
     assert!(points[0]["gateway"]["cpu_percent"].is_null());
     assert_eq!(points[1]["gateway"]["admission_limit"], 32);
     #[cfg(unix)]
@@ -3061,46 +3214,50 @@ async fn live_charts_sample_checkpointed_tokens_and_requests_without_a_dashboard
     assert_eq!(points[1]["worker_checkpoint_buffer_bytes"], 32);
     assert_eq!(points[1]["worker_checkpoint_peak_bytes"], 64);
     assert!(points[1]["output_cost_per_million_usd"].is_null());
-    assert!(points[1]["pending_checkpoint_bytes"].as_u64().unwrap() > 0);
+    assert!(
+        points[1]["gateway"]["replay_memory_bytes"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
     assert!(points[0]["worker"].is_null());
     assert_eq!(points[1]["worker_id"], active.id.to_string());
     assert_eq!(points[1]["worker"]["gpu_percent"], 80.0);
     app.ready.send_replace(None);
     let queued = public_router(app.clone()).oneshot(request()).await.unwrap();
     assert_eq!(queued.status(), StatusCode::OK);
-    let batch = protocol::CheckpointBatch {
-        first: 0,
-        end: 2,
-        object: protocol::CheckpointObject {
-            key: "test-checkpoint".into(),
-            bytes: 42,
-            sha256: "a".repeat(64),
-        },
-    };
-    deliver(&active, id, WorkerEvent::BatchSaved(batch.clone())).await;
+    app.metrics.checkpoint_operation("put", None);
+    app.metrics.checkpoint_operation("put", Some(true));
+    app.metrics.checkpoint_confirmed(42);
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(2)).await;
     tokio::task::yield_now().await;
     let response = admin.clone().oneshot(endpoint()).await.unwrap();
     let points: Vec<Value> =
-        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap();
     let latest = points.last().unwrap();
     assert_eq!(latest["live_requests"], 2);
     assert_eq!(latest["dispatched_requests"], 1);
     assert_eq!(latest["queued_requests"], 1);
     assert_eq!(latest["oldest_queued_ms"], 2000);
     drop(queued);
-    assert_eq!(latest["pending_checkpoint_bytes"], 0);
+    assert!(latest["gateway"]["replay_memory_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(
+        latest["gateway"]["replay_memory_limit_bytes"],
+        512 * 1024 * 1024
+    );
+    assert_eq!(latest["checkpoint_operations"]["put"]["attempts"], 1);
+    assert_eq!(latest["checkpoint_operations"]["put"]["succeeded"], 1);
     assert_eq!(latest["confirmed_checkpoint_batches"], 1);
     assert_eq!(latest["confirmed_checkpoint_bytes"], 42);
     assert!(latest["checkpoint_confirmed_at"].is_number());
-    deliver(&active, id, WorkerEvent::BatchSaved(batch)).await;
+    app.metrics.checkpoint_failed();
     tokio::task::yield_now().await;
     tokio::time::advance(Duration::from_secs(12)).await;
     tokio::task::yield_now().await;
     let response = admin.clone().oneshot(endpoint()).await.unwrap();
     let points: Vec<Value> =
-        serde_json::from_slice(&to_bytes(response.into_body(), 8192).await.unwrap()).unwrap();
+        serde_json::from_slice(&to_bytes(response.into_body(), 32_768).await.unwrap()).unwrap();
     assert!(points.last().unwrap()["worker"].is_null());
     let latest = points.last().unwrap();
     assert!(latest["output_tokens_per_second"].is_null());
@@ -3993,13 +4150,14 @@ async fn capacity_settings_validate_and_persist_new_limits() {
     let dir = TestDir::new();
     let app = app(&dir);
     let router = admin_router(app.clone());
-    let request = |active, total, sequences| {
+    let request = |active, total, sequences, replay_memory| {
         Request::post("/api/worker/capacity")
             .header("content-type", "application/json")
             .body(Body::from(
                 json!({
                     "active_requests": active,
                     "total_requests": total,
+                    "replay_memory_mib": replay_memory,
                     "worker": {
                         "max_num_seqs": sequences,
                         "max_num_batched_tokens": 4096,
@@ -4010,11 +4168,13 @@ async fn capacity_settings_validate_and_persist_new_limits() {
             ))
             .unwrap()
     };
-    for (active, total, sequences) in [(12, 10, 12), (12, 16, 11)] {
+    for (active, total, sequences, replay_memory) in
+        [(12, 10, 12, 512), (12, 16, 11, 512), (12, 16, 12, 0)]
+    {
         assert_eq!(
             router
                 .clone()
-                .oneshot(request(active, total, sequences))
+                .oneshot(request(active, total, sequences, replay_memory))
                 .await
                 .unwrap()
                 .status(),
@@ -4022,7 +4182,11 @@ async fn capacity_settings_validate_and_persist_new_limits() {
         );
     }
     assert_eq!(
-        router.oneshot(request(12, 16, 14)).await.unwrap().status(),
+        router
+            .oneshot(request(12, 16, 14, 640))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::NO_CONTENT
     );
     let active = (0..12)
@@ -4039,6 +4203,8 @@ async fn capacity_settings_validate_and_persist_new_limits() {
         reopened.get(crate::capacity::SETTING).unwrap().unwrap();
     assert_eq!(saved.active_requests, 12);
     assert_eq!(saved.total_requests, 16);
+    assert_eq!(saved.replay_memory_mib, 640);
+    assert_eq!(app.replay_budget.sample().1, 640 * 1024 * 1024);
     assert_eq!(saved.worker.max_num_seqs, 14);
     assert_eq!(saved.worker.max_num_batched_tokens, 4096);
     assert_eq!(saved.worker.kv_cache_gib, 40);

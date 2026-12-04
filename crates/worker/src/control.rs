@@ -2,8 +2,8 @@ use super::Config;
 use anyhow::{Result, ensure};
 use futures::{SinkExt, StreamExt};
 use inferic_protocol::{
-    Command, HANDOFF_SESSION_ERROR_HEADER, Handoff, HandoffRegistration, HandoffSettings, Report,
-    WORKER_COMMAND_LIMIT, WorkerMode,
+    Command, Handoff, HandoffRegistration, HandoffSettings, Report, WORKER_COMMAND_LIMIT,
+    WorkerMode,
     control::{ACTIVE_GRACE_SECS, Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use std::{
@@ -280,7 +280,7 @@ pub(super) async fn publish_handoff(
     config: &Config,
     reports: &mpsc::Sender<Report>,
     noticed: Instant,
-    mut registration: HandoffRegistration,
+    registration: HandoffRegistration,
 ) -> Result<()> {
     let client = super::client(false)?;
     let url = format!("{}/worker/{}/handoff", config.origin, config.id);
@@ -295,38 +295,12 @@ pub(super) async fn publish_handoff(
         match timeout_at(deadline, response).await {
             Ok(Ok(response)) if response.status().is_success() => return Ok(()),
             Ok(Ok(response)) if response.status() == reqwest::StatusCode::NOT_FOUND => {
-                if !registration.sessions.is_empty() {
-                    timeout_at(
-                        deadline,
-                        reports.send(Report::SessionSnapshots {
-                            snapshots: registration.sessions,
-                        }),
-                    )
-                    .await??;
-                }
                 let gpu = match registration.handoff {
                     Handoff::Checkpoint { gpu } => Some(gpu),
                     _ => None,
                 };
                 timeout_at(deadline, reports.send(Report::Handoff { gpu })).await??;
                 return Ok(());
-            }
-            Ok(Ok(response))
-                if !registration.sessions.is_empty()
-                    && response
-                        .headers()
-                        .contains_key(HANDOFF_SESSION_ERROR_HEADER)
-                    && (response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY
-                        || (response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
-                            && deadline.saturating_duration_since(Instant::now())
-                                <= Duration::from_secs(3))) =>
-            {
-                tracing::warn!(
-                    status = %response.status(),
-                    "session checkpoints were not registered; submitting the active handoff alone"
-                );
-                registration.sessions.clear();
-                continue;
             }
             Ok(Ok(response))
                 if !response.status().is_server_error()
@@ -375,11 +349,9 @@ fn replayable(report: &Report) -> bool {
         Report::EngineRecovering
             | Report::Attempt { .. }
             | Report::Frame { .. }
-            | Report::InputSaved { .. }
-            | Report::BatchSaved { .. }
             | Report::CheckpointUsage { .. }
+            | Report::CheckpointTransferStarted { .. }
             | Report::Draining { .. }
-            | Report::SessionSnapshots { .. }
             | Report::Failed { id: Some(_), .. }
     )
 }
@@ -530,7 +502,7 @@ mod tests {
 
     #[tokio::test]
     #[ignore = "requires loopback networking"]
-    async fn handoff_only_drops_sessions_after_an_explicit_failure() {
+    async fn active_handoff_retries_registration_with_the_same_manifest() {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
         async fn read_registration(
@@ -555,54 +527,28 @@ mod tests {
             (reader.into_inner(), serde_json::from_slice(&body).unwrap())
         }
 
-        for (error, explicit, expect_sessions) in [
-            ("422 Unprocessable Entity", true, false),
-            ("503 Service Unavailable", true, false),
-            ("503 Service Unavailable", false, true),
-        ] {
-            tokio::time::timeout(Duration::from_secs(5), async {
-                let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-                let mut config = config(&listener);
-                config.origin = format!("http://{}", listener.local_addr().unwrap());
-                let (reports, _) = mpsc::channel(16);
-                let gpu = inferic_protocol::GpuCheckpoint {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let mut config = config(&listener);
+            config.origin = format!("http://{}", listener.local_addr().unwrap());
+            let (reports, _) = mpsc::channel(16);
+            let registration = HandoffRegistration {
+                handoff: Handoff::Checkpoint { gpu: inferic_protocol::GpuCheckpoint {
                     worker: config.id,
                     files: Vec::new(),
-                };
-                let registration = HandoffRegistration {
-                    handoff: Handoff::Checkpoint { gpu: gpu.clone() },
-                    sessions: vec![inferic_protocol::SessionSnapshot {
-                        id: uuid::Uuid::new_v4(),
-                        session: "fixture".into(),
-                        compatibility: "fixture".into(),
-                        expires: 0,
-                        gpu,
-                    }],
-                };
-                let noticed = Instant::now()
-                    - Duration::from_secs(HandoffSettings::GATEWAY_TIMEOUT_SECONDS - 2);
-                let publish = publish_handoff(&config, &reports, noticed, registration);
-                let server = async {
-                    let (mut socket, initial) = read_registration(&listener).await;
-                    assert_eq!(initial.sessions.len(), 1);
-                    let header = if explicit {
-                        format!("{HANDOFF_SESSION_ERROR_HEADER}: 1\r\n")
-                    } else {
-                        String::new()
-                    };
-                    socket.write_all(format!(
-                        "HTTP/1.1 {error}\r\n{header}Content-Length: 0\r\nConnection: close\r\n\r\n"
-                    ).as_bytes()).await.unwrap();
-                    let (mut socket, retry) = read_registration(&listener).await;
-                    assert_eq!(!retry.sessions.is_empty(), expect_sessions);
-                    assert!(matches!(retry.handoff, Handoff::Checkpoint { gpu } if gpu.worker == config.id));
-                    socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n")
-                        .await.unwrap();
-                };
-                let (result, ()) = tokio::join!(publish, server);
-                result.unwrap();
-            }).await.unwrap();
-        }
+                }},
+            };
+            let publish = publish_handoff(&config, &reports, Instant::now(), registration);
+            let server = async {
+                let (mut socket, initial) = read_registration(&listener).await;
+                socket.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await.unwrap();
+                let (mut socket, retry) = read_registration(&listener).await;
+                assert_eq!(serde_json::to_value(initial).unwrap(), serde_json::to_value(retry).unwrap());
+                socket.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await.unwrap();
+            };
+            let (result, ()) = tokio::join!(publish, server);
+            result.unwrap();
+        }).await.unwrap();
     }
 
     fn phase(status: PhaseStatus) -> Report {

@@ -187,6 +187,7 @@ async fn responses_echoes_the_public_instructions_after_normalization() {
     else {
         panic!("expected normalized request");
     };
+    let request = prepared_request(&request);
     assert_eq!(request["instructions"], "Base\n\nFixture guide");
     frame(&worker, id, 0, None, vec![json!({
         "type":"response.completed","response":{"id":"fixture","instructions":request["instructions"],"output":[]}

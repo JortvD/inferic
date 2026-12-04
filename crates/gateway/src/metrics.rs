@@ -31,7 +31,6 @@ const MAX_SAMPLES: usize = (RETENTION.as_secs() / PERIOD.as_secs()) as usize + 1
 #[derive(Default)]
 pub struct LiveMetrics {
     tokens: AtomicU64,
-    pending: AtomicU64,
     dispatched: AtomicU64,
     reconnects: AtomicU64,
     queued_since: Mutex<HashMap<Uuid, Instant>>,
@@ -105,6 +104,21 @@ struct CheckpointActivity {
     confirmed_at: Option<u64>,
     failed_at: Option<u64>,
     handoff: Option<Handoff>,
+    operations: CheckpointOperations,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct CheckpointOperations {
+    put: OperationCount,
+    get: OperationCount,
+    delete: OperationCount,
+}
+
+#[derive(Clone, Copy, Default, Serialize)]
+struct OperationCount {
+    attempts: u64,
+    succeeded: u64,
+    failed: u64,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -119,6 +133,9 @@ struct GatewayStats {
     cpu_percent: Option<f64>,
     resident_memory_bytes: Option<u64>,
     admission_limit: usize,
+    replay_memory_bytes: usize,
+    replay_memory_limit_bytes: usize,
+    replay_memory_exhausted_streams: u64,
 }
 
 #[derive(Clone, Copy, Serialize)]
@@ -150,7 +167,7 @@ struct Sample {
     first_model_token_p95_ms: Option<u64>,
     first_model_token_p99_ms: Option<u64>,
     gateway: GatewayStats,
-    pending_checkpoint_bytes: u64,
+    checkpoint_operations: CheckpointOperations,
     worker_checkpoint_buffer_bytes: u64,
     worker_checkpoint_peak_bytes: u64,
     confirmed_checkpoint_batches: u64,
@@ -211,12 +228,19 @@ impl LiveMetrics {
         *self.idle_deadline.lock().unwrap() = deadline.map(|deadline| (worker, deadline));
     }
 
-    pub fn add_pending(&self, bytes: usize) {
-        self.pending.fetch_add(bytes as u64, Ordering::Relaxed);
-    }
-
-    pub fn remove_pending(&self, bytes: usize) {
-        self.pending.fetch_sub(bytes as u64, Ordering::Relaxed);
+    pub fn checkpoint_operation(&self, operation: &str, success: Option<bool>) {
+        let mut checkpoint = self.checkpoint.lock().unwrap();
+        let count = match operation {
+            "put" => &mut checkpoint.operations.put,
+            "get" => &mut checkpoint.operations.get,
+            "delete" => &mut checkpoint.operations.delete,
+            _ => return,
+        };
+        match success {
+            None => count.attempts += 1,
+            Some(true) => count.succeeded += 1,
+            Some(false) => count.failed += 1,
+        }
     }
 
     pub fn checkpoint_confirmed(&self, bytes: usize) {
@@ -436,10 +460,15 @@ fn push_snapshot(
     cpu_percent: Option<f64>,
     output_cost_per_million_usd: Option<f64>,
 ) {
+    let (replay_memory_bytes, replay_memory_limit_bytes, replay_memory_exhausted_streams) =
+        app.replay_budget.sample();
     let gateway = GatewayStats {
         cpu_percent,
         resident_memory_bytes: resident_memory_bytes(),
         admission_limit: app.capacity.lock().unwrap().total_requests,
+        replay_memory_bytes,
+        replay_memory_limit_bytes,
+        replay_memory_exhausted_streams,
     };
     let live_requests = app.demand.load(Ordering::Relaxed);
     let dispatched_requests =
@@ -524,7 +553,7 @@ fn push_snapshot(
         first_model_token_p95_ms: first_model_token.p95_ms,
         first_model_token_p99_ms: first_model_token.p99_ms,
         gateway,
-        pending_checkpoint_bytes: app.metrics.pending.load(Ordering::Relaxed),
+        checkpoint_operations: checkpoint.operations,
         worker_checkpoint_buffer_bytes,
         worker_checkpoint_peak_bytes,
         confirmed_checkpoint_batches: std::mem::take(&mut checkpoint.batches),

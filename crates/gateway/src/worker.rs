@@ -16,10 +16,9 @@ use axum::{
 use futures::{SinkExt, StreamExt};
 use inferic_artifacts as artifacts;
 use inferic_protocol::{
-    CheckpointAccess, CheckpointBatch, CheckpointObject, Command, EngineError,
-    GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GuestExit, HANDOFF_SESSION_ERROR_HEADER, Handoff,
-    HandoffRegistration, PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT, WaitKind,
-    WorkerPhase,
+    CheckpointAccess, Command, EngineError, GPU_CACHE_BLOCK_LIMIT, GpuCheckpoint, GuestExit,
+    Handoff, HandoffRegistration, PendingFrame, PhaseStatus, Report, WORKER_MESSAGE_LIMIT,
+    WaitKind, WorkerPhase,
     control::{Outbox, PLANNED_DRAIN_HEADER, SESSION_HEADER},
 };
 use serde::{Deserialize, Serialize};
@@ -238,8 +237,7 @@ pub(crate) enum WorkerEvent {
         pending: PendingFrame,
         received: tokio::time::Instant,
     },
-    InputSaved(CheckpointObject),
-    BatchSaved(CheckpointBatch),
+    ReplayAccepted(u64),
     CacheSaved(Arc<GpuCheckpoint>),
     CheckpointMeasurement {
         pressure: inferic_protocol::checkpoints::Pressure,
@@ -481,10 +479,7 @@ pub(crate) async fn handoff(
         return receipt.map(IntoResponse::into_response);
     }
     handoff_deadline(&control)?;
-    let HandoffRegistration {
-        handoff,
-        mut sessions,
-    } = registration;
+    let HandoffRegistration { handoff } = registration;
     if matches!(handoff, Handoff::NoActiveRequests)
         && app
             .checkpoint_keys
@@ -497,26 +492,6 @@ pub(crate) async fn handoff(
             StatusCode::CONFLICT,
             "worker requests are still finishing",
         ));
-    }
-    if !sessions.is_empty() {
-        // Validate the active checkpoint before persisting any optional sessions.
-        if let Handoff::Checkpoint { gpu } = &handoff {
-            validate_handoff_checkpoint(&app.checkpoint_keys.lock().unwrap(), app.owner, id, gpu)?;
-        }
-        let storage = app.clone();
-        let registration_error =
-            tokio::task::spawn_blocking(move || save_handoff_sessions(&storage, id, &mut sessions))
-                .await
-                .map_err(|error| crate::http::internal(error.into()))?;
-        if let Some((status, detail)) = registration_error {
-            // Leave the worker draining and the registration retryable.
-            return Ok((
-                status,
-                [(HANDOFF_SESSION_ERROR_HEADER, "1")],
-                api_error(status, detail).1,
-            )
-                .into_response());
-        }
     }
     let expires = handoff_deadline(&control)?;
     let outcome = register_handoff(&app, &control.worker, handoff)?;
@@ -566,53 +541,6 @@ fn handoff_deadline(control: &ControlSession) -> Result<tokio::time::Instant, Ap
     (*control.handoff_deadline.lock().unwrap())
         .filter(|deadline| *deadline > tokio::time::Instant::now())
         .ok_or_else(|| api_error(StatusCode::CONFLICT, "worker handoff window is closed"))
-}
-
-fn save_handoff_sessions(
-    app: &Shared,
-    id: Uuid,
-    sessions: &mut [inferic_protocol::SessionSnapshot],
-) -> Option<(StatusCode, &'static str)> {
-    let began = std::time::Instant::now();
-    let error =
-        if let Err(error) = crate::session_cache::validate_snapshots(app.owner, id, sessions) {
-            tracing::warn!(worker = %id, %error, "invalid session checkpoint manifest");
-            Some((
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "Invalid session checkpoint manifest.",
-            ))
-        } else if let Err(error) = app.store.save_session_snapshots(sessions) {
-            tracing::warn!(worker = %id, %error, "could not publish session checkpoints");
-            Some((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "Session checkpoint storage is unavailable.",
-            ))
-        } else {
-            None
-        };
-    let (status, detail) = match error {
-        Some((_, detail)) => (PhaseStatus::Failed, detail.into()),
-        None => (
-            PhaseStatus::Done,
-            format!(
-                "Registered {} completed session checkpoints.",
-                sessions.len()
-            ),
-        ),
-    };
-    record_spot(app.store.worker_phase(
-        id,
-        WorkerPhase {
-            key: "session_kv_register".into(),
-            title: "Register completed session checkpoints".into(),
-            status,
-            elapsed_ms: began.elapsed().as_millis() as u64,
-            measured_start_ms: None,
-            detail: Some(detail),
-            transfer: None,
-        },
-    ));
-    error
 }
 
 fn validate_handoff_checkpoint(
@@ -753,24 +681,19 @@ pub(crate) async fn sign_checkpoint(
             )
         })?;
     let permitted = if access.write {
-        let limit = if access.request == worker {
-            GPU_CACHE_BLOCK_LIMIT
-        } else {
-            WORKER_MESSAGE_LIMIT + 256 * 1024
-        };
-        object.key
-            == format!(
-                "checkpoints/{}/{}/{worker}/{}",
-                app.owner, access.request, object.sha256
-            )
-            && (1..=limit).contains(&object.bytes)
+        access.request == worker
+            && object.key
+                == format!(
+                    "checkpoints/{}/{worker}/{worker}/{}",
+                    app.owner, object.sha256
+                )
+            && (1..=GPU_CACHE_BLOCK_LIMIT).contains(&object.bytes)
     } else {
-        state.keys.contains(&object.key)
-            || state.snapshots.iter().any(|snapshot| {
-                checkpoints
-                    .get(snapshot)
-                    .is_some_and(|state| state.keys.contains(&object.key))
-            })
+        state.snapshots.iter().any(|snapshot| {
+            checkpoints
+                .get(snapshot)
+                .is_some_and(|state| state.keys.contains(&object.key))
+        })
     };
     if !permitted {
         return Err(api_error(
@@ -803,6 +726,24 @@ pub(crate) async fn sign_checkpoint(
         .into_response())
 }
 
+fn allows_gpu_transfer(app: &App, worker: Uuid, turn: Uuid, key: &str, write: bool) -> bool {
+    let registry = app.checkpoint_keys.lock().unwrap();
+    registry
+        .get(&turn)
+        .filter(|state| state.worker == Some(worker))
+        .is_some_and(|state| {
+            if write {
+                turn == worker && state.keys.contains(key)
+            } else {
+                state.snapshots.iter().any(|snapshot| {
+                    registry
+                        .get(snapshot)
+                        .is_some_and(|state| state.keys.contains(key))
+                })
+            }
+        })
+}
+
 pub(crate) fn purge_checkpoints(app: &Shared, id: Uuid) {
     let mut registry = app.checkpoint_keys.lock().unwrap();
     let Some(state) = registry.remove(&id) else {
@@ -829,23 +770,17 @@ fn delete_checkpoints(app: &Shared, id: Uuid, state: CheckpointAccessState) {
         let Some(cloud) = app.installed.lock().await.clone() else {
             return;
         };
-        for delay in [0, 5, 60] {
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_secs(delay)).await;
-            }
-            let owner = app.owner;
-            let mut results = futures::stream::iter(state.keys.clone())
-                .map(|key| {
-                    let cloud = cloud.clone();
-                    async move {
-                        let result = cloud.artifacts.delete_checkpoint(owner, id, &key).await;
-                        (key, result)
-                    }
-                })
-                .buffer_unordered(8);
-            while let Some((key, result)) = results.next().await {
+        let app = &app;
+        retry_checkpoint_deletes(state.keys, |key| {
+            let cloud = cloud.clone();
+            async move {
+                app.metrics.checkpoint_operation("delete", None);
+                let result = cloud.artifacts.delete_checkpoint(app.owner, id, &key).await;
+                app.metrics
+                    .checkpoint_operation("delete", Some(result.is_ok()));
                 if let Err(error) = result {
                     tracing::warn!(request = %id, %error, "checkpoint cleanup failed");
+                    Some(key)
                 } else {
                     record_spot(app.store.cost_checkpoint(
                         Uuid::new_v4(),
@@ -855,10 +790,63 @@ fn delete_checkpoints(app: &Shared, id: Uuid, state: CheckpointAccessState) {
                         0,
                         false,
                     ));
+                    None
                 }
             }
-        }
+        })
+        .await;
     });
+}
+
+async fn retry_checkpoint_deletes<F>(keys: HashSet<String>, delete: impl Fn(String) -> F)
+where
+    F: Future<Output = Option<String>>,
+{
+    let mut pending: Vec<_> = keys.into_iter().collect();
+    for delay in [0, 5, 60] {
+        if pending.is_empty() {
+            return;
+        }
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+        }
+        pending = futures::stream::iter(pending)
+            .map(&delete)
+            .buffer_unordered(8)
+            .filter_map(std::future::ready)
+            .collect()
+            .await;
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn checkpoint_cleanup_retries_only_failed_objects() {
+    let attempts = Mutex::new(HashMap::new());
+    retry_checkpoint_deletes(
+        ["first", "retry", "expire"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        |key| {
+            let mut attempts = attempts.lock().unwrap();
+            let count = attempts.entry(key.clone()).or_insert(0);
+            *count += 1;
+            std::future::ready(match (key.as_str(), *count) {
+                ("first", _) | ("retry", 2) => None,
+                _ => Some(key),
+            })
+        },
+    )
+    .await;
+    assert_eq!(
+        *attempts.lock().unwrap(),
+        HashMap::from([
+            ("first".to_owned(), 1),
+            ("retry".to_owned(), 2),
+            ("expire".to_owned(), 3),
+        ])
+    );
 }
 
 pub(crate) async fn connect(
@@ -1244,8 +1232,18 @@ async fn worker_socket(
                             )
                             .await
                         }
-                        Report::InputSaved { id, object } => {
-                            deliver(&worker, id, WorkerEvent::InputSaved(object)).await
+                        Report::ReplayAccepted { id, end } => {
+                            deliver(&worker, id, WorkerEvent::ReplayAccepted(end)).await;
+                        }
+                        Report::CheckpointTransferStarted {
+                            id: turn,
+                            key,
+                            write,
+                        } => {
+                            if allows_gpu_transfer(&app, id, turn, &key, write) {
+                                app.metrics
+                                    .checkpoint_operation(if write { "put" } else { "get" }, None);
+                            }
                         }
                         Report::CheckpointUsage {
                             event,
@@ -1254,44 +1252,24 @@ async fn worker_socket(
                             write,
                             bytes,
                             stored,
+                            success,
                         } => {
-                            let allowed = {
-                                let registry = app.checkpoint_keys.lock().unwrap();
-                                registry
-                                    .get(&turn)
-                                    .filter(|request| request.worker == Some(id))
-                                    .is_some_and(|request| {
-                                        let snapshot = !write
-                                            && request.snapshots.iter().any(|snapshot| {
-                                                registry
-                                                    .get(snapshot)
-                                                    .is_some_and(|cache| cache.keys.contains(&key))
-                                            });
-                                        let limit = if turn == id || snapshot {
-                                            GPU_CACHE_BLOCK_LIMIT
-                                        } else {
-                                            WORKER_MESSAGE_LIMIT + 256 * 1024
-                                        };
-                                        bytes <= limit && (request.keys.contains(&key) || snapshot)
-                                    })
-                            };
-                            if allowed {
+                            if bytes <= GPU_CACHE_BLOCK_LIMIT
+                                && allows_gpu_transfer(&app, id, turn, &key, write)
+                            {
+                                let operation = if write { "put" } else { "get" };
+                                app.metrics.checkpoint_operation(operation, Some(success));
+                                if write && stored {
+                                    app.metrics.checkpoint_confirmed(bytes);
+                                }
                                 record_spot(app.store.cost_checkpoint(
                                     event,
                                     turn,
                                     &key,
-                                    if write { "put" } else { "get" },
+                                    operation,
                                     bytes,
                                     write && stored,
                                 ));
-                            }
-                        }
-                        Report::BatchSaved { id, batch } => {
-                            deliver(&worker, id, WorkerEvent::BatchSaved(batch)).await
-                        }
-                        Report::SessionSnapshots { snapshots } => {
-                            if let Err(error) = crate::session_cache::publish(&app, id, snapshots) {
-                                tracing::warn!(worker = %id, %error, "could not publish session checkpoints");
                             }
                         }
                         Report::Preempting => {

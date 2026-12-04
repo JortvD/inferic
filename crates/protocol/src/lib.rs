@@ -189,8 +189,9 @@ pub struct Frame {
 
 pub const CHECKPOINT_WINDOW: usize = 4 * 1024 * 1024;
 pub const WORKER_MESSAGE_LIMIT: usize = 48 * 1024 * 1024;
-// A resume command can carry one large frame plus an unacknowledged prompt.
+// The initial inference command can carry a large prompt and the final replay segment.
 pub const WORKER_COMMAND_LIMIT: usize = 80 * 1024 * 1024;
+pub const REPLAY_SEGMENT_TARGET: usize = 4 * 1024 * 1024;
 // GPU blocks are uploaded directly to Object Storage. Qwen's 1,600-token
 // hybrid cache layout produces block files larger than the WebSocket limit.
 pub const GPU_CACHE_BLOCK_LIMIT: usize = 64 * 1024 * 1024;
@@ -200,13 +201,6 @@ pub struct CheckpointObject {
     pub key: String,
     pub bytes: usize,
     pub sha256: String,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct CheckpointBatch {
-    pub first: u64,
-    pub end: u64,
-    pub object: CheckpointObject,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -239,30 +233,9 @@ pub enum Handoff {
 #[serde(deny_unknown_fields)]
 pub struct HandoffRegistration {
     pub handoff: Handoff,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub sessions: Vec<SessionSnapshot>,
 }
-
-pub const HANDOFF_SESSION_ERROR_HEADER: &str = "x-inferic-handoff-session-error";
 
 pub const SESSION_CACHE_PREFIX: &str = "inferic-session-";
-pub const SESSION_CACHE_SLOTS: usize = 2;
-pub const SESSION_CACHE_BYTES: u64 = 16 << 30;
-pub const SESSION_CACHE_SECONDS: u64 = 24 * 60 * 60;
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct SessionSnapshot {
-    pub id: Uuid,
-    pub session: String,
-    pub compatibility: String,
-    pub expires: u64,
-    pub gpu: GpuCheckpoint,
-}
-
-pub fn session_cache_salt(salt: &str) -> Option<&str> {
-    salt.strip_prefix(SESSION_CACHE_PREFIX)
-        .filter(|value| inferic_artifacts::valid_digest(value))
-}
 
 #[derive(Debug, Deserialize, Serialize)]
 pub struct CheckpointAccess {
@@ -310,15 +283,21 @@ pub enum Command {
         id: Uuid,
         sequence: u64,
     },
+    ReplayPrefix {
+        id: Uuid,
+        attempt: u32,
+        first: u64,
+        chunks: Vec<PendingFrame>,
+    },
     Infer {
         id: Uuid,
         #[serde(default, skip_serializing_if = "InferenceApi::is_responses")]
         api: InferenceApi,
         #[serde(default)]
         attempt: u32,
-        request: Option<Arc<Value>>,
-        input: Option<CheckpointObject>,
-        batches: Vec<CheckpointBatch>,
+        request: Option<Arc<str>>,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        prefix_frames: u64,
         tail: Vec<PendingFrame>,
         gpu: Option<GpuCheckpoint>,
         #[serde(default)]
@@ -344,6 +323,10 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         urls: BTreeMap<String, String>,
     },
+}
+
+fn is_zero(value: &u64) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
@@ -487,9 +470,6 @@ pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Report {
-    SessionSnapshots {
-        snapshots: Vec<SessionSnapshot>,
-    },
     Attempt {
         id: Uuid,
         attempt: u32,
@@ -541,9 +521,9 @@ pub enum Report {
         ordinal: u64,
         pending: PendingFrame,
     },
-    InputSaved {
+    ReplayAccepted {
         id: Uuid,
-        object: CheckpointObject,
+        end: u64,
     },
     CheckpointUsage {
         event: Uuid,
@@ -552,10 +532,12 @@ pub enum Report {
         write: bool,
         bytes: usize,
         stored: bool,
+        success: bool,
     },
-    BatchSaved {
+    CheckpointTransferStarted {
         id: Uuid,
-        batch: CheckpointBatch,
+        key: String,
+        write: bool,
     },
     Draining {
         id: Uuid,
@@ -588,9 +570,9 @@ impl Report {
         match self {
             Self::Attempt { id, .. }
             | Self::Frame { id, .. }
-            | Self::InputSaved { id, .. }
-            | Self::BatchSaved { id, .. }
+            | Self::ReplayAccepted { id, .. }
             | Self::CheckpointUsage { id, .. }
+            | Self::CheckpointTransferStarted { id, .. }
             | Self::CheckpointMeasurement { id, .. }
             | Self::Draining { id }
             | Self::RequestWait { id, .. }

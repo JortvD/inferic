@@ -11,6 +11,12 @@ Follow the [quick start](../README.md#quick-start) to deploy the gateway and con
 
 To use the dashboard from other machines or invite users, set `INFERIC_PUBLIC_DASHBOARD=true` in `.env` and rerun `docker compose up -d gateway`. Create invitations under **Settings → Users** from the public dashboard. Each invite works once and expires in seven days.
 
+## Tune gateway replay memory
+
+Under **Settings → Inference → Request capacity**, set **Replay memory (MiB)** for queued prompts and active request replay. The default is 512 MiB. The limit applies immediately to new allocations. If you lower it below current use, existing allocations drain as turns finish.
+
+When an incoming prompt cannot fit, Inferic returns a retryable HTTP 429. If a running turn exhausts the remaining memory, it keeps streaming and its request timeline records that worker recovery is unavailable. The live dashboard shows replay usage, affected streams, and checkpoint PUT, GET, and DELETE attempts and outcomes. Compare PUT and DELETE attempts with the count of requests and worker shutdowns before and after the upgrade.
+
 ## Update Inferic
 
 See the [changelog](../CHANGELOG.md) for what changed in each release.
@@ -51,7 +57,7 @@ Run the update from your existing Inferic checkout on the gateway host. Keep you
 
 Eligible spot offers are ranked by performance score per dollar. Each failed or preempted worker lowers its offer’s base score by 5% for 24 hours by default. Penalties add up and expire independently. Configure gateway admission and worker capacity under **Settings → Inference → Request capacity**. Automatic request capacity reserves 20% of vLLM’s measured KV capacity and budgets 204,800 tokens per active coding request. The admission limit is five-thirds of the active limit, rounded up. While capacity is unknown, the gateway allows up to four active and seven admitted requests. Saved manual settings remain available. A worker KV cache setting of 0 lets vLLM size its pool against a 97% GPU memory target, with a conservative fixed-budget fallback. Codex auto-compaction defaults to 229,376 tokens with a 262,144-token context. Recopy the dashboard command or update a saved Codex profile to apply the new threshold.
 
-Planned migration compares fresh spot quotes for the serving GPU and eligible replacements. A faster GPU can qualify at a higher hourly price. Inferic may pay for both GPUs briefly while the replacement starts and the old worker drains. New requests start reaching the replacement at readiness. Active streams can finish on the old worker, and unfinished requests use existing checkpoint recovery.
+Planned migration compares fresh spot quotes for the serving GPU and eligible replacements. A faster GPU can qualify at a higher hourly price. Inferic may pay for both GPUs briefly while the replacement starts and the old worker drains. New requests start reaching the replacement at readiness. Active streams can finish on the old worker, and unfinished requests resume from gateway memory, with GPU cache import when available.
 
 Before a planned restart, select **Settings → Worker → Drain for restart** and wait for **Paused**. Use **Drain and pause** to keep requests paused across restarts until you select **Allow launches**.
 

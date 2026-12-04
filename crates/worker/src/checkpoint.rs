@@ -1,12 +1,10 @@
 use anyhow::{Context, Result, ensure};
 use bytes::Bytes;
-use futures::{StreamExt, stream};
 use inferic_protocol::{
-    CHECKPOINT_WINDOW, CheckpointAccess, CheckpointBatch, CheckpointObject, Frame, PendingFrame,
-    Report, WORKER_MESSAGE_LIMIT, WaitKind, checkpoints::Pressure,
+    CHECKPOINT_WINDOW, CheckpointAccess, CheckpointObject, Frame, PendingFrame, Report,
+    WORKER_MESSAGE_LIMIT, WaitKind, checkpoints::Pressure,
 };
 use reqwest::{Client, Method, StatusCode};
-use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -21,19 +19,14 @@ use uuid::Uuid;
 
 type Measurements = Arc<Mutex<Pressure>>;
 
-const BATCH_BYTES: usize = 256 * 1024;
-const BATCH_DELAY: Duration = Duration::from_millis(250);
 const OPERATION_BUDGET: Duration = Duration::from_secs(60);
 
 #[derive(Debug)]
-pub enum Failure {
-    Save,
-    Restore,
-}
+pub struct Failure;
 
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("request checkpoint failed")
+        f.write_str("GPU checkpoint failed")
     }
 }
 
@@ -70,36 +63,19 @@ impl Storage {
         self
     }
 
-    pub fn for_sessions(&self) -> Self {
-        let mut storage = self.clone();
-        storage.signer = format!(
-            "{}session-checkpoints",
-            self.signer.trim_end_matches("checkpoint")
-        );
-        storage.reports = None;
-        storage
+    async fn report(&self, report: Report) {
+        if let Some(reports) = &self.reports {
+            let _ = reports.send(report).await;
+        }
     }
 
-    pub async fn session_snapshots(
-        &self,
-        compatibility: &str,
-        session: Option<&str>,
-    ) -> Result<Vec<inferic_protocol::SessionSnapshot>> {
-        let mut url = reqwest::Url::parse(&self.signer)?;
-        url.query_pairs_mut()
-            .append_pair("compatibility", compatibility);
-        if let Some(session) = session {
-            url.query_pairs_mut().append_pair("session", session);
-        }
-        Ok(self
-            .client
-            .get(url)
-            .bearer_auth(&self.token)
-            .send()
-            .await?
-            .error_for_status()?
-            .json()
-            .await?)
+    async fn transfer_started(&self, id: Uuid, object: &CheckpointObject, write: bool) {
+        self.report(Report::CheckpointTransferStarted {
+            id,
+            key: object.key.clone(),
+            write,
+        })
+        .await;
     }
 
     async fn report_usage(
@@ -109,19 +85,18 @@ impl Storage {
         write: bool,
         bytes: usize,
         stored: bool,
+        success: bool,
     ) {
-        if let Some(reports) = &self.reports {
-            let _ = reports
-                .send(Report::CheckpointUsage {
-                    event: Uuid::new_v4(),
-                    id,
-                    key: object.key.clone(),
-                    write,
-                    bytes,
-                    stored,
-                })
-                .await;
-        }
+        self.report(Report::CheckpointUsage {
+            event: Uuid::new_v4(),
+            id,
+            key: object.key.clone(),
+            write,
+            bytes,
+            stored,
+            success,
+        })
+        .await;
     }
 
     async fn url(&self, request: Uuid, object: &CheckpointObject, write: bool) -> Result<String> {
@@ -147,31 +122,8 @@ impl Storage {
             .to_owned())
     }
 
-    pub async fn put(&self, id: Uuid, value: &impl Serialize) -> Result<CheckpointObject> {
-        self.put_bytes(id, Bytes::from(serde_json::to_vec(value)?))
-            .await
-    }
-
-    pub async fn put_request(
-        &self,
-        id: Uuid,
-        request: Arc<serde_json::Value>,
-    ) -> Result<CheckpointObject> {
-        let (bytes, sha256) = tokio::task::spawn_blocking(move || {
-            let bytes = Bytes::from(serde_json::to_vec(request.as_ref())?);
-            let sha256 = hex::encode(Sha256::digest(&bytes));
-            Ok::<_, serde_json::Error>((bytes, sha256))
-        })
-        .await??;
-        self.put_hashed(id, bytes, sha256).await
-    }
-
     pub async fn put_bytes(&self, id: Uuid, bytes: Bytes) -> Result<CheckpointObject> {
         let sha256 = hex::encode(Sha256::digest(&bytes));
-        self.put_hashed(id, bytes, sha256).await
-    }
-
-    async fn put_hashed(&self, id: Uuid, bytes: Bytes, sha256: String) -> Result<CheckpointObject> {
         let owner = self.owner;
         let object = CheckpointObject {
             key: format!("checkpoints/{owner}/{id}/{}/{sha256}", self.attempt),
@@ -180,6 +132,7 @@ impl Storage {
         };
         let upload = retry_measured(OPERATION_BUDGET, Some(&self.pressure), || async {
             let url = self.url(id, &object, true).await?;
+            self.transfer_started(id, &object, true).await;
             let response = self
                 .client
                 .request(Method::PUT, url)
@@ -187,14 +140,22 @@ impl Storage {
                 .body(bytes.clone())
                 .send()
                 .await
-                .map_err(reqwest::Error::without_url)?;
-            let stored = response.status().is_success();
-            self.report_usage(id, &object, true, bytes.len(), stored)
+                .map_err(reqwest::Error::without_url);
+            let stored = response
+                .as_ref()
+                .is_ok_and(|response| response.status().is_success());
+            let success = response.as_ref().is_ok_and(|response| {
+                response.status().is_success()
+                    || response.status() == StatusCode::PRECONDITION_FAILED
+            });
+            self.report_usage(id, &object, true, bytes.len(), stored, success)
                 .await;
-            if response.status() != reqwest::StatusCode::PRECONDITION_FAILED {
-                response
+            let response = response?;
+            if !success {
+                let response = response
                     .error_for_status()
                     .map_err(reqwest::Error::without_url)?;
+                anyhow::bail!("unexpected checkpoint upload status {}", response.status());
             }
             Ok(())
         });
@@ -210,44 +171,43 @@ impl Storage {
         Ok(object)
     }
 
-    pub async fn get<T: DeserializeOwned>(&self, id: Uuid, object: &CheckpointObject) -> Result<T> {
-        Ok(serde_json::from_slice(&self.get_bytes(id, object).await?)?)
-    }
-
     pub async fn get_bytes(&self, id: Uuid, object: &CheckpointObject) -> Result<Vec<u8>> {
         retry_measured(OPERATION_BUDGET, Some(&self.pressure), || async {
             let url = self.url(id, object, false).await?;
-            let response = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(reqwest::Error::without_url)?;
-            if !response.status().is_success() {
-                self.report_usage(id, object, false, 0, false).await;
-            }
-            let mut response = response
-                .error_for_status()
-                .map_err(reqwest::Error::without_url)?;
-            let mut bytes = Vec::new();
-            while let Some(chunk) = response
-                .chunk()
-                .await
-                .map_err(reqwest::Error::without_url)?
-            {
+            self.transfer_started(id, object, false).await;
+            let download = async {
+                let mut response = self
+                    .client
+                    .get(url)
+                    .send()
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+                    .error_for_status()
+                    .map_err(reqwest::Error::without_url)?;
+                let mut bytes = Vec::new();
+                while let Some(chunk) = response
+                    .chunk()
+                    .await
+                    .map_err(reqwest::Error::without_url)?
+                {
+                    ensure!(
+                        bytes.len().saturating_add(chunk.len()) <= object.bytes,
+                        "oversized checkpoint"
+                    );
+                    bytes.extend_from_slice(&chunk);
+                }
                 ensure!(
-                    bytes.len().saturating_add(chunk.len()) <= object.bytes,
-                    "oversized checkpoint"
+                    bytes.len() == object.bytes
+                        && hex::encode(Sha256::digest(&bytes)) == object.sha256,
+                    "checkpoint checksum mismatch"
                 );
-                bytes.extend_from_slice(&chunk);
+                Ok::<_, anyhow::Error>(bytes)
             }
-            self.report_usage(id, object, false, bytes.len(), false)
+            .await;
+            let bytes = download.as_ref().map_or(0, Vec::len);
+            self.report_usage(id, object, false, bytes, false, download.is_ok())
                 .await;
-            ensure!(
-                bytes.len() == object.bytes && hex::encode(Sha256::digest(&bytes)) == object.sha256,
-                "checkpoint checksum mismatch"
-            );
-            Ok(bytes)
+            download
         })
         .await
     }
@@ -316,6 +276,7 @@ pub struct Flow {
 struct InFlight {
     ordinal: u64,
     began: Instant,
+    bytes: u64,
     _credit: OwnedSemaphorePermit,
 }
 
@@ -329,16 +290,54 @@ impl Flow {
     }
 
     async fn reserve(&self, ordinal: u64, bytes: usize) -> Result<()> {
+        let began = Instant::now();
         let permit = self
             .credits
             .clone()
             .acquire_many_owned(credits(bytes))
             .await?;
-        self.pending.lock().unwrap().push_back(InFlight {
+        let mut pending = self.pending.lock().unwrap();
+        let mut pressure = self.pressure.lock().unwrap();
+        pressure.credit_wait_ms += millis(began.elapsed());
+        pressure.buffered_bytes += bytes as u64;
+        pressure.high_water_bytes = pressure.high_water_bytes.max(pressure.buffered_bytes);
+        pending.push_back(InFlight {
             ordinal,
             began: Instant::now(),
+            bytes: bytes as u64,
             _credit: permit,
         });
+        Ok(())
+    }
+
+    pub async fn frame(
+        &self,
+        reports: &mpsc::Sender<Report>,
+        id: Uuid,
+        ordinal: u64,
+        frame: Frame,
+    ) -> Result<()> {
+        let bytes = serde_json::to_vec(&frame)?.len();
+        ensure!(
+            bytes <= WORKER_MESSAGE_LIMIT - 1024,
+            "stream frame exceeds worker message limit"
+        );
+        watched_wait(
+            Some(reports),
+            id,
+            WaitKind::CheckpointAcknowledgement,
+            None,
+            &self.pressure,
+            self.reserve(ordinal, bytes),
+        )
+        .await?;
+        reports
+            .send(Report::Frame {
+                id,
+                ordinal,
+                pending: PendingFrame { frame, bytes },
+            })
+            .await?;
         Ok(())
     }
 
@@ -351,6 +350,7 @@ impl Flow {
         let mut pressure = self.pressure.lock().unwrap();
         while pending.front().is_some_and(|entry| entry.ordinal < end) {
             let entry = pending.pop_front().unwrap();
+            pressure.buffered_bytes -= entry.bytes;
             pressure.acknowledgement_wait_ms += millis(entry.began.elapsed());
             pressure.acknowledged_frames += 1;
         }
@@ -363,122 +363,6 @@ fn millis(duration: Duration) -> u64 {
 
 fn credits(bytes: usize) -> u32 {
     bytes.clamp(1, CHECKPOINT_WINDOW) as u32
-}
-
-struct Entry {
-    ordinal: u64,
-    pending: PendingFrame,
-    received: Instant,
-    _credit: OwnedSemaphorePermit,
-}
-
-pub struct Writer {
-    entries: mpsc::Sender<Entry>,
-    flow: Flow,
-    credits: Arc<Semaphore>,
-    task: tokio::task::JoinHandle<Result<()>>,
-}
-
-impl Writer {
-    pub fn new(storage: Storage, reports: mpsc::Sender<Report>, id: Uuid, flow: Flow) -> Self {
-        let (entries, receiver) = mpsc::channel(64);
-        Self {
-            entries,
-            task: tokio::spawn(upload(
-                storage,
-                reports,
-                id,
-                receiver,
-                flow.pressure.clone(),
-            )),
-            flow,
-            credits: Arc::new(Semaphore::new(CHECKPOINT_WINDOW)),
-        }
-    }
-
-    pub async fn frame(
-        &mut self,
-        reports: &mpsc::Sender<Report>,
-        id: Uuid,
-        ordinal: u64,
-        frame: Frame,
-    ) -> Result<()> {
-        let bytes = serde_json::to_vec(&frame)?.len();
-        ensure!(
-            bytes <= WORKER_MESSAGE_LIMIT - 1024,
-            "checkpoint frame exceeds worker message limit"
-        );
-        let pending = PendingFrame { frame, bytes };
-        watched_wait(
-            Some(reports),
-            id,
-            WaitKind::CheckpointAcknowledgement,
-            None,
-            &self.flow.pressure,
-            self.flow.reserve(ordinal, bytes),
-        )
-        .await?;
-        let entry = watched_wait(
-            Some(reports),
-            id,
-            WaitKind::CheckpointCredits,
-            None,
-            &self.flow.pressure,
-            self.reserve(ordinal, pending.clone()),
-        )
-        .await?;
-        reports
-            .send(Report::Frame {
-                id,
-                ordinal,
-                pending,
-            })
-            .await?;
-        self.enqueue(entry).await?;
-        Ok(())
-    }
-
-    pub async fn replay(&mut self, first: u64, tail: Vec<PendingFrame>) -> Result<()> {
-        for (offset, pending) in tail.into_iter().enumerate() {
-            let entry = self.reserve(first + offset as u64, pending).await?;
-            self.enqueue(entry).await?;
-        }
-        Ok(())
-    }
-
-    async fn enqueue(&mut self, entry: Entry) -> Result<()> {
-        if self.entries.send(entry).await.is_err() {
-            self.finish().await?;
-            anyhow::bail!("checkpoint upload stopped before accepting a frame");
-        }
-        Ok(())
-    }
-
-    async fn reserve(&self, ordinal: u64, pending: PendingFrame) -> Result<Entry> {
-        let credits = credits(pending.bytes);
-        let start = Instant::now();
-        let permit = self.credits.clone().acquire_many_owned(credits).await?;
-        {
-            let mut pressure = self.flow.pressure.lock().unwrap();
-            pressure.credit_wait_ms += millis(start.elapsed());
-            pressure.buffered_bytes += pending.bytes as u64;
-            pressure.high_water_bytes = pressure.high_water_bytes.max(pressure.buffered_bytes);
-        }
-        Ok(Entry {
-            ordinal,
-            pending,
-            received: start,
-            _credit: permit,
-        })
-    }
-
-    pub async fn finish(&mut self) -> Result<()> {
-        let (closed, receiver) = mpsc::channel(1);
-        drop(receiver);
-        drop(std::mem::replace(&mut self.entries, closed));
-        (&mut self.task).await??;
-        Ok(())
-    }
 }
 
 async fn watched_wait<T>(
@@ -529,108 +413,13 @@ async fn watched_wait<T>(
     result
 }
 
-impl Drop for Writer {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn upload(
-    storage: Storage,
-    reports: mpsc::Sender<Report>,
-    id: Uuid,
-    queue: mpsc::Receiver<Entry>,
-    pressure: Measurements,
-) -> Result<()> {
-    // Storage operations overlap, and results are emitted in ordinal order even
-    // if the second PUT finishes first. Every batch holds the same entry credits.
-    let batches = stream::unfold(queue, |mut queue| async move {
-        next_batch(&mut queue).await.map(|entries| (entries, queue))
-    });
-    futures::pin_mut!(batches);
-    let mut writes = batches
-        .map(|entries| {
-            let storage = &storage;
-            async move {
-                let first = entries[0].ordinal;
-                let upload_began = Instant::now();
-                let age_ms = millis(entries[0].received.elapsed());
-                ensure!(
-                    entries
-                        .iter()
-                        .enumerate()
-                        .all(|(i, entry)| entry.ordinal == first + i as u64),
-                    "checkpoint batch gap"
-                );
-                let frames: Vec<_> = entries.iter().map(|entry| &entry.pending.frame).collect();
-                let object = storage.put(id, &frames).await?;
-                let batch = CheckpointBatch {
-                    first,
-                    end: first + frames.len() as u64,
-                    object,
-                };
-                let upload_ms = millis(upload_began.elapsed());
-                Ok::<_, anyhow::Error>((batch, entries, age_ms, upload_ms))
-            }
-        })
-        .buffered(2);
-    let mut last_sample = Instant::now();
-    while let Some(result) = writes.next().await {
-        let (batch, entries, age_ms, upload_ms) = result?;
-        let bytes = batch.object.bytes as u64;
-        reports.send(Report::BatchSaved { id, batch }).await?;
-        let sample = {
-            let mut pressure = pressure.lock().unwrap();
-            pressure.batches += 1;
-            pressure.batch_bytes += bytes;
-            pressure.batch_age_ms += age_ms;
-            pressure.upload_ms += upload_ms;
-            pressure.buffered_bytes = pressure
-                .buffered_bytes
-                .saturating_sub(entries.iter().map(|e| e.pending.bytes as u64).sum());
-            *pressure
-        };
-        if last_sample.elapsed() >= Duration::from_secs(3) {
-            reports
-                .send(Report::CheckpointMeasurement {
-                    id,
-                    pressure: sample,
-                    recovery: None,
-                })
-                .await?;
-            last_sample = Instant::now();
-        }
-        // Return credits after the gateway's acknowledgement is queued ahead of new frames.
-        drop(entries);
-    }
-    Ok(())
-}
-
-async fn next_batch(queue: &mut mpsc::Receiver<Entry>) -> Option<Vec<Entry>> {
-    let entry = queue.recv().await?;
-    let mut bytes = entry.pending.bytes;
-    let mut entries = vec![entry];
-    let deadline = Instant::now() + BATCH_DELAY;
-    while bytes < BATCH_BYTES {
-        let entry = tokio::select! {
-            biased;
-            _ = sleep_until(deadline) => None,
-            entry = queue.recv() => entry,
-        };
-        let Some(entry) = entry else { break };
-        bytes += entry.pending.bytes;
-        entries.push(entry);
-    }
-    Some(entries)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     #[ignore = "requires loopback networking"]
-    async fn worker_uploads_a_batch_directly_and_can_read_it_after_acknowledgment() {
+    async fn uploaded_gpu_object_can_be_read_and_missing_objects_fail_promptly() {
         use axum::{
             Json, Router, body::Bytes as AxumBytes, extract::Path, http::StatusCode,
             response::IntoResponse, routing::post,
@@ -688,50 +477,14 @@ mod tests {
             owner: Uuid::new_v4(),
         };
         let id = Uuid::new_v4();
-        let (reports, mut events) = mpsc::channel(8);
-        let mut writer = Writer::new(storage.clone(), reports.clone(), id, Flow::new());
-        writer
-            .frame(
-                &reports,
-                id,
-                0,
-                Frame {
-                    chunk: None,
-                    events: vec![json!({"delta":"one"})],
-                },
-            )
+        let object = storage
+            .put_bytes(id, Bytes::from_static(b"gpu cache fixture"))
             .await
             .unwrap();
-        writer
-            .frame(
-                &reports,
-                id,
-                1,
-                Frame {
-                    chunk: None,
-                    events: vec![json!({"delta":"two"})],
-                },
-            )
-            .await
-            .unwrap();
-        tokio::time::timeout(Duration::from_secs(3), writer.finish())
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            events.recv().await,
-            Some(Report::Frame { ordinal: 0, .. })
-        ));
-        assert!(matches!(
-            events.recv().await,
-            Some(Report::Frame { ordinal: 1, .. })
-        ));
-        let Some(Report::BatchSaved { batch, .. }) = events.recv().await else {
-            panic!("expected a durable batch");
-        };
-        assert_eq!((batch.first, batch.end), (0, 2));
-        let frames: Vec<Frame> = storage.get(id, &batch.object).await.unwrap();
-        assert_eq!(frames[1].events[0]["delta"], "two");
+        assert_eq!(
+            storage.get_bytes(id, &object).await.unwrap(),
+            b"gpu cache fixture"
+        );
         let missing = CheckpointObject {
             key: "missing".into(),
             bytes: 1,
@@ -751,94 +504,28 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires loopback networking"]
-    async fn two_overlapping_puts_report_durability_in_ordinal_order() {
-        use axum::{
-            Json, Router,
-            body::Bytes as AxumBytes,
-            routing::{post, put},
-        };
-        use serde_json::json;
-        use tokio::sync::Notify;
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let second_finished = Arc::new(Notify::new());
-        let first_release = Arc::new(Notify::new());
-        let server = Router::new()
-            .route(
-                "/sign",
-                post(move || async move { Json(json!({"url":format!("http://{address}/put")})) }),
-            )
-            .route(
-                "/put",
-                put({
-                    let second_finished = second_finished.clone();
-                    let first_release = first_release.clone();
-                    move |body: AxumBytes| {
-                        let second_finished = second_finished.clone();
-                        let first_release = first_release.clone();
-                        async move {
-                            if body.windows(12).any(|bytes| bytes == b"first-object") {
-                                first_release.notified().await;
-                            } else {
-                                second_finished.notify_one();
-                            }
-                            StatusCode::OK
-                        }
-                    }
-                }),
-            );
-        let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap() });
-        let storage = Storage {
-            reports: None,
-            upload_waits: Arc::default(),
-            pressure: Arc::default(),
-            client: reqwest::Client::builder().no_proxy().build().unwrap(),
-            signer: format!("http://{address}/sign"),
-            token: "fixture".into(),
-            attempt: Uuid::new_v4(),
-            owner: Uuid::new_v4(),
-        };
-        let (reports, mut events) = mpsc::channel(8);
+    async fn streaming_only_emits_frames_and_needs_no_storage() {
+        let flow = Flow::new();
         let id = Uuid::new_v4();
-        let mut writer = Writer::new(storage, reports.clone(), id, Flow::new());
-        for (ordinal, marker) in ["first-object", "second-object"].into_iter().enumerate() {
-            writer
-                .frame(
-                    &reports,
-                    id,
-                    ordinal as u64,
-                    Frame {
-                        chunk: None,
-                        events: vec![json!({"marker":marker,"padding":"x".repeat(BATCH_BYTES)})],
-                    },
-                )
-                .await
-                .unwrap();
-        }
-        tokio::time::timeout(Duration::from_secs(5), second_finished.notified())
+        let (reports, mut events) = mpsc::channel(8);
+        for ordinal in 0..10 {
+            flow.frame(
+                &reports,
+                id,
+                ordinal,
+                Frame {
+                    chunk: None,
+                    events: vec![serde_json::json!({"delta":"fixture"})],
+                },
+            )
             .await
             .unwrap();
-        assert!(matches!(
-            events.recv().await,
-            Some(Report::Frame { ordinal: 0, .. })
-        ));
-        assert!(matches!(
-            events.recv().await,
-            Some(Report::Frame { ordinal: 1, .. })
-        ));
-        assert!(events.try_recv().is_err());
-        first_release.notify_one();
-        for ordinal in 0..2 {
-            let report = tokio::time::timeout(Duration::from_secs(5), events.recv())
-                .await
-                .unwrap();
             assert!(
-                matches!(report, Some(Report::BatchSaved {batch,..}) if batch.first == ordinal && batch.end == ordinal+1)
+                matches!(events.recv().await, Some(Report::Frame { ordinal: actual, .. }) if actual == ordinal)
             );
+            flow.consumed(ordinal + 1);
         }
-        writer.finish().await.unwrap();
-        server.abort();
+        assert!(events.try_recv().is_err());
     }
 
     #[tokio::test]

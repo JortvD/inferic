@@ -28,7 +28,10 @@ export const decode = [
 
 export const kvCache: Series = { key: "kv_cache_percent", label: "KV cache", color: "#0f766e" };
 
-export const checkpointLag: Series = { key: "checkpoint_lag_ms", label: "Checkpoint lag", color: "#b45309" };
+export const replayMemory = [
+  { key: "replay_memory_bytes", label: "Used", color: "#274ecc" },
+  { key: "replay_memory_limit_bytes", label: "Limit", color: "#b45309" },
+] as const satisfies readonly Series[];
 
 export const outputCost: Series = { key: "output_cost_per_million_usd", label: "GPU cost", color: "#087552" };
 

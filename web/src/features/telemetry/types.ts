@@ -25,6 +25,8 @@ export type EngineCounters = Record<
   number | null
 >;
 
+export type CheckpointOperations = Record<"put" | "get" | "delete", { attempts: number; succeeded: number; failed: number }>;
+
 export interface Sample {
   timestamp_ms: number;
   output_tokens_per_second: number | null;
@@ -46,8 +48,11 @@ export interface Sample {
     cpu_percent: number | null;
     resident_memory_bytes: number | null;
     admission_limit: number;
+    replay_memory_bytes: number;
+    replay_memory_limit_bytes: number;
+    replay_memory_exhausted_streams: number;
   };
-  pending_checkpoint_bytes: number;
+  checkpoint_operations: CheckpointOperations;
   worker_checkpoint_buffer_bytes?: number;
   worker_checkpoint_peak_bytes?: number;
   confirmed_checkpoint_batches: number;
@@ -76,7 +81,7 @@ export type ChartPoint = { timestamp_ms: number } & Partial<
     | "output_cost_per_million_usd"
     | "prefix_cache_hit_percent"
   > &
-    WorkerResources
+    WorkerResources & { replay_memory_bytes: number; replay_memory_limit_bytes: number }
 >;
 
 type ResourcePoint = { timestamp_ms: number } & WorkerResources;

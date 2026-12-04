@@ -20,7 +20,13 @@ pub(crate) struct CapacitySettings {
     pub sizing: Sizing,
     pub active_requests: usize,
     pub total_requests: usize,
+    #[serde(default = "default_replay_memory_mib")]
+    pub replay_memory_mib: u32,
     pub worker: WorkerCapacity,
+}
+
+const fn default_replay_memory_mib() -> u32 {
+    512
 }
 
 impl Default for CapacitySettings {
@@ -29,6 +35,7 @@ impl Default for CapacitySettings {
             sizing: Sizing::Automatic,
             active_requests: 16,
             total_requests: 32,
+            replay_memory_mib: default_replay_memory_mib(),
             worker: WorkerCapacity::default(),
         }
     }
@@ -44,6 +51,10 @@ pub(crate) struct EffectiveCapacity {
 }
 
 impl CapacitySettings {
+    pub fn replay_bytes(self) -> usize {
+        self.replay_memory_mib as usize * 1024 * 1024
+    }
+
     pub fn effective(self, engine: Option<EngineCapacity>) -> EffectiveCapacity {
         let kv_capacity_tokens = engine.and_then(|capacity| capacity.kv_capacity_tokens);
         let worker_sequence_slots = engine.map(|capacity| capacity.max_num_seqs.max(1));
@@ -76,6 +87,11 @@ impl CapacitySettings {
     }
 
     pub fn validate(self) -> Result<(), &'static str> {
+        if self.replay_memory_mib == 0
+            || u64::from(self.replay_memory_mib) * (1 << 20) > usize::MAX as u64
+        {
+            return Err("Gateway replay memory must be positive and fit on this platform.");
+        }
         if !(1..=512).contains(&self.active_requests)
             || !(self.active_requests..=1024).contains(&self.total_requests)
         {
@@ -213,6 +229,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(settings.sizing, Sizing::Manual);
+        assert_eq!(settings.replay_memory_mib, 512);
         let limits = settings.effective(None);
         assert_eq!((limits.active_requests, limits.total_requests), (24, 40));
         assert!(!limits.using_fallback);

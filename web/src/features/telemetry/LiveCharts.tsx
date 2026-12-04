@@ -1,15 +1,15 @@
 import { formatCount } from "@/lib/format";
 import type { ReactNode } from "react";
-import { compact, dollars, percentAxis, rate, seconds } from "./format";
+import { compact, dollars, formatBytes, percentAxis, rate, seconds } from "./format";
 import { MetricChart } from "./MetricChart";
 import {
-  checkpointLag,
   decode,
   hitRate,
   kvCache,
   latency,
   outputCost,
   prefill,
+  replayMemory,
   requests,
   throughput,
 } from "./series";
@@ -122,14 +122,17 @@ export function LiveCharts({ visible, history }: { visible: Sample[]; history: L
           step
         />
         <MetricChart
-          title="Unsaved progress"
-          unit="s"
-          description="Batch age plus upload time, averaged over the preceding minute."
-          samples={visible}
-          series={[checkpointLag]}
-          format={seconds}
-          formatAxis={seconds}
-          empty="Waiting for checkpoint batches…"
+          title="Gateway replay memory"
+          description="Retained prompts and generation prefixes for live requests."
+          samples={visible.map(({ timestamp_ms, gateway }) => gateway ? {
+            timestamp_ms,
+            replay_memory_bytes: gateway.replay_memory_bytes,
+            replay_memory_limit_bytes: gateway.replay_memory_limit_bytes,
+          } : { timestamp_ms })}
+          series={replayMemory}
+          format={(value) => formatBytes(value)}
+          formatAxis={(value) => formatBytes(value)}
+          empty="Waiting for gateway memory telemetry…"
           step
         />
         <MetricChart

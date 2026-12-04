@@ -1,17 +1,171 @@
-use crate::metrics::LiveMetrics;
-use inferic_protocol::{CheckpointBatch, CheckpointObject, GpuCheckpoint, PendingFrame};
+use inferic_protocol::{Chunk, Frame, GpuCheckpoint, PendingFrame};
 use serde_json::{Value, json};
-use std::collections::{HashMap, VecDeque};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
-pub struct Journal<'a> {
+pub(crate) struct ReplayBudget(Mutex<ReplayMemory>);
+
+struct ReplayMemory {
+    limit: usize,
+    used: usize,
+    exhausted_streams: u64,
+}
+
+impl ReplayBudget {
+    pub fn new(limit: usize) -> Self {
+        Self(Mutex::new(ReplayMemory {
+            limit,
+            used: 0,
+            exhausted_streams: 0,
+        }))
+    }
+
+    pub fn resize(&self, limit: usize) {
+        self.0.lock().unwrap().limit = limit;
+    }
+
+    pub fn sample(&self) -> (usize, usize, u64) {
+        let memory = self.0.lock().unwrap();
+        (memory.used, memory.limit, memory.exhausted_streams)
+    }
+
+    fn reserve(&self, bytes: usize) -> bool {
+        let mut memory = self.0.lock().unwrap();
+        if bytes > memory.limit.saturating_sub(memory.used) {
+            return false;
+        }
+        memory.used += bytes;
+        true
+    }
+
+    fn release(&self, bytes: usize) {
+        self.0.lock().unwrap().used -= bytes;
+    }
+}
+
+pub(crate) struct ReplayState {
+    budget: Arc<ReplayBudget>,
+    request: Arc<str>,
+    // Each frame stores four little-endian lengths, followed by its token IDs,
+    // UTF-8 text and optional finish metadata. This avoids per-token allocations.
+    packed: Vec<u8>,
+}
+
+impl ReplayState {
+    pub fn new(budget: Arc<ReplayBudget>, request: Arc<str>) -> Option<Self> {
+        budget.reserve(request.len()).then(|| Self {
+            budget,
+            request,
+            packed: Vec::new(),
+        })
+    }
+
+    pub fn request(&self) -> Arc<str> {
+        self.request.clone()
+    }
+
+    fn append(&mut self, pending: &PendingFrame) -> bool {
+        let chunk = pending.frame.chunk.as_ref();
+        let tokens = chunk.map_or(&[][..], |chunk| chunk.tokens.as_slice());
+        let text = chunk.map_or("", |chunk| chunk.text.as_str());
+        let finish = chunk
+            .filter(|chunk| chunk.finish_reason.is_some() || chunk.stop_reason.is_some())
+            .map(|chunk| serde_json::to_vec(&(&chunk.finish_reason, &chunk.stop_reason)).unwrap());
+        let finish = finish.as_deref().unwrap_or_default();
+        let needed = self.packed.len() + 16 + tokens.len() * 4 + text.len() + finish.len();
+        let capacity = self.packed.capacity();
+        if needed > capacity {
+            let preferred = needed.max(capacity.saturating_mul(2)).max(4096);
+            let growth = if self.budget.reserve(preferred - capacity) {
+                preferred - capacity
+            } else if self.budget.reserve(needed - capacity) {
+                needed - capacity
+            } else {
+                return false;
+            };
+            if self
+                .packed
+                .try_reserve_exact(capacity + growth - self.packed.len())
+                .is_err()
+            {
+                self.budget.release(growth);
+                return false;
+            }
+        }
+        for length in [
+            chunk.map_or(u32::MAX, |_| tokens.len() as u32),
+            text.len() as u32,
+            finish.len() as u32,
+            pending.bytes as u32,
+        ] {
+            self.packed.extend_from_slice(&length.to_le_bytes());
+        }
+        for token in tokens {
+            self.packed.extend_from_slice(&token.to_le_bytes());
+        }
+        self.packed.extend_from_slice(text.as_bytes());
+        self.packed.extend_from_slice(finish);
+        true
+    }
+
+    pub fn frames(&self) -> impl Iterator<Item = PendingFrame> + '_ {
+        let mut packed = self.packed.as_slice();
+        std::iter::from_fn(move || {
+            if packed.is_empty() {
+                return None;
+            }
+            let mut length = || {
+                let (value, rest) = packed.split_at(4);
+                packed = rest;
+                u32::from_le_bytes(value.try_into().unwrap())
+            };
+            let tokens = length();
+            let text_len = length() as usize;
+            let finish_len = length() as usize;
+            let bytes = length() as usize;
+            let chunk = (tokens != u32::MAX).then(|| {
+                let (ids, rest) = packed.split_at(tokens as usize * 4);
+                let (text, rest) = rest.split_at(text_len);
+                let (finish, rest) = rest.split_at(finish_len);
+                packed = rest;
+                let (finish_reason, stop_reason) = if finish.is_empty() {
+                    (None, None)
+                } else {
+                    serde_json::from_slice(finish).unwrap()
+                };
+                Chunk {
+                    tokens: ids
+                        .chunks_exact(4)
+                        .map(|id| u32::from_le_bytes(id.try_into().unwrap()))
+                        .collect(),
+                    text: String::from_utf8(text.to_vec()).unwrap(),
+                    finish_reason,
+                    stop_reason,
+                }
+            });
+            Some(PendingFrame {
+                frame: Frame {
+                    chunk,
+                    events: Vec::new(),
+                },
+                bytes,
+            })
+        })
+    }
+}
+
+impl Drop for ReplayState {
+    fn drop(&mut self) {
+        self.budget
+            .release(self.request.len() + self.packed.capacity());
+    }
+}
+
+pub struct Journal {
     pub gpu: Option<Arc<GpuCheckpoint>>,
-    pub input: Option<CheckpointObject>,
-    pub batches: Vec<CheckpointBatch>,
-    pub tail: VecDeque<PendingFrame>,
+    pub replay: Option<ReplayState>,
     pub next: u64,
-    metrics: &'a LiveMetrics,
     id: Uuid,
     response_id: String,
     sequence: u64,
@@ -20,15 +174,12 @@ pub struct Journal<'a> {
     calls: HashMap<u64, String>,
 }
 
-impl<'a> Journal<'a> {
-    pub fn new(id: Uuid, metrics: &'a LiveMetrics) -> Self {
+impl Journal {
+    pub fn new(id: Uuid, replay: ReplayState) -> Self {
         Self {
             gpu: None,
-            input: None,
-            batches: Vec::new(),
-            tail: VecDeque::new(),
+            replay: Some(replay),
             next: 0,
-            metrics,
             id,
             response_id: crate::store::timelines::response_id(id),
             sequence: 0,
@@ -38,30 +189,18 @@ impl<'a> Journal<'a> {
         }
     }
 
-    pub fn received(&mut self, ordinal: u64, pending: PendingFrame) -> bool {
+    pub fn received(&mut self, ordinal: u64, pending: &PendingFrame, terminal: bool) -> bool {
         if ordinal != self.next {
             return false;
         }
         self.next += 1;
-        self.metrics.add_pending(pending.bytes);
-        self.tail.push_back(pending);
-        true
-    }
-
-    pub fn saved(&mut self, batch: CheckpointBatch) -> bool {
-        let committed = self.batches.last().map_or(0, |batch| batch.end);
-        if batch.first != committed || batch.end <= committed || batch.end > self.next {
-            return false;
+        if !terminal
+            && let Some(replay) = &mut self.replay
+            && !replay.append(pending)
+        {
+            replay.budget.0.lock().unwrap().exhausted_streams += 1;
+            self.replay = None;
         }
-        let mut bytes = 0;
-        for _ in committed..batch.end {
-            if let Some(pending) = self.tail.pop_front() {
-                bytes += pending.bytes;
-            }
-        }
-        self.metrics.remove_pending(bytes);
-        self.metrics.checkpoint_confirmed(batch.object.bytes);
-        self.batches.push(batch);
         true
     }
 
@@ -126,12 +265,5 @@ impl<'a> Journal<'a> {
                     .or_insert_with(|| format!("call_{}_{index}", self.id.simple()))
             );
         }
-    }
-}
-
-impl Drop for Journal<'_> {
-    fn drop(&mut self) {
-        self.metrics
-            .remove_pending(self.tail.iter().map(|frame| frame.bytes).sum());
     }
 }

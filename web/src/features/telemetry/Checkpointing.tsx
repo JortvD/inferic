@@ -3,7 +3,7 @@ import { Card } from "@/components/Card";
 import { MetricTiles } from "@/components/MetricTiles";
 import { link, muted } from "@/components/styles";
 
-import { formatBytes, rate, duration } from "./format";
+import { formatBytes, duration, usedMemory } from "./format";
 import type { LiveHistory } from "./types";
 
 function relativeTime(at: number | null | undefined, now: number) {
@@ -25,15 +25,9 @@ export function Checkpointing({
   now: number;
 }) {
   const latest = history?.samples.at(-1);
-  const checkpoint = history?.checkpoint;
-  const totals = history?.samples.reduce(
-    (total, sample) => ({
-      batches: total.batches + sample.confirmed_checkpoint_batches,
-      bytes: total.bytes + sample.confirmed_checkpoint_bytes,
-      peak: Math.max(total.peak, sample.worker_checkpoint_peak_bytes ?? 0),
-    }),
-    { batches: 0, bytes: 0, peak: checkpoint?.peak_buffer_bytes ?? 0 },
-  );
+  const operations = latest?.checkpoint_operations;
+  const gateway = latest?.gateway;
+  const uploaded = history?.samples.reduce((total, sample) => total + sample.confirmed_checkpoint_bytes, 0);
   const recovered = history?.totals?.recovered_24h;
   const handoff = latest?.gpu_checkpoint_handoff;
   return (
@@ -45,24 +39,16 @@ export function Checkpointing({
       <MetricTiles
         stats={[
           [
-            "Buffered",
-            latest && totals
-              ? `Worker ${latest.worker_checkpoint_buffer_bytes == null ? "—" : formatBytes(latest.worker_checkpoint_buffer_bytes)} (peak ${formatBytes(totals.peak)}) · gateway ${formatBytes(latest.pending_checkpoint_bytes)}`
-              : "—",
+            "Gateway replay memory",
+            usedMemory(gateway?.replay_memory_bytes, gateway?.replay_memory_limit_bytes),
           ],
           [
-            "Inference stalled by checkpointing",
-            checkpoint ? formatCount(checkpoint.credit_wait_ms) + " ms" : "—",
+            "Streams that lost recovery eligibility",
+            gateway ? formatCount(gateway.replay_memory_exhausted_streams) : "—",
           ],
           [
-            "Upload",
-            checkpoint
-              ? `${checkpoint.batches ? rate.format(checkpoint.upload_ms / checkpoint.batches) + " ms average" : "—"} · ${formatCount(checkpoint.retries)} retries`
-              : "—",
-          ],
-          [
-            "Confirmed",
-            totals ? `${formatCount(totals.batches)} batches · ${formatBytes(totals.bytes)}` : "—",
+            "GPU cache uploaded",
+            uploaded == null ? "—" : formatBytes(uploaded),
           ],
           [
             "Last confirmed / last failure",
@@ -89,6 +75,18 @@ export function Checkpointing({
           ],
         ]}
       />
+      {operations && (
+        <div className="mt-4">
+          <h3 className="text-sm font-semibold">GPU cache operations since gateway start</h3>
+          <MetricTiles
+            stats={([["put", "PUT · Class A"], ["delete", "DELETE · Class A"], ["get", "GET · Class B"]] as const)
+              .map(([key, label]) => {
+                const { attempts, succeeded, failed } = operations[key];
+                return [label, `${formatCount(attempts)} attempts · ${formatCount(succeeded)} succeeded · ${formatCount(failed)} failed`];
+              })}
+          />
+        </div>
+      )}
       {handoff && (
         <p className={"mt-3 " + muted}>
           GPU cache handoff for{" "}

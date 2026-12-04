@@ -11,6 +11,7 @@ const labels: Record<string, string> = {
   input_saved: "Input checkpoint saved",
   checkpoint_saved: "First output checkpoint saved",
   gpu_checkpoint_saved: "GPU checkpoint saved",
+  replay_memory_exhausted: "Replay memory exhausted. Stream continued without worker recovery.",
   attempt_failed: "Attempt failed",
   recovering: "Recovery started",
   recovered: "Output resumed",

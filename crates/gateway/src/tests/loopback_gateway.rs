@@ -1,3 +1,4 @@
+use super::prepared_request;
 use super::{
     CONTEXT_LENGTH_EXCEEDED, Command, EngineError, LoopbackWorker, Report, Shared, StatusCode,
     TOKEN, TestDir, Uuid, Value, app, chunk, codex_command, json, pending, public_router, sse_data,
@@ -7,7 +8,7 @@ use crate::{
     admin::dashboard_router, dashboard_auth::Auth, runtime, store::timelines::response_id,
 };
 use inferic_protocol::{
-    CheckpointBatch, CheckpointObject, WaitKind,
+    CheckpointObject, WaitKind,
     checkpoints::{Decision, Policy, Pressure, Recovery},
 };
 use reqwest::{Client, header};
@@ -267,6 +268,7 @@ async fn real_claude_and_opencode_complete_tool_round_trips() {
                         continue;
                     }
                     assert_eq!(dispatched, api);
+                    let request = prepared_request(&request);
                     let messages = request["messages"].to_string();
                     let tool = if api == InferenceApi::Messages { "Read" } else { "read" };
                     let has_tool = request["tools"].to_string().contains(&format!("\"{tool}\""));
@@ -629,24 +631,6 @@ async fn client_reconnects_during_checkpoint_pressure_while_gateway_drains() {
             .send_reliable(attempt(
                 id,
                 1,
-                Report::BatchSaved {
-                    id,
-                    batch: CheckpointBatch {
-                        first: 0,
-                        end: 1,
-                        object: CheckpointObject {
-                            key: "fixture".into(),
-                            bytes,
-                            sha256: "a".repeat(64),
-                        },
-                    },
-                },
-            ))
-            .await;
-        worker
-            .send_reliable(attempt(
-                id,
-                1,
                 Report::RequestWait {
                     id,
                     kind: WaitKind::CheckpointCredits,
@@ -678,7 +662,7 @@ async fn client_reconnects_during_checkpoint_pressure_while_gateway_drains() {
             .collect();
         assert_eq!(wait, ["wait_started", "wait_ended"]);
         assert!(
-            entries
+            !entries
                 .iter()
                 .any(|event| event["kind"] == "checkpoint_saved")
         );
@@ -902,7 +886,7 @@ with openai.OpenAI(base_url=sys.argv[1], api_key=sys.argv[2], max_retries=0,
 
 #[tokio::test]
 #[ignore = "requires loopback networking"]
-async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
+async fn idle_drain_registers_without_a_gpu_snapshot() {
     tokio::time::timeout(Duration::from_secs(8), async {
         let dir = TestDir::new();
         let app = app(&dir);
@@ -910,55 +894,7 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
         let gateway = LoopbackGateway::start(&app).await;
         let mut old = gateway.start_worker(&app).await;
         assert!(matches!(old.wire.receive().await, Command::IdleDrain));
-        let snapshot = Uuid::new_v4();
-        let session = "c".repeat(64);
-        let compatibility = "d".repeat(64);
-        let files = ["a", "b"]
-            .into_iter()
-            .enumerate()
-            .map(|(group, digest)| {
-                let sha256 = digest.repeat(64);
-                inferic_protocol::GpuFile {
-                    path: format!("layout_r0/abc/de_g{group}/{sha256}.bin"),
-                    object: CheckpointObject {
-                        key: format!("checkpoints/{}/{snapshot}/{}/{sha256}", app.owner, old.id),
-                        bytes: 55_705_600,
-                        sha256,
-                    },
-                }
-            })
-            .collect::<Vec<_>>();
-        let oversized_session = "e".repeat(64);
-        let mut oversized_files = files.clone();
-        oversized_files[0].object.bytes = inferic_protocol::GPU_CACHE_BLOCK_LIMIT + 1;
-        old.wire
-            .send(Report::SessionSnapshots {
-                snapshots: vec![inferic_protocol::SessionSnapshot {
-                    id: snapshot,
-                    session: oversized_session.clone(),
-                    compatibility: compatibility.clone(),
-                    expires: 0,
-                    gpu: inferic_protocol::GpuCheckpoint {
-                        worker: old.id,
-                        files: oversized_files,
-                    },
-                }],
-            })
-            .await;
-        let registration = inferic_protocol::HandoffRegistration {
-            handoff: inferic_protocol::Handoff::NoActiveRequests,
-            sessions: vec![inferic_protocol::SessionSnapshot {
-                id: snapshot,
-                session: session.clone(),
-                compatibility: compatibility.clone(),
-                expires: 0,
-                gpu: inferic_protocol::GpuCheckpoint {
-                    worker: old.id,
-                    files,
-                },
-            }],
-        };
-        let publish = |registration: &inferic_protocol::HandoffRegistration| {
+        let publish = || {
             gateway
                 .client
                 .post(format!(
@@ -966,82 +902,23 @@ async fn idle_drain_publishes_completed_session_kv_for_the_next_worker() {
                     gateway.public, old.id
                 ))
                 .bearer_auth(TOKEN)
-                .json(registration)
+                .json(&inferic_protocol::HandoffRegistration {
+                    handoff: inferic_protocol::Handoff::NoActiveRequests,
+                })
         };
-        let mut malformed = registration.sessions[0].clone();
-        malformed.gpu.files[0].object.bytes = inferic_protocol::GPU_CACHE_BLOCK_LIMIT + 1;
-        let rejected = publish(&inferic_protocol::HandoffRegistration {
-            handoff: inferic_protocol::Handoff::NoActiveRequests,
-            sessions: vec![malformed],
-        })
-        .send()
-        .await
-        .unwrap();
-        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(
-            rejected
-                .headers()
-                .contains_key(inferic_protocol::HANDOFF_SESSION_ERROR_HEADER)
-        );
-        assert!(!app.handoff_receipts.lock().unwrap().contains_key(&old.id));
-
-        let database = rusqlite::Connection::open(dir.0.join("fixture.sqlite")).unwrap();
-        database
-            .execute_batch(
-                "CREATE TRIGGER reject_snapshot BEFORE INSERT ON session_checkpoints
-             BEGIN SELECT RAISE(FAIL, 'fixture write failure'); END;",
-            )
-            .unwrap();
-        let unavailable = publish(&registration).send().await.unwrap();
-        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
-        assert!(
-            unavailable
-                .headers()
-                .contains_key(inferic_protocol::HANDOFF_SESSION_ERROR_HEADER)
-        );
-        assert!(!app.handoff_receipts.lock().unwrap().contains_key(&old.id));
-        assert!(app.draining.lock().unwrap().contains_key(&old.id));
-        assert!(
-            app.store
-                .session_snapshots(Some(&session), Uuid::new_v4(), &compatibility)
-                .unwrap()
-                .is_empty()
-        );
-
-        database
-            .execute_batch("DROP TRIGGER reject_snapshot")
-            .unwrap();
         assert_eq!(
-            publish(&registration).send().await.unwrap().status(),
+            publish().send().await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
         assert_eq!(
-            publish(&registration).send().await.unwrap().status(),
+            publish().send().await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
         assert_eq!(
             old.lifecycle.await.unwrap().unwrap(),
             "Worker reached the idle timeout"
         );
-        loop {
-            let available = app
-                .store
-                .session_snapshots(Some(&session), Uuid::new_v4(), &compatibility)
-                .unwrap();
-            if let Some(saved) = available.first() {
-                assert_eq!(saved.id, snapshot);
-                assert_eq!(saved.gpu.files.len(), 2);
-                assert!(saved.expires > crate::store::now());
-                assert!(
-                    app.store
-                        .session_snapshots(Some(&oversized_session), Uuid::new_v4(), &compatibility)
-                        .unwrap()
-                        .is_empty()
-                );
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        assert!(!app.checkpoint_keys.lock().unwrap().contains_key(&old.id));
     })
     .await
     .unwrap();

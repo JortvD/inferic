@@ -24,10 +24,6 @@ const PATCHES: &[(&str, &str)] = &[
         "vllm-messages.patch",
         include_str!("../vllm-messages.patch"),
     ),
-    (
-        "vllm-sessions.patch",
-        include_str!("../vllm-sessions.patch"),
-    ),
     ("vllm-startup.patch", include_str!("../vllm-startup.patch")),
 ];
 

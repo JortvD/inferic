@@ -212,15 +212,15 @@ async fn count_tokens_uses_the_worker_without_a_generation_checkpoint() {
     let Command::Infer {
         id,
         api: InferenceApi::CountTokens,
-        input,
-        batches,
+        prefix_frames,
         tail,
         ..
     } = receive(&mut commands).await
     else {
         panic!("expected model tokenization");
     };
-    assert!(input.is_none() && batches.is_empty() && tail.is_empty());
+    assert_eq!(prefix_frames, 0);
+    assert!(tail.is_empty());
     frame(
         &worker,
         id,
@@ -264,7 +264,10 @@ async fn messages_recover_a_partial_tool_call_and_keep_checkpoint_events_private
     else {
         panic!("expected Messages");
     };
-    assert_eq!(request.unwrap()["tools"][0]["name"], "check");
+    assert_eq!(
+        prepared_request(&request.unwrap())["tools"][0]["name"],
+        "check"
+    );
     frame(&first, id, 0, Some(chunk(vec![1], "{")), vec![
         json!({"type":"message_start", "message":{"id":"fixture","type":"message","role":"assistant","content":[]}}),
         json!({"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"fixture-tool","name":"check","input":{}}}),

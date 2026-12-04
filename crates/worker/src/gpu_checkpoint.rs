@@ -21,6 +21,7 @@ const CONNECTOR: &str = include_str!("../inferic_kv.py");
 pub const MOUNT: &str = "/inferic-kv";
 pub const TRANSFER: &str = r#"{"kv_connector":"InfericOffloadingConnector","kv_connector_module_path":"inferic_kv","kv_role":"kv_both","kv_connector_extra_config":{"spec_name":"TieringOffloadingSpec","cpu_bytes_to_use":2147483648,"offload_prompt_only":false,"secondary_tiers":[{"type":"fs","root_dir":"/inferic-kv/blocks"}]}}"#;
 
+const ACTIVE_CACHE_PATHS: &str = "active-cache.json";
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(50);
 const UPLOAD_BUDGET: Duration = Duration::from_secs(8);
 
@@ -35,7 +36,7 @@ pub async fn prepare(root: &Path, cache_gib: u64) -> Result<PathBuf> {
     Ok(root)
 }
 
-pub async fn maintain(root: &Path, cache_gib: u64, retained: &std::sync::Mutex<HashSet<String>>) {
+pub async fn maintain(root: &Path, cache_gib: u64) {
     let mut timer = interval(Duration::from_secs(15));
     timer.set_missed_tick_behavior(MissedTickBehavior::Delay);
     // Reserve most of the staging space for the bulk attention export.
@@ -43,8 +44,7 @@ pub async fn maintain(root: &Path, cache_gib: u64, retained: &std::sync::Mutex<H
     loop {
         timer.tick().await;
         let root = root.to_owned();
-        let retained = retained.lock().unwrap().clone();
-        let result = tokio::task::spawn_blocking(move || prune(&root, target, &retained)).await;
+        let result = tokio::task::spawn_blocking(move || prune(&root, target)).await;
         if let Err(error) = result
             .context("GPU cache maintenance task")
             .and_then(|result| result)
@@ -354,7 +354,8 @@ pub async fn export(
             _ = sleep_until(deadline) => break Ok(()),
             _ = timer.tick(), if scanner.is_none() => {
                 let blocks = blocks.clone();
-                scanner = Some(tokio::task::spawn_blocking(move || scan(&blocks)));
+                let active = root.join(ACTIVE_CACHE_PATHS);
+                scanner = Some(tokio::task::spawn_blocking(move || scan_active(&blocks, &active)));
             }
             result = async { scanner.as_mut().unwrap().await }, if scanner.is_some() => {
                 scanner = None;
@@ -475,34 +476,15 @@ async fn upload(
     block: CacheBlock,
     reads: &ReadProgress,
 ) -> Result<(String, u32, GpuFile)> {
-    upload_block(storage, storage.attempt, block, Some(reads)).await
-}
-
-pub(super) async fn upload_session_block(
-    storage: &Storage,
-    snapshot: Uuid,
-    block: CacheBlock,
-) -> Result<(String, u32, GpuFile)> {
-    upload_block(storage, snapshot, block, None).await
-}
-
-async fn upload_block(
-    storage: &Storage,
-    snapshot: Uuid,
-    block: CacheBlock,
-    reads: Option<&ReadProgress>,
-) -> Result<(String, u32, GpuFile)> {
     let bytes = fs::read(block.source).await?;
     ensure!(
         (1..=GPU_CACHE_BLOCK_LIMIT).contains(&bytes.len()),
         "invalid GPU cache block size: {} bytes",
         bytes.len()
     );
-    if let Some(reads) = reads {
-        reads.blocks.fetch_add(1, Relaxed);
-        reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
-    }
-    let object = storage.put_bytes(snapshot, bytes.into()).await?;
+    reads.blocks.fetch_add(1, Relaxed);
+    reads.bytes.fetch_add(bytes.len() as u64, Relaxed);
+    let object = storage.put_bytes(storage.attempt, bytes.into()).await?;
     Ok((
         block.layout,
         block.group,
@@ -609,6 +591,19 @@ pub(super) fn cache_block(root: &Path, relative: &str) -> Option<CacheBlock> {
     })
 }
 
+fn scan_active(blocks: &Path, manifest: &Path) -> Result<Vec<CacheBlock>> {
+    let paths = match std::fs::read(manifest) {
+        Ok(paths) => serde_json::from_slice::<Vec<String>>(&paths)?,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    Ok(paths
+        .iter()
+        .filter_map(|path| cache_block(blocks, path))
+        .filter(|block| block.source.is_file())
+        .collect())
+}
+
 fn scan(root: &Path) -> Result<Vec<CacheBlock>> {
     let mut directories = vec![root.to_owned()];
     let mut files = Vec::new();
@@ -660,13 +655,11 @@ pub(super) async fn layout_groups(blocks: &Path, layout: &str) -> Option<HashSet
     }
 }
 
-fn prune(root: &Path, target: u64, retained: &HashSet<String>) -> Result<()> {
+fn prune(root: &Path, target: u64) -> Result<()> {
     let mut blocks = Vec::new();
     let mut bytes = 0u64;
     for block in scan(&root.join("blocks"))? {
-        if !retained.contains(&block.path)
-            && let Ok(metadata) = block.source.metadata()
-        {
+        if let Ok(metadata) = block.source.metadata() {
             bytes += metadata.len();
             blocks.push((metadata.modified()?, metadata.len(), block.source));
         }
@@ -778,6 +771,20 @@ mod tests {
         fs::write(blocks.join("de_g1/unfinished.bin.tmp"), "partial")
             .await
             .unwrap();
+        fs::write(blocks.join("de_g0/completed.bin"), "unused")
+            .await
+            .unwrap();
+        fs::write(
+            root.join(ACTIVE_CACHE_PATHS),
+            serde_json::to_vec(&[
+                "fixture_r0/abc/de_g0/stall.bin",
+                "fixture_r0/abc/de_g0/attention.bin",
+                "fixture_r0/abc/de_g1/recurrent.bin",
+            ])
+            .unwrap(),
+        )
+        .await
+        .unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let started = Arc::new(tokio::sync::Notify::new());

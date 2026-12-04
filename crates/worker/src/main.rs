@@ -8,18 +8,16 @@ mod hub;
 mod image_store;
 mod resources;
 mod runtime_image;
-mod session_cache;
 mod staging;
 mod startup_storage;
 mod storage;
 mod telemetry;
 
 use anyhow::{Context, Result, ensure};
-use futures::{StreamExt, TryStreamExt, stream};
 use inferic_protocol::{
-    CONTEXT_LENGTH_EXCEEDED, CheckpointBatch, CheckpointObject, Chunk, Command, EngineError, Frame,
-    GpuCheckpoint, GuestExit, Handoff, HandoffRegistration, InferenceApi, PendingFrame, Report,
-    SessionSnapshot, WORKER_CONFIG_PATH, WorkerConfig as Config, WorkerMode,
+    CONTEXT_LENGTH_EXCEEDED, Chunk, Command, EngineError, Frame, GpuCheckpoint, GuestExit, Handoff,
+    HandoffRegistration, InferenceApi, PendingFrame, Report, WORKER_CONFIG_PATH,
+    WorkerConfig as Config, WorkerMode,
 };
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::Value;
@@ -189,23 +187,11 @@ async fn service(
     let (mut engine, weights_to_reclaim) =
         engine::start(config, reports, root, manifest, &client).await?;
     let storage = checkpoint::Storage::new(config, owner, reports.clone())?;
-    let sessions = session_cache::SessionCache::new(config, &engine, &cache, &storage).await;
-    let retained = sessions
-        .as_ref()
-        .map(|cache| cache.retained.clone())
-        .unwrap_or_default();
-    if let Some(sessions) = sessions.clone() {
-        tokio::spawn(async move {
-            sessions.restore(None).await;
-            sessions.expire().await;
-        });
-    }
     let inference = Inference {
         storage,
         reports: reports.clone(),
         client,
         cache: engine.baseline.gpu_checkpoint.then(|| cache.clone()),
-        sessions,
         importing: Arc::default(),
         finished: Arc::default(),
     };
@@ -219,14 +205,13 @@ async fn service(
         .await?;
     serving.send_replace(Some(engine_capacity.max_num_seqs));
     let mut tasks = Requests::default();
+    let mut replay_prefixes = HashMap::<Uuid, ReplayPrefix>::new();
     let mut outgoing = None;
     let (drain_window, export_window) = config.handoff.export_window();
-    let mut save_sessions = false;
-    let mut export_task: Option<JoinHandle<(Option<GpuCheckpoint>, Vec<SessionSnapshot>)>> = None;
+    let mut export_task: Option<JoinHandle<Option<GpuCheckpoint>>> = None;
     let mut engine_exit = Box::pin(engine::wait_for_exit(&engine.docker));
     let reclaim = engine::reclaim(&engine.docker, reports, root, weights_to_reclaim);
-    let cache_maintenance =
-        gpu_checkpoint::maintain(&cache, config.handoff.staging_cache_gib, &retained);
+    let cache_maintenance = gpu_checkpoint::maintain(&cache, config.handoff.staging_cache_gib);
     tokio::pin!(reclaim);
     tokio::pin!(cache_maintenance);
     let mut reclaim_pending = true;
@@ -234,7 +219,6 @@ async fn service(
     loop {
         tasks.0.retain(|_, (task, _)| !task.is_finished());
         if let Some(noticed) = outgoing
-            && !save_sessions
             && tasks.0.is_empty()
         {
             if let Some(task) = export_task.take() {
@@ -246,7 +230,6 @@ async fn service(
                 noticed,
                 HandoffRegistration {
                     handoff: Handoff::NoActiveRequests,
-                    sessions: Vec::new(),
                 },
             )
             .await;
@@ -258,6 +241,7 @@ async fn service(
                 }
                 restart_used = true;
                 reclaim_pending = false;
+                replay_prefixes.clear();
                 for (_, (task, _)) in tasks.0.drain() {
                     task.abort();
                 }
@@ -303,6 +287,7 @@ async fn service(
             _ = &mut cache_maintenance, if outgoing.is_none() && inference.cache.is_some() => unreachable!(),
             Ok(()) = notice.changed(), if outgoing.is_none() => {
                 outgoing = *notice.borrow_and_update();
+                drain_replay_prefixes(&mut replay_prefixes, reports).await?;
                 continue;
             }
             result = async {
@@ -311,13 +296,13 @@ async fn service(
                     None => std::future::pending().await,
                 }
             } => {
-                let (gpu, sessions) = result.context("join GPU checkpoint export")?;
+                let gpu = result.context("join GPU checkpoint export")?;
                 let handoff = if tasks.0.is_empty() {
                     Handoff::NoActiveRequests
                 } else {
                     gpu.map_or(Handoff::NoUsableCheckpoint, |gpu| Handoff::Checkpoint { gpu })
                 };
-                return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff, sessions }).await;
+                return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff }).await;
             }
             _ = async {
                 if let Some(noticed) = outgoing {
@@ -330,10 +315,7 @@ async fn service(
                 }
             }, if export_task.is_none() => {
                 let active = !tasks.0.is_empty();
-                let snapshot = inference.sessions.clone().filter(|_| {
-                    save_sessions && (!active || config.handoff.upload_concurrency >= 2)
-                });
-                if (!active && snapshot.is_none()) || inference.cache.is_none() {
+                if !active || inference.cache.is_none() {
                     let reason = if !active {
                         "No inference requests were active at handoff."
                     } else {
@@ -342,38 +324,17 @@ async fn service(
                     Phase::start_now(&inference.reports, "gpu_export", "Save GPU checkpoint", None, None)
                         .finish_now(inferic_protocol::PhaseStatus::Skipped, Some(reason.into()), None);
                     let handoff = if active { Handoff::NoUsableCheckpoint } else { Handoff::NoActiveRequests };
-                    return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff, sessions: Vec::new() }).await;
+                    return control::publish_handoff(config, reports, outgoing.unwrap(), HandoffRegistration { handoff }).await;
                 }
                 let inference = inference.clone();
                 let deadline = (Instant::now() + export_window)
                     .min(outgoing.unwrap() + drain_window + export_window);
                 let concurrency = config.handoff.upload_concurrency;
                 export_task = Some(tokio::spawn(async move {
-                    let session_slots = if active { (concurrency / 4).max(1) } else { concurrency };
-                    let session_export = async {
-                        if let Some(snapshot) = &snapshot {
-                            snapshot.export(&inference.client, &inference.reports, deadline,
-                                session_slots, !active).await
-                        } else {
-                            Vec::new()
-                        }
-                    };
-                    let active_export = async {
-                        if active {
-                            let slots = concurrency - snapshot.as_ref().map_or(0, |_| session_slots);
-                            inference.export_gpu(deadline, slots).await
-                        } else {
-                            None
-                        }
-                    };
-                    // Allow manifest assembly to finish after the last upload,
-                    // while bounding local filesystem or telemetry delays.
-                    let finalize_by = deadline + Duration::from_millis(250);
-                    let (gpu, sessions) = tokio::join!(
-                        timeout_at(finalize_by, active_export),
-                        timeout_at(finalize_by, session_export),
-                    );
-                    (gpu.unwrap_or_default(), sessions.unwrap_or_default())
+                    // Reserve publication time after the last upload and manifest assembly.
+                    timeout_at(deadline + Duration::from_millis(250), inference.export_gpu(deadline, concurrency))
+                        .await
+                        .unwrap_or_default()
                 }));
                 continue;
             }
@@ -381,7 +342,7 @@ async fn service(
         match command {
             Command::PlannedDrain | Command::IdleDrain => {
                 outgoing.get_or_insert_with(tokio::time::Instant::now);
-                save_sessions = true;
+                drain_replay_prefixes(&mut replay_prefixes, reports).await?;
             }
             Command::BenchmarkStart { id, mode }
                 if !reclaim_pending && tasks.0.is_empty() && outgoing.is_none() =>
@@ -406,7 +367,6 @@ async fn service(
                         noticed,
                         HandoffRegistration {
                             handoff: Handoff::NoActiveRequests,
-                            sessions: Vec::new(),
                         },
                     )
                     .await;
@@ -445,19 +405,99 @@ async fn service(
                 anyhow::bail!("unexpected worker control envelope")
             }
             Command::BenchmarkAck { .. } | Command::BenchmarkCancel { .. } => {}
+            Command::ReplayPrefix {
+                id,
+                attempt,
+                first,
+                chunks,
+            } if outgoing.is_none() => {
+                if first == 0 {
+                    replay_prefixes.insert(
+                        id,
+                        ReplayPrefix {
+                            attempt,
+                            frames: 0,
+                            chunks: Vec::new(),
+                        },
+                    );
+                }
+                let Some(prefix) = replay_prefixes
+                    .get_mut(&id)
+                    .filter(|prefix| prefix.attempt == attempt && prefix.frames == first)
+                else {
+                    send_attempt_report(
+                        &reports,
+                        id,
+                        attempt,
+                        Report::Failed {
+                            id: Some(id),
+                            message: "Recovery prefix is out of order".into(),
+                            retryable: false,
+                            checkpoint: true,
+                            engine_error: None,
+                        },
+                    )
+                    .await?;
+                    continue;
+                };
+                prefix.append(chunks);
+                send_attempt_report(
+                    &reports,
+                    id,
+                    attempt,
+                    Report::ReplayAccepted {
+                        id,
+                        end: prefix.frames,
+                    },
+                )
+                .await?;
+            }
+            Command::ReplayPrefix { id, attempt, .. } => {
+                replay_prefixes.remove(&id);
+                send_attempt_report(&reports, id, attempt, Report::Draining { id }).await?;
+            }
             Command::Infer {
                 id,
                 api,
                 attempt: number,
                 request,
-                input,
-                batches,
+                prefix_frames,
                 tail,
                 gpu,
                 checkpoint_policy,
                 estimates,
                 resume_output_tokens,
             } if outgoing.is_none() => {
+                let partial = replay_prefixes.remove(&id);
+                let mut prefix = match (prefix_frames, partial) {
+                    (0, None) => ReplayPrefix {
+                        attempt: number,
+                        frames: 0,
+                        chunks: Vec::new(),
+                    },
+                    (frames, Some(prefix))
+                        if prefix.frames == frames && prefix.attempt == number =>
+                    {
+                        prefix
+                    }
+                    _ => {
+                        send_attempt_report(
+                            &reports,
+                            id,
+                            number,
+                            Report::Failed {
+                                id: Some(id),
+                                message: "Recovery prefix is incomplete".into(),
+                                retryable: false,
+                                checkpoint: true,
+                                engine_error: None,
+                            },
+                        )
+                        .await?;
+                        continue;
+                    }
+                };
+                prefix.append(tail);
                 let previous = tasks.0.remove(&id);
                 if let Some((previous, _)) = previous {
                     previous.abort();
@@ -472,9 +512,7 @@ async fn service(
                     id,
                     api,
                     request,
-                    input,
-                    batches,
-                    tail,
+                    prefix,
                     gpu,
                     checkpoint_policy,
                     estimates,
@@ -503,15 +541,11 @@ async fn service(
                 tasks.0.insert(id, (task, flow));
             }
             Command::Infer { id, attempt, .. } => {
-                reports
-                    .send(Report::Attempt {
-                        id,
-                        attempt,
-                        message: Box::new(Report::Draining { id }),
-                    })
-                    .await?;
+                replay_prefixes.remove(&id);
+                send_attempt_report(&reports, id, attempt, Report::Draining { id }).await?;
             }
             Command::Cancel { id } | Command::Completed { id } => {
+                replay_prefixes.remove(&id);
                 if let Some((task, _)) = tasks.0.remove(&id) {
                     task.abort();
                 }
@@ -537,7 +571,6 @@ struct Inference {
     reports: mpsc::Sender<Report>,
     client: reqwest::Client,
     cache: Option<PathBuf>,
-    sessions: Option<Arc<session_cache::SessionCache>>,
     importing: Arc<Mutex<()>>,
     finished: Arc<Notify>,
 }
@@ -545,15 +578,53 @@ struct Inference {
 struct InferenceRequest {
     id: Uuid,
     api: InferenceApi,
-    request: Option<Arc<Value>>,
-    input: Option<CheckpointObject>,
-    batches: Vec<CheckpointBatch>,
-    tail: Vec<PendingFrame>,
+    request: Option<Arc<str>>,
+    prefix: ReplayPrefix,
     gpu: Option<GpuCheckpoint>,
     checkpoint_policy: inferic_protocol::checkpoints::Policy,
     estimates: Option<inferic_protocol::checkpoints::Estimates>,
     resume_output_tokens: u64,
     flow: checkpoint::Flow,
+}
+
+struct ReplayPrefix {
+    attempt: u32,
+    frames: u64,
+    chunks: Vec<Chunk>,
+}
+
+impl ReplayPrefix {
+    fn append(&mut self, frames: Vec<PendingFrame>) {
+        self.frames += frames.len() as u64;
+        self.chunks
+            .extend(frames.into_iter().filter_map(|pending| pending.frame.chunk));
+    }
+}
+
+async fn drain_replay_prefixes(
+    prefixes: &mut HashMap<Uuid, ReplayPrefix>,
+    reports: &mpsc::Sender<Report>,
+) -> Result<()> {
+    for (id, prefix) in prefixes.drain() {
+        send_attempt_report(reports, id, prefix.attempt, Report::Draining { id }).await?;
+    }
+    Ok(())
+}
+
+async fn send_attempt_report(
+    reports: &mpsc::Sender<Report>,
+    id: Uuid,
+    attempt: u32,
+    message: Report,
+) -> Result<()> {
+    reports
+        .send(Report::Attempt {
+            id,
+            attempt,
+            message: Box::new(message),
+        })
+        .await?;
+    Ok(())
 }
 
 struct EngineInput<'a> {
@@ -662,22 +733,7 @@ impl Inference {
                 .downcast_ref::<reqwest::Error>()
                 .and_then(reqwest::Error::status);
             let rejection = error.downcast_ref::<EngineRejection>();
-            let failure = error.downcast_ref::<checkpoint::Failure>();
-            let checkpoint_failed = failure.is_some();
-            if matches!(failure, Some(checkpoint::Failure::Save)) {
-                Phase::start(
-                    &self.reports,
-                    format!("request_save/{id}"),
-                    "Save request checkpoint",
-                    None,
-                    None,
-                )
-                .await
-                .failed(&anyhow::anyhow!(
-                    "Could not persist request checkpoint data."
-                ))
-                .await;
-            }
+            let checkpoint_failed = error.is::<checkpoint::Failure>();
             let retryable = !checkpoint_failed
                 && rejection.is_none()
                 && !status.is_some_and(|status| status.is_client_error());
@@ -716,9 +772,8 @@ impl Inference {
             id,
             api,
             request,
-            input,
-            batches,
-            tail,
+            prefix,
+
             gpu,
             checkpoint_policy,
             estimates,
@@ -731,7 +786,8 @@ impl Inference {
                 .client
                 .post(format!("{}/count_tokens", engine::messages_url()))
                 .header("x-request-id", id.simple().to_string())
-                .json(&body)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(body.to_string())
                 .send()
                 .await?;
             let status = response.status();
@@ -756,13 +812,9 @@ impl Inference {
             }).await?;
             return std::future::pending().await;
         }
-        let needs_backup = input.is_none();
-        let work_bytes = input
-            .as_ref()
-            .map(|object| object.bytes as u64)
-            .or_else(|| request.as_deref().map(json_size))
-            .unwrap_or_default()
-            .saturating_add(resume_output_tokens.saturating_mul(4));
+        let request = request.context("missing inference request")?;
+        let work_bytes =
+            (request.len() as u64).saturating_add(resume_output_tokens.saturating_mul(4));
         let gpu = gpu.filter(|_| self.cache.is_some());
         let candidate_bytes = gpu.as_ref().map_or(0, |checkpoint| {
             checkpoint.files.iter().fold(0u64, |sum, file| {
@@ -771,213 +823,83 @@ impl Inference {
         });
         let busy = self.importing.try_lock().is_err();
         let decision = checkpoint_policy.decision(estimates, work_bytes, candidate_bytes, busy);
-        let restore = async {
-            let mut recovery = inferic_protocol::checkpoints::Recovery {
-                decision: Some(decision),
-                work_bytes,
-                ..Default::default()
-            };
-            if let Some(gpu) = gpu.filter(|_| decision.imports()) {
-                let (queue, elapsed, imported) = self.restore_gpu(id, &gpu).await;
-                recovery.import_queue_ms = Some(queue);
-                recovery.import_ms = Some(elapsed);
-                recovery.import_bytes = Some(imported.unwrap_or(candidate_bytes));
-                recovery.import_succeeded = imported.is_some();
-            }
-            Ok::<_, anyhow::Error>(recovery)
+        let mut recovery = inferic_protocol::checkpoints::Recovery {
+            decision: Some(decision),
+            work_bytes,
+            ..Default::default()
         };
-        let load = async {
-            self.load_request(id, request, input, batches)
-                .await
-                .context(checkpoint::Failure::Restore)
-        };
-        let ((request, (mut prefix, ordinal)), mut recovery) = tokio::try_join!(load, restore)?;
-        if ordinal == 0
-            && tail.is_empty()
-            && matches!(
-                decision,
-                inferic_protocol::checkpoints::Decision::NoCheckpoint
-            )
-            && checkpoint_policy != inferic_protocol::checkpoints::Policy::Recompute
-            && let Some(sessions) = &self.sessions
-            && let Some(session) = request["cache_salt"]
-                .as_str()
-                .and_then(inferic_protocol::session_cache_salt)
-        {
-            sessions.restore(Some(session)).await;
+        if let Some(gpu) = gpu.filter(|_| decision.imports()) {
+            let (queue, elapsed, imported) = self.restore_gpu(id, &gpu).await;
+            recovery.import_queue_ms = Some(queue);
+            recovery.import_ms = Some(elapsed);
+            recovery.import_bytes = Some(imported.unwrap_or(candidate_bytes));
+            recovery.import_succeeded = imported.is_some();
         }
-        prefix.extend(
-            tail.iter()
-                .filter_map(|pending| pending.frame.chunk.clone()),
-        );
-        let next = ordinal + tail.len() as u64;
-        let mut writer =
-            checkpoint::Writer::new(self.storage.clone(), self.reports.clone(), id, flow.clone());
-        let stream = async {
-            writer
-                .replay(ordinal, tail)
-                .await
-                .context(checkpoint::Failure::Save)?;
-            let finished = prefix
-                .last()
-                .is_some_and(|chunk| chunk.finish_reason.is_some());
-            let input = EngineInput {
-                body: request.as_object().context("missing request object")?,
-                prefix,
-            };
-            let (ordinal, frame, prefill_ms) = generate(
-                &self.client,
-                &self.reports,
-                id,
-                api,
-                input,
-                finished,
-                next,
-                &mut writer,
-            )
-            .await?;
-            if let Some(terminal) = frame.events.last() {
-                let usage = &terminal["usage"];
-                match api {
-                    InferenceApi::Responses => {
-                        let usage = &terminal["response"]["usage"];
-                        recovery.prompt_tokens = usage["input_tokens"].as_u64();
-                        recovery.cached_tokens =
-                            usage["input_tokens_details"]["cached_tokens"].as_u64();
-                    }
-                    InferenceApi::ChatCompletions => {
-                        recovery.prompt_tokens = usage["prompt_tokens"].as_u64();
-                        recovery.cached_tokens =
-                            usage["prompt_tokens_details"]["cached_tokens"].as_u64();
-                    }
-                    InferenceApi::Messages => {
-                        recovery.cached_tokens = usage["cache_read_input_tokens"].as_u64();
-                        recovery.prompt_tokens = usage["input_tokens"].as_u64().map(|input| {
-                            input
-                                + recovery.cached_tokens.unwrap_or_default()
-                                + usage["cache_creation_input_tokens"]
-                                    .as_u64()
-                                    .unwrap_or_default()
-                        });
-                    }
-                    InferenceApi::CountTokens => unreachable!("token count is handled separately"),
-                }
-            }
-            recovery.prefill_ms = prefill_ms;
-            self.reports
-                .send(Report::CheckpointMeasurement {
-                    id,
-                    pressure: flow.sample(),
-                    recovery: Some(recovery),
-                })
-                .await?;
-            self.reports
-                .send(Report::Frame {
-                    id,
-                    ordinal,
-                    pending: PendingFrame { frame, bytes: 0 },
-                })
-                .await?;
-            // The gateway owns the outcome. Keep both checkpoint futures alive until
-            // it accepts the terminal event or cancels this attempt.
-            std::future::pending::<Result<()>>().await
+        let next = prefix.frames;
+        let prefix = prefix.chunks;
+        let finished = prefix
+            .last()
+            .is_some_and(|chunk| chunk.finish_reason.is_some());
+        let body = serde_json::from_str(&request).context("invalid prepared inference request")?;
+        let input = EngineInput {
+            body: &body,
+            prefix,
         };
-        let backup = async {
-            if needs_backup {
-                match self.storage.put_request(id, request.clone()).await {
-                    Ok(object) => self.reports.send(Report::InputSaved { id, object }).await?,
-                    Err(_) => {
-                        Phase::start(
-                            &self.reports,
-                            format!("input_backup/{id}"),
-                            "Save request input",
-                            None,
-                            None,
-                        )
-                        .await
-                        .failed(&anyhow::anyhow!("Could not persist request input."))
-                        .await;
-                    }
-                }
-            }
-            Ok::<_, anyhow::Error>(())
-        };
-        tokio::try_join!(stream, backup)?;
-        Ok(())
-    }
-
-    async fn load_request(
-        &self,
-        id: Uuid,
-        request: Option<Arc<Value>>,
-        input: Option<CheckpointObject>,
-        batches: Vec<CheckpointBatch>,
-    ) -> Result<(Arc<Value>, (Vec<Chunk>, u64))> {
-        if input.is_none() && batches.is_empty() {
-            return Ok((request.context("missing request")?, (Vec::new(), 0)));
-        }
-        let total = input
-            .iter()
-            .map(|object| object.bytes)
-            .chain(batches.iter().map(|batch| batch.object.bytes))
-            .sum::<usize>() as u64;
-        let files = batches.len() + usize::from(input.is_some());
-        let phase = Phase::start(
+        let (ordinal, frame, prefill_ms) = generate(
+            &self.client,
             &self.reports,
-            format!("request_restore/{id}"),
-            "Recover request checkpoint",
-            Some("Read the request and committed output from Object Storage.".into()),
-            transfer(0, total, 0, files),
+            id,
+            api,
+            input,
+            finished,
+            next,
+            &flow,
         )
-        .await;
-        let request = async {
-            match (request, input) {
-                (Some(request), None) => Ok(request),
-                (None, Some(object)) => self.storage.get(id, &object).await,
-                _ => anyhow::bail!("invalid checkpoint request"),
+        .await?;
+        if let Some(terminal) = frame.events.last() {
+            let usage = &terminal["usage"];
+            match api {
+                InferenceApi::Responses => {
+                    let usage = &terminal["response"]["usage"];
+                    recovery.prompt_tokens = usage["input_tokens"].as_u64();
+                    recovery.cached_tokens =
+                        usage["input_tokens_details"]["cached_tokens"].as_u64();
+                }
+                InferenceApi::ChatCompletions => {
+                    recovery.prompt_tokens = usage["prompt_tokens"].as_u64();
+                    recovery.cached_tokens =
+                        usage["prompt_tokens_details"]["cached_tokens"].as_u64();
+                }
+                InferenceApi::Messages => {
+                    recovery.cached_tokens = usage["cache_read_input_tokens"].as_u64();
+                    recovery.prompt_tokens = usage["input_tokens"].as_u64().map(|input| {
+                        input
+                            + recovery.cached_tokens.unwrap_or_default()
+                            + usage["cache_creation_input_tokens"]
+                                .as_u64()
+                                .unwrap_or_default()
+                    });
+                }
+                InferenceApi::CountTokens => unreachable!("token count is handled separately"),
             }
-        };
-        let result = tokio::try_join!(request, self.read_prefix(id, batches));
-        match &result {
-            Ok(_) => {
-                phase
-                    .done(
-                        Some(
-                            "Verified saved request data and the committed token sequence.".into(),
-                        ),
-                        transfer(total, total, files, files),
-                    )
-                    .await
-            }
-            Err(error) => phase.failed(error).await,
         }
-        result
-    }
-
-    async fn read_prefix(
-        &self,
-        id: Uuid,
-        batches: Vec<CheckpointBatch>,
-    ) -> Result<(Vec<Chunk>, u64)> {
-        let mut reads = stream::iter(batches)
-            .map(|batch| async move {
-                let frames: Vec<Frame> = self.storage.get(id, &batch.object).await?;
-                Ok::<_, anyhow::Error>((batch, frames))
+        recovery.prefill_ms = prefill_ms;
+        self.reports
+            .send(Report::CheckpointMeasurement {
+                id,
+                pressure: flow.sample(),
+                recovery: Some(recovery),
             })
-            .buffered(12);
-        let mut prefix = Vec::new();
-        let mut ordinal = 0;
-        while let Some((batch, frames)) = reads.try_next().await? {
-            ensure!(
-                batch.first == ordinal
-                    && batch.end > ordinal
-                    && frames.len() as u64 == batch.end - ordinal,
-                "checkpoint batch gap"
-            );
-            prefix.extend(frames.into_iter().filter_map(|frame| frame.chunk));
-            ordinal = batch.end;
-        }
-        Ok((prefix, ordinal))
+            .await?;
+        self.reports
+            .send(Report::Frame {
+                id,
+                ordinal,
+                pending: PendingFrame { frame, bytes: 0 },
+            })
+            .await?;
+        // The gateway owns the outcome and cancels this attempt after accepting the terminal event.
+        std::future::pending().await
     }
 
     async fn export_gpu(&self, deadline: Instant, concurrency: usize) -> Option<GpuCheckpoint> {
@@ -1103,26 +1025,9 @@ impl Drop for Requests {
     }
 }
 
-fn json_size(value: &Value) -> u64 {
-    #[derive(Default)]
-    struct Counter(u64);
-    impl std::io::Write for Counter {
-        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-            self.0 = self.0.saturating_add(data.len() as u64);
-            Ok(data.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let mut size = Counter::default();
-    let _ = serde_json::to_writer(&mut size, value);
-    size.0
-}
-
 #[expect(
     clippy::too_many_arguments,
-    reason = "The engine stream uses the request protocol and its checkpoint writer."
+    reason = "The engine stream uses the request protocol and acknowledgement flow."
 )]
 async fn generate(
     client: &reqwest::Client,
@@ -1132,7 +1037,7 @@ async fn generate(
     request: EngineInput<'_>,
     finished_prefix: bool,
     mut ordinal: u64,
-    writer: &mut checkpoint::Writer,
+    flow: &checkpoint::Flow,
 ) -> Result<(u64, Frame, Option<f64>)> {
     let url = match api {
         InferenceApi::Responses => engine::responses_url(),
@@ -1182,18 +1087,16 @@ async fn generate(
                         prefill_ms = event["prefill_ms"].as_f64();
                     }
                     let chunk = serde_json::from_value::<Chunk>(event)?;
-                    writer
-                        .frame(
-                            reports,
-                            id,
-                            ordinal,
-                            Frame {
-                                chunk: Some(chunk),
-                                events: std::mem::take(&mut events),
-                            },
-                        )
-                        .await
-                        .context(checkpoint::Failure::Save)?;
+                    flow.frame(
+                        reports,
+                        id,
+                        ordinal,
+                        Frame {
+                            chunk: Some(chunk),
+                            events: std::mem::take(&mut events),
+                        },
+                    )
+                    .await?;
                     ordinal += 1;
                 }
                 Some("inferic.chat.completed") if api == InferenceApi::ChatCompletions => {

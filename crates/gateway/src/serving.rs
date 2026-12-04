@@ -4,7 +4,7 @@ use crate::{
     capacity::Permit,
     chat,
     http::{ApiError, api_error, internal, with_request_id},
-    journal::Journal,
+    journal::{Journal, ReplayState},
     replay::{EventStream, Replay},
     request_timing::{RequestTiming, ms, useful},
     responses,
@@ -193,6 +193,24 @@ fn admit(
             "Inferic's inference queue is full",
         )
     })?;
+    if api == InferenceApi::Responses {
+        request["store"] = json!(false);
+    }
+    crate::session_cache::scope_request(&mut request, &headers, &key_id, api);
+    if let Some(effort) = request.pointer_mut("/reasoning/effort") {
+        map_reasoning_effort(effort);
+    }
+    let output_limit = request["max_output_tokens"].as_u64();
+    let request = serde_json::to_string(&request).map_err(|error| internal(error.into()))?;
+    let Some(replay) = ReplayState::new(app.replay_budget.clone(), Arc::from(request)) else {
+        let (status, body) = api_error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Inferic's gateway replay memory is full",
+        );
+        return Ok(Admitted::Response(
+            (status, [(axum::http::header::RETRY_AFTER, "1")], body).into_response(),
+        ));
+    };
     let (output, reply) = if let Some(options) = chat {
         let (sender, receiver) = mpsc::channel(64);
         (Events::Chat(sender), Admitted::Chat(receiver, options))
@@ -231,13 +249,6 @@ fn admit(
         }
         return Err(error);
     }
-    if api == InferenceApi::Responses {
-        request["store"] = json!(false);
-    }
-    crate::session_cache::scope_request(&mut request, &headers, &key_id, api);
-    if let Some(effort) = request.pointer_mut("/reasoning/effort") {
-        map_reasoning_effort(effort);
-    }
     let has_ready_worker = app.ready.borrow().is_some();
     if app.demand.load(Ordering::Acquire) == 0
         && !has_ready_worker
@@ -254,7 +265,16 @@ fn admit(
     let mut timing = RequestTiming::default();
     timing.body_read_ms = ms(body_read - ingress);
     timing.admission_ms = ms(admitted - body_read);
-    tokio::spawn(run(demand, id, request, output, ingress, admitted, timing));
+    tokio::spawn(run(
+        demand,
+        id,
+        Journal::new(id, replay),
+        output_limit,
+        output,
+        ingress,
+        admitted,
+        timing,
+    ));
     Ok(reply)
 }
 
@@ -377,11 +397,9 @@ impl Attempt {
         app: &Shared,
         worker: Arc<Worker>,
         id: Uuid,
-        request: Option<Arc<Value>>,
-        journal: &Journal<'_>,
+        previous_gpu: Option<&Arc<inferic_protocol::GpuCheckpoint>>,
         number: u32,
-        policy: AttemptPolicy,
-    ) -> Option<Self> {
+    ) -> Option<(Self, Option<Arc<inferic_protocol::GpuCheckpoint>>)> {
         let (sender, frames) = mpsc::unbounded_channel();
         let gpu = {
             let mut checkpoints = app.checkpoint_keys.lock().unwrap();
@@ -397,20 +415,72 @@ impl Attempt {
             let state = checkpoints.get_mut(&id).unwrap();
             state.worker = Some(worker.id);
             state.last_worker = Some(worker.id);
-            registered.or_else(|| journal.gpu.clone())
+            registered.or_else(|| previous_gpu.cloned())
         };
         app.metrics.unqueued(id);
         app.metrics.dispatched();
-        let attempt = Self {
-            app: app.clone(),
-            worker,
-            id,
-            frames,
-            finished: false,
-            number,
-        };
+        Some((
+            Self {
+                app: app.clone(),
+                worker,
+                id,
+                frames,
+                finished: false,
+                number,
+            },
+            gpu,
+        ))
+    }
+
+    async fn dispatch(
+        &mut self,
+        replay: &ReplayState,
+        gpu: Option<Arc<inferic_protocol::GpuCheckpoint>>,
+        policy: AttemptPolicy,
+    ) -> Result<Dispatch, StreamError> {
+        let mut first = 0;
+        let mut tail = Vec::new();
+        let mut bytes = 0;
+        for chunk in replay.frames() {
+            bytes += chunk.bytes + 128;
+            tail.push(chunk);
+            if bytes < inferic_protocol::REPLAY_SEGMENT_TARGET {
+                continue;
+            }
+            let end = first + tail.len() as u64;
+            let command = Command::ReplayPrefix {
+                id: self.id,
+                attempt: self.number,
+                first,
+                chunks: std::mem::take(&mut tail),
+            };
+            if self.worker.send.send(command).is_err() {
+                return Ok(Dispatch::Interrupted {
+                    engine_restart: false,
+                });
+            }
+            loop {
+                match self.frames.recv().await {
+                    Some(WorkerEvent::ReplayAccepted(through)) if through == end => break,
+                    Some(WorkerEvent::Wait { .. }) => {}
+                    Some(WorkerEvent::EngineRestart) => {
+                        return Ok(Dispatch::Interrupted {
+                            engine_restart: true,
+                        });
+                    }
+                    Some(WorkerEvent::Draining) | None => {
+                        return Ok(Dispatch::Interrupted {
+                            engine_restart: false,
+                        });
+                    }
+                    _ => return Err("worker replay prefix acknowledgement is out of order".into()),
+                }
+            }
+            first = end;
+            bytes = 0;
+        }
         let estimates = if gpu.is_some() && policy.mode == Policy::Auto {
-            match app.store.checkpoint_estimates(attempt.worker.id) {
+            match self.app.store.checkpoint_estimates(self.worker.id) {
                 Ok(estimates) => estimates,
                 Err(error) => {
                     tracing::warn!(%error, "could not load checkpoint estimates");
@@ -420,26 +490,40 @@ impl Attempt {
         } else {
             None
         };
-        attempt
+        if self
             .worker
             .send
             .send(Command::Infer {
-                id,
+                id: self.id,
                 api: policy.api,
-                attempt: number,
-                request,
-                input: journal.input.clone(),
-                batches: journal.batches.clone(),
-                tail: journal.tail.iter().cloned().collect(),
+                attempt: self.number,
+                request: Some(replay.request()),
+                prefix_frames: first,
+                tail,
                 gpu: gpu.as_deref().cloned(),
                 checkpoint_policy: policy.mode,
                 estimates,
                 resume_output_tokens: policy.output_tokens,
             })
-            .ok()?;
-        crate::app::record_spot(app.store.cost_attempt(attempt.worker.id, id, number, true));
-        Some(attempt)
+            .is_err()
+        {
+            return Ok(Dispatch::Interrupted {
+                engine_restart: false,
+            });
+        }
+        crate::app::record_spot(self.app.store.cost_attempt(
+            self.worker.id,
+            self.id,
+            self.number,
+            true,
+        ));
+        Ok(Dispatch::Started)
     }
+}
+
+enum Dispatch {
+    Started,
+    Interrupted { engine_restart: bool },
 }
 
 impl Drop for Attempt {
@@ -515,13 +599,24 @@ fn invalid_engine_request(status: Option<StatusCode>) -> bool {
 async fn run(
     mut demand: Demand,
     id: Uuid,
-    request: Value,
+    mut journal: Journal,
+    output_limit: Option<u64>,
     output: Events,
     ingress: Instant,
     admitted: Instant,
     mut timing: RequestTiming,
 ) {
-    let result = stream(&demand, request, &output, ingress, admitted, &mut timing).await;
+    let result = stream(
+        &demand,
+        &mut journal,
+        output_limit,
+        &output,
+        ingress,
+        admitted,
+        &mut timing,
+    )
+    .await;
+    drop(journal);
     demand.outcome = match &result {
         Ok(outcome) => outcome,
         Err(StreamError::Budget(_)) => "Budget blocked",
@@ -618,7 +713,8 @@ async fn run(
 
 async fn stream(
     demand: &Demand,
-    request: Value,
+    journal: &mut Journal,
+    output_limit: Option<u64>,
     output: &Events,
     ingress: Instant,
     admitted: Instant,
@@ -637,13 +733,15 @@ async fn stream(
     let mut attempt_number = 0;
     let mut local_retry_used = false;
     let mut engine_recovery = false;
-    let mut journal = Journal::new(id, &app.metrics);
     let chat_identity =
         (demand.api == InferenceApi::ChatCompletions).then(|| chat::Identity::new(id));
     let context_window = app.inference_limits().context_window;
-    let output_limit = request["max_output_tokens"].as_u64();
-    let mut request = Some(Arc::new(request));
     loop {
+        let Some(replay) = journal.replay.as_ref() else {
+            return Err(
+                "The worker stopped after this request exceeded gateway replay memory".into(),
+            );
+        };
         app.store
             .record_timeline(id, TimelineEvent::new(TimelineKind::WaitingForWorker));
         let worker_deadline = deadline.max(
@@ -696,17 +794,9 @@ async fn stream(
         if gate.blocked() {
             return Err(StreamError::Budget(gate));
         }
-        let attempt = Attempt::open(
-            app,
-            worker,
-            id,
-            request.clone(),
-            &journal,
-            attempt_number,
-            policy,
-        );
+        let attempt = Attempt::open(app, worker, id, journal.gpu.as_ref(), attempt_number);
         drop(admission);
-        let Some(mut attempt) = attempt else {
+        let Some((mut attempt, gpu)) = attempt else {
             drop(permit);
             app.store.record_timeline(
                 id,
@@ -725,6 +815,17 @@ async fn stream(
             continue;
         };
         deadline = deadline.max(Instant::now() + WORKER_READY_GRACE);
+        let dispatched = tokio::select! {
+            result = attempt.dispatch(replay, gpu, policy) => result?,
+            gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
+            _ = output.closed() => return Ok("Cancelled"),
+            _ = sleep_until(deadline) => return Err(timeout().into()),
+        };
+        if let Dispatch::Interrupted { engine_restart } = dispatched {
+            previous_worker = (!engine_restart).then_some(worker_id);
+            recovery_started.get_or_insert_with(Instant::now);
+            continue;
+        }
         previous_worker = Some(worker_id);
         let dispatch = match last_attempt_worker.replace(worker_id) {
             None => TimelineKind::Dispatched,
@@ -738,7 +839,6 @@ async fn stream(
                 .record_timeline(id, record(TimelineKind::WaitEnded).code("engine_recovery"));
             engine_recovery = false;
         }
-        let mut checkpoint_saved = false;
         loop {
             let event = tokio::select! {
                 event = attempt.frames.recv() => event,
@@ -764,26 +864,25 @@ async fn stream(
                         .chunk
                         .as_ref()
                         .map_or(0, |chunk| chunk.tokens.len());
-                    let mut events = if pending.bytes == 0
-                        && pending.frame.chunk.is_none()
+                    let terminal = pending.frame.chunk.is_none()
                         && pending
                             .frame
                             .events
                             .last()
-                            .is_some_and(|event| terminal_kind(event).is_some())
-                    {
-                        // Terminal frames aren't uploaded or replayed by the worker.
-                        std::mem::take(&mut pending.frame.events)
-                    } else {
-                        pending.frame.events.clone()
-                    };
-                    if !journal.received(ordinal, pending) {
+                            .is_some_and(|event| terminal_kind(event).is_some());
+                    let was_recoverable = journal.replay.is_some();
+                    if !journal.received(ordinal, &pending, terminal) {
                         app.store.record_timeline(
                             id,
                             record(TimelineKind::AttemptFailed).code("frame_out_of_order"),
                         );
-                        return Err("worker checkpoint frame is out of order".into());
+                        return Err("worker stream frame is out of order".into());
                     }
+                    if was_recoverable && journal.replay.is_none() {
+                        app.store
+                            .record_timeline(id, record(TimelineKind::ReplayMemoryExhausted));
+                    }
+                    let mut events = std::mem::take(&mut pending.frame.events);
                     events.retain(|event| {
                         if event["type"] != "inferic.timing" {
                             return true;
@@ -834,28 +933,8 @@ async fn stream(
                     ));
                     continue;
                 }
-                WorkerEvent::InputSaved(object) => {
-                    app.store
-                        .record_timeline(id, record(TimelineKind::InputSaved));
-                    journal.input = Some(object);
-                    request = None;
-                    continue;
-                }
-                WorkerEvent::BatchSaved(batch) => {
-                    if !journal.saved(batch) {
-                        app.metrics.checkpoint_failed();
-                        app.store.record_timeline(
-                            id,
-                            record(TimelineKind::AttemptFailed).code("checkpoint_ack_out_of_order"),
-                        );
-                        return Err("worker checkpoint acknowledgement is out of order".into());
-                    }
-                    if !checkpoint_saved {
-                        app.store
-                            .record_timeline(id, record(TimelineKind::CheckpointSaved));
-                        checkpoint_saved = true;
-                    }
-                    continue;
+                WorkerEvent::ReplayAccepted(_) => {
+                    return Err("unexpected worker replay acknowledgement".into());
                 }
                 WorkerEvent::Failed {
                     message,

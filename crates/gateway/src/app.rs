@@ -24,6 +24,7 @@ pub(crate) struct App {
     pub(crate) benchmark: Mutex<crate::benchmarks::Reservation>,
     pub(crate) metrics: LiveMetrics,
     pub(crate) replay: crate::replay::ReplayHub,
+    pub(crate) replay_budget: Arc<crate::journal::ReplayBudget>,
     pub(crate) encryption_key: [u8; 32],
     pub(crate) origin: String,
     pub(crate) owner: Uuid,
@@ -61,6 +62,7 @@ impl App {
         let limits = settings.effective(worker.and_then(Worker::engine_capacity));
         self.active.resize(limits.active_requests);
         self.admission.resize(limits.total_requests);
+        self.replay_budget.resize(settings.replay_bytes());
     }
 
     pub(crate) fn set_ready(&self, worker: Option<Arc<Worker>>) {

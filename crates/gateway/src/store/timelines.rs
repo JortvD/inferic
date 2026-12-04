@@ -30,6 +30,7 @@ pub(crate) enum TimelineKind {
     InputSaved,
     CheckpointSaved,
     GpuCheckpointSaved,
+    ReplayMemoryExhausted,
     AttemptFailed,
     Recovering,
     WaitStarted,

@@ -28,6 +28,7 @@ export function CapacityForm({ capacity, effective, refresh }: {
         sizing,
         active_requests: Number(values.get("active_requests") ?? capacity.active_requests),
         total_requests: Number(values.get("total_requests") ?? capacity.total_requests),
+        replay_memory_mib: Number(values.get("replay_memory_mib")),
         worker: {
           max_num_seqs: Number(values.get("max_num_seqs") ?? capacity.worker.max_num_seqs),
           max_num_batched_tokens: Number(values.get("max_num_batched_tokens")),
@@ -52,6 +53,9 @@ export function CapacityForm({ capacity, effective, refresh }: {
           {effective.worker_sequence_slots !== null && ` · ${effective.worker_sequence_slots} vLLM slots`}
           {effective.using_fallback && " · Using fallback sizing"}
         </p>
+        <Field label="Replay memory (MiB)" hint="Shared by active and queued requests. Changes take effect when saved.">
+          <Input name="replay_memory_mib" type="number" min={1} defaultValue={capacity.replay_memory_mib} required />
+        </Field>
         {!automatic && (
           <div className={fields}>
             <Field label="Active requests">

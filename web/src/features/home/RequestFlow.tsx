@@ -23,7 +23,7 @@ const stages = [
     status: "Streaming again",
     worker: "Worker B",
     detail:
-      "An available replacement loads the saved request and output. It can reuse a compatible GPU checkpoint or recompute the prefix, then continue streaming from where the request paused.",
+      "The gateway gives a replacement the request and generated tokens from RAM. The replacement can reuse a compatible GPU checkpoint or recompute the prefix, then continue streaming.",
   },
 ] as const;
 

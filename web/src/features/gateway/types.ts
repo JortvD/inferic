@@ -43,6 +43,7 @@ export interface CapacitySettings {
   sizing: "automatic" | "manual";
   active_requests: number;
   total_requests: number;
+  replay_memory_mib: number;
   worker: {
     max_num_seqs: number;
     max_num_batched_tokens: number;

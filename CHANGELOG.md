@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Keep live inference requests and generated tokens in gateway memory, with a configurable 512 MiB default. Resume on a replacement worker without storing request data in Object Storage.
+- Upload GPU checkpoints only for active inference during worker shutdown. Skip idle and completed-session exports, retry only failed deletes, and report GPU checkpoint operations in the dashboard.
+
 ## v0.3.0
 
 - Pin Qwen4-35B-A3B-FP8 and its matching vLLM runtime. New workers download and verify this snapshot during startup, with up to 64 Hugging Face connections across 32 RAM-backed shard jobs.

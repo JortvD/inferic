@@ -122,6 +122,7 @@ async fn main() -> Result<()> {
         demand: AtomicUsize::new(0),
         wake: Notify::new(),
         capacity: Mutex::new(capacity),
+        replay_budget: Arc::new(journal::ReplayBudget::new(capacity.replay_bytes())),
         inference: Mutex::new(inference),
         admission: capacity::Limit::new(effective.total_requests),
         active: capacity::Limit::new(effective.active_requests),

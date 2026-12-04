@@ -1,5 +1,5 @@
 use super::*;
-use inferic_protocol::{CheckpointBatch, CheckpointObject, InferenceApi};
+use inferic_protocol::InferenceApi;
 
 fn chat_request(body: Value) -> Request<Body> {
     Request::post("/v1/chat/completions")
@@ -57,14 +57,6 @@ async fn next_data(stream: &mut axum::body::BodyDataStream) -> String {
     }
 }
 
-fn object(key: &str) -> CheckpointObject {
-    CheckpointObject {
-        key: key.into(),
-        bytes: 64,
-        sha256: "a".repeat(64),
-    }
-}
-
 #[tokio::test]
 async fn chat_stream_recovers_before_tokens_and_after_the_final_tool_frame() {
     let dir = TestDir::new();
@@ -103,8 +95,10 @@ async fn chat_stream_recovers_before_tokens_and_after_the_final_tool_frame() {
         panic!("expected a cold Chat replacement");
     };
     assert!(tail.is_empty());
-    assert_eq!(request["stream_options"]["include_usage"], true);
-    deliver(&second, id, WorkerEvent::InputSaved(object("input"))).await;
+    assert_eq!(
+        prepared_request(&request)["stream_options"]["include_usage"],
+        true
+    );
     frame(&second, id, 0, Some(chunk(vec![1], "{")), vec![
         delta(json!({"role":"assistant","content":""}), Value::Null),
         delta(json!({"tool_calls":[{"index":0,"id":"transient","type":"function","function":{"name":"check","arguments":"{"}}]}), Value::Null),
@@ -113,16 +107,6 @@ async fn chat_stream_recovers_before_tokens_and_after_the_final_tool_frame() {
         receive(&mut commands).await,
         Command::Consumed { end: 1, .. }
     ));
-    deliver(
-        &second,
-        id,
-        WorkerEvent::BatchSaved(CheckpointBatch {
-            first: 0,
-            end: 1,
-            object: object("batch"),
-        }),
-    )
-    .await;
     let role: Value = serde_json::from_str(&next_data(&mut stream).await).unwrap();
     let first_delta: Value = serde_json::from_str(&next_data(&mut stream).await).unwrap();
     assert_eq!(role["choices"][0]["delta"]["role"], "assistant");
@@ -157,21 +141,19 @@ async fn chat_stream_recovers_before_tokens_and_after_the_final_tool_frame() {
     let Command::Infer {
         api: InferenceApi::ChatCompletions,
         attempt: 3,
-        request: None,
-        input: Some(input),
-        batches,
+        request: Some(request),
         tail,
         resume_output_tokens: 2,
         ..
     } = receive(&mut commands).await
     else {
-        panic!("expected a Chat replacement from Object Storage and the uncommitted tail");
+        panic!("expected a Chat replacement from gateway RAM");
     };
-    assert_eq!(input.key, "input");
-    assert_eq!(batches[0].object.key, "batch");
-    assert_eq!(tail.len(), 1);
+    assert!(request.contains("include_usage"));
+    assert_eq!(tail.len(), 2);
+    assert_eq!(tail[0].frame.chunk.as_ref().unwrap().tokens, vec![1]);
     assert_eq!(
-        tail[0]
+        tail[1]
             .frame
             .chunk
             .as_ref()
@@ -221,6 +203,7 @@ async fn chat_json_assembles_tools_across_recovery() {
     else {
         panic!("expected Chat request");
     };
+    let request = prepared_request(&request);
     assert_eq!(request["stream"], true);
     assert_eq!(request["max_tokens"], 64);
     assert_eq!(

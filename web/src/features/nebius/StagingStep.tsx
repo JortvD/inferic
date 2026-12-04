@@ -44,7 +44,7 @@ export function StagingStep({
     <>
       {storageSetupRequired && !busy ? (
         <Notice>
-          Nebius is connected. Set up Object Storage for request checkpoints. GPU workers fetch the model from
+          Nebius is connected. Set up Object Storage for GPU handoff checkpoints. GPU workers fetch the model from
           Hugging Face.
         </Notice>
       ) : (

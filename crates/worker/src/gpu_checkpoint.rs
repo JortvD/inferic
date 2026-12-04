@@ -23,7 +23,6 @@ pub const TRANSFER: &str = r#"{"kv_connector":"InfericOffloadingConnector","kv_c
 
 const DISCOVERY_INTERVAL: Duration = Duration::from_millis(50);
 const UPLOAD_BUDGET: Duration = Duration::from_secs(8);
-const MIN_LAYOUT_GROUPS: u32 = 2;
 
 pub async fn prepare(root: &Path, cache_gib: u64) -> Result<PathBuf> {
     let root = root.join("handoff-kv");
@@ -82,10 +81,10 @@ struct GroupCoverage {
 }
 
 impl GroupCoverage {
-    fn observe(&mut self, groups: &HashSet<u32>, required: u32) {
+    fn observe(&mut self, groups: &HashSet<u32>, required: &HashSet<u32>) {
         let candidate = Self {
-            found: (0..required).filter(|group| groups.contains(group)).count(),
-            required: required as usize,
+            found: required.intersection(groups).count(),
+            required: required.len(),
         };
         if self.required == 0 || candidate.found * self.required > self.found * candidate.required {
             *self = candidate;
@@ -330,7 +329,7 @@ pub async fn export(
     let mut layouts = HashMap::<String, HashSet<u32>>::new();
     let mut discovered = HashSet::new();
     let mut staged_layouts = HashMap::<String, HashSet<u32>>::new();
-    let mut group_counts = HashMap::new();
+    let mut required_groups = HashMap::new();
     let mut pending = VecDeque::new();
     let reads = ReadProgress::default();
     let mut copies = FuturesUnordered::new();
@@ -369,12 +368,12 @@ pub async fn export(
                         let groups = staged_layouts.entry(block.layout.clone()).or_default();
                         // A newly discovered cache group should not wait behind bulk attention.
                         if groups.insert(block.group) {
-                            if !group_counts.contains_key(&block.layout)
-                                && let Some(required) = layout_group_count(&blocks, &block.layout).await
+                            if !required_groups.contains_key(&block.layout)
+                                && let Some(required) = layout_groups(&blocks, &block.layout).await
                             {
-                                group_counts.insert(block.layout.clone(), required);
+                                required_groups.insert(block.layout.clone(), required);
                             }
-                            if let Some(&required) = group_counts.get(&block.layout) {
+                            if let Some(required) = required_groups.get(&block.layout) {
                                 progress.staged_groups.observe(groups, required);
                             }
                             pending.push_front(block);
@@ -388,7 +387,7 @@ pub async fn export(
                 let result = result.context("GPU cache block upload timed out").and_then(|result| result);
                 match result {
                     Ok((layout, group, file)) => {
-                        let required = group_counts.get(&layout).copied();
+                        let required = required_groups.get(&layout);
                         let groups = layouts.entry(layout).or_default();
                         groups.insert(group);
                         if let Some(required) = required {
@@ -418,15 +417,15 @@ pub async fn export(
     reads.sample(&mut progress);
     let mut complete_layouts = HashSet::new();
     for (layout, groups) in &staged_layouts {
-        let required = match group_counts.get(layout) {
-            Some(&required) => Some(required),
-            None => layout_group_count(&blocks, layout).await,
+        let required = match required_groups.get(layout) {
+            Some(required) => Some(required.clone()),
+            None => layout_groups(&blocks, layout).await,
         };
         if let Some(required) = required {
-            progress.staged_groups.observe(groups, required);
+            progress.staged_groups.observe(groups, &required);
             if let Some(uploaded) = layouts.get(layout) {
-                progress.uploaded_groups.observe(uploaded, required);
-                if (0..required).all(|group| uploaded.contains(&group)) {
+                progress.uploaded_groups.observe(uploaded, &required);
+                if required.is_subset(uploaded) {
                     complete_layouts.insert(layout.clone());
                 }
             }
@@ -640,13 +639,25 @@ fn cache_layout(path: &str) -> Option<&str> {
     Some(layout)
 }
 
-pub(super) async fn layout_group_count(blocks: &Path, layout: &str) -> Option<u32> {
-    let config = fs::read(blocks.join(layout).join("config.json"))
-        .await
-        .ok()?;
+pub(super) async fn layout_groups(blocks: &Path, layout: &str) -> Option<HashSet<u32>> {
+    let layout = blocks.join(layout);
+    let config = fs::read(layout.join("config.json")).await.ok()?;
     let config: serde_json::Value = serde_json::from_slice(&config).ok()?;
-    let groups = u32::try_from(config["kv_cache_groups"].as_array()?.len()).ok()?;
-    (groups >= MIN_LAYOUT_GROUPS).then_some(groups)
+    let count = u32::try_from(config["kv_cache_groups"].as_array()?.len()).ok()?;
+    if count == 0 {
+        return None;
+    }
+    // vLLM excludes scratch groups from offloading, so the remaining IDs can be sparse.
+    match fs::read(layout.join("inferic-groups.json")).await {
+        Ok(bytes) => {
+            let groups: HashSet<u32> = serde_json::from_slice(&bytes).ok()?;
+            (groups.len() == count as usize).then_some(groups)
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound && count >= 2 => {
+            Some((0..count).collect())
+        }
+        Err(_) => None,
+    }
 }
 
 fn prune(root: &Path, target: u64, retained: &HashSet<String>) -> Result<()> {
@@ -706,13 +717,14 @@ mod tests {
     #[test]
     fn hybrid_group_progress_accounts_for_every_expected_group() {
         let mut coverage = GroupCoverage::default();
-        coverage.observe(&HashSet::from([0, 1, 2, 9]), 4);
+        let required = HashSet::from([0, 1, 2, 3]);
+        coverage.observe(&HashSet::from([0, 1, 2, 9]), &required);
         assert_eq!(
             (coverage.transfer().files, coverage.transfer().total_files),
             (3, 4)
         );
         assert!(!coverage.complete());
-        coverage.observe(&HashSet::from([0, 1, 2, 3]), 4);
+        coverage.observe(&HashSet::from([0, 1, 2, 3]), &required);
         assert!(coverage.complete());
     }
 

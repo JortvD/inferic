@@ -384,11 +384,11 @@ struct SnapshotUpload {
 impl SnapshotUpload {
     async fn finish(mut self, blocks: &Path) -> Option<SessionSnapshot> {
         for (layout, files) in self.files {
-            let Some(required) = gpu_checkpoint::layout_group_count(blocks, &layout).await else {
+            let Some(required) = gpu_checkpoint::layout_groups(blocks, &layout).await else {
                 continue;
             };
             let groups: HashSet<_> = files.iter().map(|(group, _)| *group).collect();
-            if (0..required).all(|group| groups.contains(&group)) {
+            if required.is_subset(&groups) {
                 self.snapshot
                     .gpu
                     .files
@@ -430,7 +430,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let upload = |count| SnapshotUpload {
+        let upload = |groups: &[u32]| SnapshotUpload {
             snapshot: SessionSnapshot {
                 id: Uuid::new_v4(),
                 session: String::new(),
@@ -444,7 +444,9 @@ mod tests {
             paths: VecDeque::new(),
             files: HashMap::from([(
                 "layout".to_owned(),
-                (0..count)
+                groups
+                    .iter()
+                    .copied()
                     .map(|group| {
                         (
                             group,
@@ -461,8 +463,22 @@ mod tests {
                     .collect(),
             )]),
         };
-        assert!(upload(3).finish(&root).await.is_none());
-        assert_eq!(upload(4).finish(&root).await.unwrap().gpu.files.len(), 4);
+        assert!(upload(&[0, 1, 2]).finish(&root).await.is_none());
+        assert_eq!(
+            upload(&[0, 1, 2, 3])
+                .finish(&root)
+                .await
+                .unwrap()
+                .gpu
+                .files
+                .len(),
+            4
+        );
+        fs::write(root.join("layout/inferic-groups.json"), "[0,2,4,6]")
+            .await
+            .unwrap();
+        assert!(upload(&[0, 1, 2, 3]).finish(&root).await.is_none());
+        assert!(upload(&[0, 2, 4, 6]).finish(&root).await.is_some());
         fs::remove_dir_all(root).await.unwrap();
     }
 }

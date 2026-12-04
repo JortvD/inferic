@@ -1,5 +1,6 @@
 """Use vLLM's hybrid cache transfers for active handoffs and completed sessions."""
 
+import json
 from collections import OrderedDict, deque
 from copy import copy
 from dataclasses import replace
@@ -54,6 +55,15 @@ class InfericOffloadingConnector(OffloadingConnector):
         self.boundaries = {}
         self.snapshots = deque()
         self.snapshot_in_progress = False
+        if self.connector_scheduler is not None:
+            scheduler = self.scheduler
+            mapper = scheduler.manager.secondary_tiers[0].file_mapper
+            groups_path = Path(mapper.get_config_file_path()).with_name("inferic-groups.json")
+            pending = groups_path.with_suffix(".partial")
+            pending.write_text(json.dumps([
+                group.group_idx for group in scheduler.config.kv_group_configs
+            ]))
+            pending.replace(groups_path)
 
     @staticmethod
     def _session(request):

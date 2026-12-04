@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## v0.4.0
+
 - Let vLLM resolve the Qwen4 context from available KV cache, up to 1,048,576 tokens. Advertise the ready worker’s limit and keep the existing Codex context and compaction defaults.
 - Add an optional tax percentage for cloud cost estimates and GPU spending limits. Historical estimates use the current rate, and placement continues to use before-tax quotes.
 - Show request intake, capacity waits, worker startup, inference, and recovery in a selectable timeline grouped by attempt. Include first model token and first client output, with a keyboard-accessible chronological list.

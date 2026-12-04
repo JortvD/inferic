@@ -437,7 +437,9 @@ impl TimelineStages {
                 }
                 self.stages
                     .push(stage(Lane::Inference, "First model token"));
-                self.start("generation", stage(Lane::Inference, "Generation"));
+                let mut generation = stage(Lane::Inference, "Generation");
+                generation.id.push_str("-generation");
+                self.start("generation", generation);
             }
             Kind::GenerationEnded => {
                 if let Some(mut generation) = self.end(number, "generation", at, "ended") {

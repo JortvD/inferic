@@ -558,6 +558,11 @@ mod tests {
         let timeline =
             serde_json::to_value(store.request_timeline(request, None).unwrap().unwrap()).unwrap();
         let stages = timeline["stages"].as_array().unwrap();
+        let stage_ids: std::collections::HashSet<_> = stages
+            .iter()
+            .map(|stage| stage["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(stage_ids.len(), stages.len());
         let stage = |label| stages.iter().find(|stage| stage["label"] == label).unwrap();
         assert_eq!(stage("Wait for worker capacity")["duration_ms"], 60.0);
         assert_eq!(stage("Transfer request to worker")["duration_ms"], 5.0);

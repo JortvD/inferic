@@ -24,7 +24,7 @@ pub async fn completions(State(app): State<Shared>, body: Request) -> Response {
 }
 
 pub(crate) struct Options {
-    stream: bool,
+    pub(crate) stream: bool,
     include_usage: bool,
 }
 

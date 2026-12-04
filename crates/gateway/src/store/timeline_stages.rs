@@ -469,6 +469,10 @@ impl TimelineStages {
                     delivery.metrics = event.metrics;
                     self.stages.push(delivery);
                 }
+                if event.code.as_deref() == Some("json_response") {
+                    self.stages
+                        .push(stage(Lane::Gateway, "First client output"));
+                }
                 if let Some(number) = number {
                     self.attempts
                         .entry(number)

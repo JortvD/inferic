@@ -39,7 +39,10 @@ use uuid::Uuid;
 enum Events {
     Legacy(mpsc::Sender<Result<Event, Infallible>>),
     Replay(Replay),
-    Chat(mpsc::Sender<Value>),
+    Api {
+        sender: mpsc::Sender<Value>,
+        streaming: bool,
+    },
 }
 
 impl Events {
@@ -47,7 +50,25 @@ impl Events {
         match self {
             Self::Legacy(sender) => sender.closed().await,
             Self::Replay(replay) => replay.closed().await,
-            Self::Chat(sender) => sender.closed().await,
+            Self::Api { sender, .. } => sender.closed().await,
+        }
+    }
+
+    fn streams_output(&self) -> bool {
+        !matches!(
+            self,
+            Self::Api {
+                streaming: false,
+                ..
+            }
+        )
+    }
+
+    fn delivery(&self, event: TimelineEvent) -> TimelineEvent {
+        if self.streams_output() {
+            event
+        } else {
+            event.code("json_response")
         }
     }
 }
@@ -213,10 +234,22 @@ fn admit(
     };
     let (output, reply) = if let Some(options) = chat {
         let (sender, receiver) = mpsc::channel(64);
-        (Events::Chat(sender), Admitted::Chat(receiver, options))
+        (
+            Events::Api {
+                sender,
+                streaming: options.stream,
+            },
+            Admitted::Chat(receiver, options),
+        )
     } else if let Some(stream) = messages_stream {
         let (sender, receiver) = mpsc::channel(64);
-        (Events::Chat(sender), Admitted::Messages(receiver, stream))
+        (
+            Events::Api {
+                sender,
+                streaming: stream,
+            },
+            Admitted::Messages(receiver, stream),
+        )
     } else if resumable {
         let (replay, stream) = app.replay.create(id, key_id.clone()).ok_or_else(|| {
             api_error(
@@ -712,7 +745,7 @@ async fn run(
             demand.app.store.record_timeline_at(
                 id,
                 queued,
-                TimelineEvent::new(TimelineKind::Delivered),
+                output.delivery(TimelineEvent::new(TimelineKind::Delivered)),
             );
         }
     }
@@ -1110,7 +1143,10 @@ async fn stream(
                 };
                 let useful_output =
                     useful(event) || chat::useful(event) || anthropic::useful(event);
-                if !sent_client_output && (useful_output || visible_model_delta(event)) {
+                if output.streams_output()
+                    && !sent_client_output
+                    && (useful_output || visible_model_delta(event))
+                {
                     app.store.record_timeline_at(
                         id,
                         queued,
@@ -1144,11 +1180,11 @@ async fn stream(
                     app.store.record_timeline_at(
                         id,
                         queued,
-                        record(TimelineKind::Delivered).metrics(StageMetrics {
+                        output.delivery(record(TimelineKind::Delivered).metrics(StageMetrics {
                             prompt_tokens: timing.prompt_tokens,
                             cached_tokens: timing.cached_tokens,
                             ..Default::default()
-                        }),
+                        })),
                     );
                     if let Some(begin) = recovery_started.take() {
                         app.store
@@ -1239,7 +1275,7 @@ async fn send(output: &Events, event: &Value) -> Option<Instant> {
             Some(queued)
         }
         Events::Replay(replay) => replay.publish(kind, event.to_string()),
-        Events::Chat(sender) => {
+        Events::Api { sender, .. } => {
             let permit = sender.reserve().await.ok()?;
             let queued = Instant::now();
             permit.send(event.clone());

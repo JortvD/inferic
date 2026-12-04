@@ -218,6 +218,15 @@ async fn chat_json_assembles_tools_across_recovery() {
         receive(&mut commands).await,
         Command::Consumed { end: 1, .. }
     ));
+    let timeline =
+        serde_json::to_value(app.store.request_timeline(id, None).unwrap().unwrap()).unwrap();
+    assert!(
+        !timeline["stages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|stage| stage["label"] == "First client output")
+    );
     first.disconnect();
     let (second, mut commands) = worker(&app);
     let Command::Infer {
@@ -258,6 +267,14 @@ async fn chat_json_assembles_tools_across_recovery() {
         json!({"name":"check","arguments":"{\"value\":true}"})
     );
     assert_eq!(body["usage"]["total_tokens"], 15);
+    let timeline =
+        serde_json::to_value(app.store.request_timeline(id, None).unwrap().unwrap()).unwrap();
+    let stages = timeline["stages"].as_array().unwrap();
+    let stage = |label| stages.iter().find(|stage| stage["label"] == label).unwrap();
+    assert_eq!(
+        stage("First client output")["start_ms"],
+        stage("Deliver terminal response")["end_ms"]
+    );
 }
 
 #[test]

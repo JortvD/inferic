@@ -6,6 +6,7 @@
 - Add an optional tax percentage for cloud cost estimates and GPU spending limits. Historical estimates use the current rate, and placement continues to use before-tax quotes.
 - Show request intake, capacity waits, worker startup, inference, and recovery in a selectable timeline grouped by attempt. Include first model token and first client output, with a keyboard-accessible chronological list.
 - Keep request body reading and admission in chronological order, including for previously recorded requests. Let the first model token and generation stages be selected independently.
+- Mark the first client output for JSON replies when the completed response is ready to send.
 
 - Keep live inference requests and generated tokens in gateway memory, with a configurable 512 MiB default. Resume on a replacement worker without storing request data in Object Storage.
 - Upload GPU checkpoints only for active inference during worker shutdown. Skip idle and completed-session exports, retry only failed deletes, and report GPU checkpoint operations in the dashboard.

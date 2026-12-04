@@ -3,6 +3,8 @@ use std::collections::VecDeque;
 pub const PLANNED_DRAIN_HEADER: &str = "inferic-worker-planned-drain";
 pub const SESSION_HEADER: &str = "inferic-worker-session";
 pub const ACTIVE_GRACE_SECS: u64 = 30;
+// Cold Qwen4 startup includes VM boot, weight transfer and graph capture.
+pub const WORKER_STARTUP_TIMEOUT_SECS: u64 = 18 * 60;
 
 const MAX_REPLAY_BYTES: usize = 96 * 1024 * 1024;
 const MAX_REPLAY_MESSAGES: usize = 4096;

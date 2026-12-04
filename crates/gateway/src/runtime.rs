@@ -12,6 +12,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use futures::{StreamExt, stream};
 use inferic_artifacts as artifacts;
 use inferic_installer as installer;
+pub(crate) use inferic_protocol::control::WORKER_STARTUP_TIMEOUT_SECS;
 use inferic_protocol::{HandoffSettings, PhaseStatus, StageStep, WorkerMode, WorkerPhase};
 use inferic_provider::{ComputeProject, InstanceRequest, Launch, Offer, Status};
 use serde_json::json;
@@ -29,9 +30,6 @@ const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(60);
 pub(crate) const ALLOCATION_TIMEOUT_SETTING: &str = "allocation_timeout_secs";
 pub(crate) const HANDOFF_SETTING: &str = "worker_handoff";
 pub(crate) const DEFAULT_ALLOCATION_TIMEOUT_SECS: u64 = 120;
-// Cold Qwen4 startup includes VM boot, the Hugging Face transfer,
-// and compilation after the last shard has been verified.
-pub(crate) const WORKER_STARTUP_TIMEOUT_SECS: u64 = 18 * 60;
 
 pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(

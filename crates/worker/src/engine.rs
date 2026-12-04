@@ -18,6 +18,7 @@ use anyhow::{Context, Result, ensure};
 use futures::{StreamExt, TryStreamExt, stream};
 use inferic_artifacts::{Artifact, IMAGE_DOWNLOAD_BYTES, Manifest, RUNTIME_PATH};
 use inferic_protocol::Report;
+use inferic_protocol::control::WORKER_STARTUP_TIMEOUT_SECS;
 use profile::{EngineProfile, Graphs, Speculation};
 use reqwest::Client;
 use serde_json::{Value, json};
@@ -188,8 +189,11 @@ async fn restore_model(
     let total = files.iter().map(|file| file.bytes).sum();
     let target = if in_ram { "RAM tmpfs" } else { "the boot disk" };
     let detail = format!(
-        "Hugging Face → {target} · up to {} file jobs, {} active connections and {} ranges per file.",
-        hub.files, hub.connection_limit, hub.ranges_per_file,
+        "Hugging Face → {target} · up to {} file jobs, {} active connections and {} ranges per file. {}s per range attempt.",
+        hub.files,
+        hub.connection_limit,
+        hub.ranges_per_file,
+        hub::RANGE_DEADLINE.as_secs(),
     );
     let phase = Phase::start(
         reports,
@@ -1052,6 +1056,7 @@ async fn start_engine(
         "VLLM_RUST_FRONTEND_PATH={}",
         runtime_image::RUST_FRONTEND_MOUNT
     );
+    let engine_ready_timeout = format!("VLLM_ENGINE_READY_TIMEOUT_S={WORKER_STARTUP_TIMEOUT_SECS}");
     let mut args = vec![
         "run",
         "--pull=never",
@@ -1067,6 +1072,8 @@ async fn start_engine(
         "VLLM_USE_RUST_FRONTEND=1",
         "-e",
         &frontend,
+        "-e",
+        &engine_ready_timeout,
         "-e",
         "HF_HUB_OFFLINE=1",
         "-e",

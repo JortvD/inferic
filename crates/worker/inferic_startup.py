@@ -1,6 +1,7 @@
 """Structured timings around the pinned vLLM startup phases."""
 
 import json
+import os
 import time
 from contextlib import contextmanager
 from functools import wraps
@@ -51,8 +52,8 @@ def wait_for_weights():
     if marker.is_file():
         return
     with phase("wait_weights"):
-        # The gateway separately bounds the full worker startup at twelve minutes.
-        deadline = time.monotonic() + 600
+        # Use the same budget as vLLM's frontend-to-engine readiness handshake.
+        deadline = time.monotonic() + int(os.environ.get("VLLM_ENGINE_READY_TIMEOUT_S", "600"))
         while not marker.is_file():
             if time.monotonic() >= deadline:
                 raise TimeoutError("Inferic timed out waiting for verified model weights")

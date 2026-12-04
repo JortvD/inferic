@@ -15,6 +15,7 @@ use tokio::{
 
 const RANGE_BYTES: u64 = 32 * 1024 * 1024;
 const BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const RANGE_DEADLINE: Duration = Duration::from_secs(60);
 
 pub struct Hub {
     client: Client,
@@ -145,6 +146,8 @@ impl Hub {
                 let mut response = self
                     .client
                     .get(url.clone())
+                    // Bound transfers that keep sending too slowly to hit the read timeout.
+                    .timeout(RANGE_DEADLINE)
                     .header(header::RANGE, format!("bytes={offset}-{end}"))
                     .send()
                     .await

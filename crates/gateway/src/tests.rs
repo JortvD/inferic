@@ -1808,7 +1808,10 @@ async fn cold_stream_has_heartbeats_until_the_worker_startup_deadline() {
     tokio::time::advance(Duration::from_secs(601)).await;
     let heartbeat = body.next().await.unwrap().unwrap();
     assert!(String::from_utf8_lossy(&heartbeat).contains(": inferic"));
-    tokio::time::advance(Duration::from_secs(crate::runtime::WORKER_STARTUP_TIMEOUT_SECS)).await;
+    tokio::time::advance(Duration::from_secs(
+        crate::runtime::WORKER_STARTUP_TIMEOUT_SECS,
+    ))
+    .await;
     let mut terminal = None;
     while let Some(frame) = body.next().await {
         if let Some(event) = sse_data(&frame.unwrap()).into_iter().next() {

@@ -1,0 +1,1216 @@
+--- a/src/chat/src/event.rs
++++ b/src/chat/src/event.rs
+@@ -187,6 +187,8 @@
+ /// Streamed chat event emitted by [`crate::ChatEventStream`].
+ #[derive(Debug, Clone, PartialEq)]
+ pub enum ChatEvent {
++    /// Internal worker checkpoint marker after the associated parsed deltas.
++    InfericCheckpoint(vllm_text::output::InfericCapture),
+     /// The request was accepted, streaming has started, and prompt metadata is
+     /// ready.
+     Start {
+--- a/src/chat/src/lib.rs
++++ b/src/chat/src/lib.rs
+@@ -551,6 +551,30 @@
+         Ok(streams.pop().expect("one event stream per sample"))
+     }
+
++    /// Generate one assistant response with Inferic's internal token checkpoints.
++    pub async fn chat_checkpointed(
++        &self,
++        request: ChatRequest,
++        prefix: Vec<vllm_text::output::InfericChunk>,
++    ) -> Result<ChatEventStream> {
++        let render_start = Instant::now();
++        let PreparedChatRequest {
++            text_request, mut output_processors, prompt_text,
++        } = self.processor.prepare(
++            request, NonZeroU32::MIN, self.text.request_processor(),
++        ).await?;
++        METRICS.renderer.observe_request_render_duration(
++            self.served_model_name(), RenderRequestType::Chat, render_start.elapsed(),
++        );
++        let request_id = text_request.request_id.clone();
++        let prepared = self.text.request_processor().prepare(text_request)?;
++        let sampling = prepared.effective_sampling();
++        let decoded = self.text.generate_checkpointed(prepared, prefix).await?;
++        let structured = output_processors.pop().expect("one processor per sample")
++            .process(decoded.map_err(Error::from).boxed())?;
++        Ok(ChatEventStream::new(request_id, sampling, structured).with_prompt_text(prompt_text))
++    }
++
+     /// Render and tokenize one chat request once, submit it as `n` parallel
+     /// samples, and return one event stream per sample, in index order.
+     pub async fn chat_n(
+--- a/src/chat/src/output/default/unified.rs
++++ b/src/chat/src/output/default/unified.rs
+@@ -267,6 +267,7 @@
+                         timestamp,
+                         token_ids,
+                         logprobs,
++                        inferic_capture,
+                         ..
+                     },
+                 finished,
+@@ -282,11 +283,16 @@
+                     })
+                     .await;
+                 }
+-                if let Some(finished) = finished {
++                if finished.is_some() {
+                     for next in state.finish()? {
+                         next.record_first_content_token(timestamp, &mut first_content_token_ts);
+                         y.yield_ok(next).await;
+                     }
++                }
++                if let Some(capture) = inferic_capture {
++                    y.yield_ok(AssistantEvent::InfericCheckpoint(capture)).await;
++                }
++                if let Some(finished) = finished {
+                     y.yield_ok(AssistantEvent::Done {
+                         usage: ChatTokenUsage {
+                             engine: finished.usage,
+--- a/src/chat/src/output/mod.rs
++++ b/src/chat/src/output/mod.rs
+@@ -30,6 +30,7 @@
+ /// them to build public chat events.
+ #[derive(Debug, Clone, PartialEq)]
+ pub(crate) enum AssistantEvent {
++    InfericCheckpoint(vllm_text::output::InfericCapture),
+     Start {
+         prompt_token_ids: Arc<[u32]>,
+         prompt_cache_usage: PromptCacheUsage,
+--- a/src/chat/src/output/structured.rs
++++ b/src/chat/src/output/structured.rs
+@@ -280,6 +280,9 @@
+                 for next in state.process_text_delta(kind, delta, token_count)? {
+                     y.yield_ok(next).await;
+                 }
++            }
++            AssistantEvent::InfericCheckpoint(capture) => {
++                y.yield_ok(ChatEvent::InfericCheckpoint(capture)).await;
+             }
+             AssistantEvent::LogprobsDelta {
+                 logprobs,
+--- a/src/chat/src/stream.rs
++++ b/src/chat/src/stream.rs
+@@ -165,7 +165,8 @@
+                 ChatEvent::BlockStart { .. }
+                 | ChatEvent::BlockDelta { .. }
+                 | ChatEvent::ToolCallStart { .. }
+-                | ChatEvent::ToolCallArgumentsDelta { .. } => {}
++                | ChatEvent::ToolCallArgumentsDelta { .. }
++                | ChatEvent::InfericCheckpoint(_) => {}
+             }
+         }
+
+--- a/src/engine-core-client/src/protocol/request.rs
++++ b/src/engine-core-client/src/protocol/request.rs
+@@ -141,6 +141,8 @@
+     /// keys the engine would add (LoRA, multimodal, cache salt).
+     #[serde(default)]
+     pub block_hashes: Option<Vec<BlockHash>>,
++    #[serde(default)]
++    pub inferic_output_token_ids: Option<Vec<u32>>,
+ }
+
+ /// A prefix-cache block hash, carried as msgpack bin like Python `bytes`.
+@@ -267,7 +269,7 @@
+             other => panic!("expected array, got {other:?}"),
+         };
+
+-        assert_eq!(array.len(), 23);
++        assert_eq!(array.len(), 24);
+         assert_eq!(array[0], Value::from("req-1"));
+         assert_eq!(array[2], Value::Nil);
+         assert_eq!(array[4], Value::Nil);
+@@ -277,6 +279,7 @@
+         assert!(matches!(&array[21], Value::Map(_)));
+         // `block_hashes`, filled in by the client.
+         assert_eq!(array[22], Value::Nil);
++        assert_eq!(array[23], Value::Nil);
+     }
+
+     #[test]
+--- a/src/llm/src/lib.rs
++++ b/src/llm/src/lib.rs
+@@ -127,6 +127,20 @@
+         request: GenerateRequest,
+         n: NonZeroU32,
+     ) -> Result<Vec<BoxGenerateOutputStream>>;
++
++    /// Continue with a verified assistant token prefix.
++    async fn generate_checkpointed(
++        &self,
++        request: GenerateRequest,
++        tokens: Vec<u32>,
++    ) -> Result<BoxGenerateOutputStream> {
++        if tokens.is_empty() {
++            return self.generate(request).await;
++        }
++        Err(Error::RemoteInvalidRequest {
++            message: "This engine transport does not support Inferic checkpoints".into(),
++        })
++    }
+
+     /// Abort in-flight requests by their external (user-supplied) request ids.
+     /// An empty slice aborts every in-flight request.
+@@ -305,8 +319,17 @@
+     /// <https://github.com/vllm-project/vllm/blob/913fccd11847f5b4d4769e3a69c8925f955bc29e/vllm/v1/engine/parallel_sampling.py#L56-L96>
+     pub async fn generate_n(
+         &self,
++        req: GenerateRequest,
++        n: NonZeroU32,
++    ) -> Result<Vec<GenerateOutputStream>> {
++        self.generate_with_prefix(req, n, None).await
++    }
++
++    async fn generate_with_prefix(
++        &self,
+         mut req: GenerateRequest,
+         n: NonZeroU32,
++        prefix: Option<Vec<u32>>,
+     ) -> Result<Vec<GenerateOutputStream>> {
+         self.check_prompt_logprobs_supported(&req.sampling_params)?;
+         self.check_mm_embeds_fit(req.mm_features.as_ref())?;
+@@ -323,7 +346,8 @@
+         let prepared = req.prepare(self.randomize_request_id)?;
+         let remote_prefill_cached_tokens = prepared.remote_prefill_cached_tokens();
+         let prompt_token_ids = prepared.prompt_token_ids;
+-        let engine_request = prepared.engine_request;
++        let mut engine_request = prepared.engine_request;
++        engine_request.inferic_output_token_ids = prefix;
+         // An unsubmitted sample's guard drops with the error, freeing its slot.
+         let mut admissions =
+             (self.admission).admit(n.get(), prompt_token_ids.len() as u64)?.into_iter();
+@@ -471,6 +495,17 @@
+         Ok(streams.into_iter().map(|stream| stream.boxed()).collect())
+     }
+
++    async fn generate_checkpointed(
++        &self,
++        request: GenerateRequest,
++        tokens: Vec<u32>,
++    ) -> Result<BoxGenerateOutputStream> {
++        let mut streams = self
++            .generate_with_prefix(request, NonZeroU32::MIN, (!tokens.is_empty()).then_some(tokens))
++            .await?;
++        Ok(streams.pop().expect("checkpointed generation uses one sample").boxed())
++    }
++
+     async fn abort(&self, external_ids: &[String]) -> Result<()> {
+         EngineCoreLlm::abort(self, external_ids).await
+     }
+--- a/src/llm/src/output.rs
++++ b/src/llm/src/output.rs
+@@ -178,7 +178,7 @@
+ ///
+ /// Original Python output reference:
+ /// <https://github.com/vllm-project/vllm/blob/bc2c0c86efb28e77677a3cfb8687e976914a313a/vllm/outputs.py#L85-L143>
+-#[derive(Debug, Clone, PartialEq)]
++#[derive(Debug, Clone, Default, PartialEq)]
+ pub struct GenerateOutput {
+     /// Unique ID of the request that produced this output.
+     pub request_id: String,
+--- a/src/llm/src/request.rs
++++ b/src/llm/src/request.rs
+@@ -132,6 +132,7 @@
+                 // Computed by the engine-core client, which knows the engine's
+                 // prefix hash config.
+                 block_hashes: None,
++                inferic_output_token_ids: None,
+             },
+         })
+     }
+--- a/src/server/src/grpc/inference.rs
++++ b/src/server/src/grpc/inference.rs
+@@ -454,6 +454,7 @@
+         let delta = |token_id: u32, finished: Option<Finished>| DecodedTextEvent::TextDelta {
+             decoded: DecodedText::default(),
+             sampled: SampledDelta {
++                inferic_capture: None,
+                 timestamp: 0.0,
+                 token_ids: vec![token_id],
+                 logprobs: None,
+--- a/src/server/src/routes/anthropic/stream.rs
++++ b/src/server/src/routes/anthropic/stream.rs
+@@ -25,8 +25,9 @@
+     request_id: String,
+     model: String,
+     options: ApiServerOptions,
++    replay_count: usize,
+ ) -> impl Stream<Item = Result<Event, Infallible>> {
+-    stream_events(stream, request_id, model, options).map(|event| {
++    stream_events(stream, request_id, model, options, replay_count).map(|event| {
+         Ok(match event {
+             Ok(event) => event.into_sse(),
+             Err(error) => {
+@@ -42,6 +43,7 @@
+     request_id: String,
+     model: String,
+     options: ApiServerOptions,
++    mut replay_count: usize,
+     mut y: TryYielder<MessageStreamEvent, ApiError>,
+ ) -> Result<(), ApiError> {
+     // Chat tool indexes and text/thinking indexes are separate. The Anthropic
+@@ -51,8 +53,22 @@
+         .log_outputs
+         .logs_deltas()
+         .then(|| StreamDeltaLog::new(options.log_outputs));
++    macro_rules! emit {
++        ($event:expr) => {
++            if replay_count == 0 {
++                y.yield_ok($event).await;
++            }
++        }
++    }
+     while let Some(event) = stream.next().await {
+         match event.map_err(|error| chat_request_error("Messages stream failed", error))? {
++            ChatEvent::InfericCheckpoint(capture) => {
++                if capture.replay {
++                    replay_count -= 1;
++                } else {
++                    emit!(MessageStreamEvent::InfericCheckpoint { capture });
++                }
++            }
+             ChatEvent::Start {
+                 prompt_token_ids,
+                 prompt_cache_usage,
+@@ -66,7 +82,7 @@
+                     },
+                     options.enable_prompt_tokens_details,
+                 );
+-                y.yield_ok(MessageStreamEvent::MessageStart {
++                emit!(MessageStreamEvent::MessageStart {
+                     message: Box::new(MessagesResponse {
+                         id: request_id.clone(),
+                         role: "assistant",
+@@ -80,8 +96,7 @@
+                         kv_transfer_params: None,
+                         ec_transfer_params: None,
+                     }),
+-                })
+-                .await;
++                });
+             }
+             ChatEvent::BlockStart { kind, .. } => {
+                 let content_block = match kind {
+@@ -96,11 +111,10 @@
+                         return Err(server_error!("Unexpected Messages tool block"));
+                     }
+                 };
+-                y.yield_ok(MessageStreamEvent::ContentBlockStart {
++                emit!(MessageStreamEvent::ContentBlockStart {
+                     index: block_index,
+                     content_block,
+-                })
+-                .await;
++                });
+             }
+             ChatEvent::BlockDelta { kind, delta, .. } => {
+                 if let Some(delta_log) = delta_log.as_mut()
+@@ -117,24 +131,22 @@
+                         return Err(server_error!("Unexpected Messages tool delta"));
+                     }
+                 };
+-                y.yield_ok(MessageStreamEvent::ContentBlockDelta {
++                emit!(MessageStreamEvent::ContentBlockDelta {
+                     index: block_index,
+                     delta,
+-                })
+-                .await;
++                });
+             }
+             ChatEvent::BlockEnd { block, .. } => {
+                 if block.kind() == AssistantBlockKind::Reasoning {
+                     let delta = ContentDelta::SignatureDelta {
+                         signature: thinking_signature(),
+                     };
+-                    y.yield_ok(MessageStreamEvent::ContentBlockDelta {
++                    emit!(MessageStreamEvent::ContentBlockDelta {
+                         index: block_index,
+                         delta,
+-                    })
+-                    .await;
+-                }
+-                y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
++                    });
++                }
++                emit!(MessageStreamEvent::ContentBlockStop { index: block_index });
+                 block_index += 1;
+             }
+             ChatEvent::ToolCallStart { id, name, .. } => {
+@@ -143,11 +155,10 @@
+                     name,
+                     input: Default::default(),
+                 };
+-                y.yield_ok(MessageStreamEvent::ContentBlockStart {
++                emit!(MessageStreamEvent::ContentBlockStart {
+                     index: block_index,
+                     content_block,
+-                })
+-                .await;
++                });
+             }
+             ChatEvent::ToolCallArgumentsDelta { delta, .. } => {
+                 if let Some(delta_log) = delta_log.as_mut() {
+@@ -156,14 +167,13 @@
+                 let delta = ContentDelta::InputJsonDelta {
+                     partial_json: delta,
+                 };
+-                y.yield_ok(MessageStreamEvent::ContentBlockDelta {
++                emit!(MessageStreamEvent::ContentBlockDelta {
+                     index: block_index,
+                     delta,
+-                })
+-                .await;
++                });
+             }
+             ChatEvent::ToolCallEnd { .. } => {
+-                y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
++                emit!(MessageStreamEvent::ContentBlockStop { index: block_index });
+                 block_index += 1;
+             }
+             ChatEvent::LogprobsDelta { token_ids, .. } => {
+@@ -197,15 +207,14 @@
+                     let content_block = OutputContentBlock::Text {
+                         text: String::new(),
+                     };
+-                    y.yield_ok(MessageStreamEvent::ContentBlockStart {
++                    emit!(MessageStreamEvent::ContentBlockStart {
+                         index: block_index,
+                         content_block,
+-                    })
+-                    .await;
+-                    y.yield_ok(MessageStreamEvent::ContentBlockStop { index: block_index }).await;
+-                }
+-                y.yield_ok(MessageStreamEvent::MessageDelta { delta, usage }).await;
+-                y.yield_ok(MessageStreamEvent::MessageStop).await;
++                    });
++                    emit!(MessageStreamEvent::ContentBlockStop { index: block_index });
++                }
++                emit!(MessageStreamEvent::MessageDelta { delta, usage });
++                emit!(MessageStreamEvent::MessageStop);
+                 return Ok(());
+             }
+         }
+@@ -218,6 +227,11 @@
+ #[derive(Serialize)]
+ #[serde(tag = "type", rename_all = "snake_case")]
+ enum MessageStreamEvent {
++    #[serde(rename = "inferic.checkpoint")]
++    InfericCheckpoint {
++        #[serde(flatten)]
++        capture: vllm_text::output::InfericCapture,
++    },
+     MessageStart {
+         message: Box<MessagesResponse>,
+     },
+@@ -242,6 +256,7 @@
+ impl MessageStreamEvent {
+     fn into_sse(self) -> Event {
+         let name = match &self {
++            Self::InfericCheckpoint { .. } => "inferic.checkpoint",
+             Self::MessageStart { .. } => "message_start",
+             Self::ContentBlockStart { .. } => "content_block_start",
+             Self::ContentBlockDelta { .. } => "content_block_delta",
+--- a/src/server/src/routes/anthropic/types.rs
++++ b/src/server/src/routes/anthropic/types.rs
+@@ -27,6 +27,7 @@
+
+ #[derive(Debug, Deserialize)]
+ pub(in crate::routes) struct MessagesRequest {
++    pub(super) inferic_prefix: Option<Vec<vllm_text::output::InfericChunk>>,
+     #[serde(flatten)]
+     pub(super) input: MessagesInput,
+     pub(super) max_tokens: u32,
+--- a/src/server/src/routes/anthropic.rs
++++ b/src/server/src/routes/anthropic.rs
+@@ -64,7 +64,9 @@
+     headers: HeaderMap,
+     body: Result<Json<MessagesRequest>, JsonRejection>,
+ ) -> Result<Response, AnthropicError> {
+-    let Json(body) = body.map_err(ApiError::from)?;
++    let Json(mut body) = body.map_err(ApiError::from)?;
++    let inferic_prefix = body.inferic_prefix.take();
++    let replay_count = inferic_prefix.as_ref().map_or(0, Vec::len);
+     let model_resolution = state
+         .resolve_model_with_default_mm_loras(Some(&body.input.model), body.media_modalities())
+         .await;
+@@ -80,15 +82,18 @@
+     let request_id = request.request_id.clone();
+     let response_model = model_resolution.response_model();
+     let span = tracing::info_span!("messages", request_id = %request_id, engine_request_id = tracing::field::Empty);
+-    let event_stream = state
+-        .chat
+-        .chat(request)
++    let event_stream = async {
++        match inferic_prefix {
++            Some(prefix) => state.chat.chat_checkpointed(request, prefix).await,
++            None => state.chat.chat(request).await,
++        }
++    }
+         .instrument(span.clone())
+         .await
+         .map_err(|error| chat_request_error("failed to submit Messages request", error))?;
+     if stream_requested {
+         return Ok(sse_response(
+-            stream::messages_stream(event_stream, request_id, response_model, options)
++            stream::messages_stream(event_stream, request_id, response_model, options, replay_count)
+                 .instrument(span),
+             options.sse_keep_alive_interval,
+         ));
+--- /dev/null
++++ b/src/server/src/routes/inferic.rs
+@@ -0,0 +1,19 @@
++use std::sync::Arc;
++
++use axum::{Json, extract::State};
++use serde_json::Value;
++
++use crate::{error::ApiError, state::AppState, utils::utility_call_error};
++
++pub(crate) async fn session_snapshots(
++    State(state): State<Arc<AppState>>,
++) -> Result<Json<Vec<Value>>, ApiError> {
++    if !state.has_engine_core_client() {
++        return Ok(Json(Vec::new()));
++    }
++    let snapshots: Vec<Vec<Value>> = state.engine_core_client()
++        .call_utility("inferic_snapshot_sessions", ())
++        .await
++        .map_err(|error| utility_call_error("inferic_snapshot_sessions", error))?;
++    Ok(Json(snapshots.into_iter().flatten().collect()))
++}
+--- a/src/server/src/routes/openai/chat_completions/types.rs
++++ b/src/server/src/routes/openai/chat_completions/types.rs
+@@ -33,6 +33,7 @@
+ #[serde_with::serde_as]
+ #[derive(Debug, Clone, Deserialize, Serialize)]
+ pub struct ChatCompletionRequest {
++    pub(super) inferic_prefix: Option<Vec<vllm_text::output::InfericChunk>>,
+     // -------- Standard OpenAI API Parameters --------
+     /// A list of messages comprising the conversation so far
+     pub messages: Vec<ChatMessage>,
+@@ -286,6 +287,7 @@
+     #[expect(deprecated)]
+     fn default() -> Self {
+         Self {
++            inferic_prefix: None,
+             messages: Vec::new(),
+             model: None,
+             frequency_penalty: None,
+--- a/src/server/src/routes/openai/chat_completions.rs
++++ b/src/server/src/routes/openai/chat_completions.rs
+@@ -75,8 +75,10 @@
+     headers: HeaderMap,
+     body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+ ) -> Result<Response, ApiError> {
+-    let Json(body) = body?;
++    let Json(mut body) = body?;
++    let inferic_prefix = body.inferic_prefix.take();
+     let stream = body.stream;
++    let checkpoint_mode = inferic_prefix.as_ref().map(Vec::len);
+     let request_context =
+         resolve_request_context(&headers, "chatcmpl-", body.request_id.as_deref())?;
+     let requested_model = body.model.as_deref().filter(|model| !model.is_empty());
+@@ -104,9 +106,16 @@
+     let count_reasoning_tokens = state.chat.reasoning_parser_name().is_some();
+
+     let n = prepared.n;
+-    let chat_streams = state
+-        .chat
+-        .chat_n(prepared.chat_request, n)
++    if checkpoint_mode.is_some() && (!stream || n != std::num::NonZeroU32::MIN) {
++        return Err(ApiError::invalid_request("Inferic checkpoints require streaming with n=1.", None));
++    }
++    let chat_streams = async {
++        match inferic_prefix {
++            Some(prefix) => state.chat.chat_checkpointed(prepared.chat_request, prefix)
++                .await.map(|stream| vec![stream]),
++            None => state.chat.chat_n(prepared.chat_request, n).await,
++        }
++    }
+         .instrument(request_span.clone())
+         .await
+         .map_err(|error| chat_request_error("failed to submit chat request", error))?;
+@@ -116,7 +125,7 @@
+             .into_iter()
+             .map(|mut chat_stream| {
+                 let prompt_text = chat_stream.take_prompt_text();
+-                chat_completion_chunk_stream(
++                chat_completion_wire_stream(
+                     chat_stream,
+                     prompt_text,
+                     prepared.request_id.clone(),
+@@ -126,6 +135,7 @@
+                     api_server_options,
+                     count_reasoning_tokens,
+                     prepared.options.clone(),
++                    checkpoint_mode,
+                 )
+             })
+             .collect();
+@@ -375,9 +385,70 @@
+     })
+ }
+
++#[derive(Debug, serde::Serialize)]
++#[serde(untagged)]
++enum ChatWireEvent {
++    Chunk(ChatCompletionStreamResponse),
++    Inferic(serde_json::Value),
++}
++
++impl ChoiceChunk for ChatWireEvent {
++    fn set_choice_index(&mut self, index: u32) {
++        if let Self::Chunk(chunk) = self {
++            chunk.set_choice_index(index);
++        }
++    }
++
++    fn final_usage_mut(&mut self) -> Option<&mut Usage> {
++        match self {
++            Self::Chunk(chunk) => chunk.final_usage_mut(),
++            Self::Inferic(_) => None,
++        }
++    }
++
++    fn clear_metrics(&mut self) {
++        if let Self::Chunk(chunk) = self {
++            chunk.clear_metrics();
++        }
++    }
++}
++
++#[cfg(test)]
++fn chat_completion_chunk_stream(
++    stream: impl ChatEventStreamTrait + Unpin,
++    prompt_text: Option<String>,
++    request_id: String,
++    response_model: String,
++    created: u64,
++    system_fingerprint: Option<String>,
++    options: ApiServerOptions,
++    count_reasoning_tokens: bool,
++    response_options: ResponseOptions,
++) -> impl futures::Stream<Item = Result<ChatCompletionStreamResponse, ApiError>> {
++    chat_completion_wire_stream(
++        stream, prompt_text, request_id, response_model, created, system_fingerprint,
++        options, count_reasoning_tokens, response_options, None,
++    ).map(|result| result.map(|event| match event {
++        ChatWireEvent::Chunk(chunk) => chunk,
++        ChatWireEvent::Inferic(_) => unreachable!("checkpoints were not requested"),
++    }))
++}
++
++fn checkpoint_event(capture: vllm_text::output::InfericCapture) -> ChatWireEvent {
++    ChatWireEvent::Inferic(serde_json::json!({
++        "type": "inferic.checkpoint",
++        "tokens": capture.chunk.tokens,
++        "text": capture.chunk.text,
++        "finish_reason": capture.chunk.finish_reason,
++        "stop_reason": capture.chunk.stop_reason,
++        "queue_ms": capture.queue_ms,
++        "prefill_ms": capture.prefill_ms,
++    }))
++}
++
+ /// Convert one internal chat event stream into OpenAI chat-completion chunks.
+ #[try_stream]
+-async fn chat_completion_chunk_stream(
++async fn chat_completion_wire_stream(
+     mut stream: impl ChatEventStreamTrait + Unpin,
+     mut prompt_text: Option<String>,
+     request_id: String,
+@@ -408,7 +479,8 @@
+         return_weight_versions,
+         is_named_tool_choice,
+     }: ResponseOptions,
+-    mut y: TryYielder<ChatCompletionStreamResponse, ApiError>,
++    checkpoint_mode: Option<usize>,
++    mut y: TryYielder<ChatWireEvent, ApiError>,
+ ) -> Result<(), ApiError> {
+     let return_tokens_as_token_ids =
+         return_tokens_as_token_ids.unwrap_or(default_return_tokens_as_token_ids);
+@@ -421,6 +493,8 @@
+         response_model,
+     ));
+     let mut saw_tool_calls = false;
++    let mut replay_count = checkpoint_mode.unwrap_or(0);
++    let mut terminal_checkpoint = None;
+     // `LogprobsDelta` is emitted after all chat events for one decoded update.
+     // If that update contains hidden reasoning, including delimiter-only block
+     // starts or ends, omit its token metadata as well as its visible delta.
+@@ -436,7 +510,9 @@
+             if include_continuous_usage {
+                 chunk.usage = Some(continuous_usage.to_usage());
+             }
+-            y.yield_ok(chunk).await;
++            if replay_count == 0 {
++                y.yield_ok(ChatWireEvent::Chunk(chunk)).await;
++            }
+         }};
+     }
+
+@@ -450,6 +526,15 @@
+
+     while let Some(next) = stream.next().await {
+         match next {
++            Ok(ChatEvent::InfericCheckpoint(capture)) => {
++                if capture.chunk.finish_reason.is_some() {
++                    terminal_checkpoint = Some(capture);
++                } else if capture.replay {
++                    replay_count -= 1;
++                } else {
++                    y.yield_ok(checkpoint_event(capture)).await;
++                }
++            }
+             Ok(ChatEvent::Start {
+                 prompt_token_ids, ..
+             }) => {
+@@ -616,10 +701,11 @@
+                     yield_chunk!(chunk);
+                 }
+
++                let mut internal_finish_reason = None;
+                 match final_chunk(
+                     &envelope,
+                     finish_reason,
+-                    saw_tool_calls && !is_named_tool_choice,
++                    saw_tool_calls && (!is_named_tool_choice || checkpoint_mode.is_some()),
+                     kv_transfer_params.map(|value| *value),
+                     weight_versions.filter(|_| return_weight_versions),
+                 ) {
+@@ -628,6 +714,9 @@
+                         // this one, or the usage chunk that follows.
+                         if !include_usage {
+                             chunk.system_fingerprint = system_fingerprint.clone();
++                        }
++                        if checkpoint_mode.is_some() {
++                            internal_finish_reason = chunk.choices[0].finish_reason.clone();
+                         }
+                         let finish_reason = chunk.choices[0].finish_reason.as_deref();
+                         if let Some(delta_log) = delta_log.as_mut() {
+@@ -652,7 +741,22 @@
+                     }
+                 }
+
+-                if include_usage {
++                if checkpoint_mode.is_some() {
++                    if let Some(capture) = terminal_checkpoint.take()
++                        && !capture.replay
++                    {
++                        y.yield_ok(checkpoint_event(capture)).await;
++                    }
++                    y.yield_ok(ChatWireEvent::Inferic(serde_json::json!({
++                        "type": "inferic.chat.completed",
++                        "finish_reason": internal_finish_reason,
++                        "usage": Usage::from_token_usage(
++                            final_usage.engine, enable_prompt_tokens_details,
++                            count_reasoning_tokens.then_some(final_usage.reasoning_tokens),
++                        ),
++                        "system_fingerprint": system_fingerprint,
++                    }))).await;
++                } else if include_usage {
+                     let metrics = PerRequestMetrics::from_request(
+                         enable_per_request_metrics,
+                         timestamps,
+@@ -660,7 +764,7 @@
+                         spec_decode_metrics.map(|value| *value),
+                         first_content_token_ts,
+                     );
+-                    y.yield_ok(usage_chunk(
++                    y.yield_ok(ChatWireEvent::Chunk(usage_chunk(
+                         &envelope,
+                         Usage::from_token_usage(
+                             final_usage.engine,
+@@ -669,7 +773,7 @@
+                         ),
+                         metrics,
+                         system_fingerprint,
+-                    ))
++                    )))
+                     .await;
+                 }
+
+--- a/src/server/src/routes/openai/completions.rs
++++ b/src/server/src/routes/openai/completions.rs
+@@ -823,6 +823,7 @@
+         DecodedTextEvent::TextDelta {
+             decoded: DecodedText::unattributed(text),
+             sampled: SampledDelta {
++                inferic_capture: None,
+                 timestamp: finished.as_ref().map_or(0.0, |value| value.timestamps.last_token_ts),
+                 token_ids,
+                 logprobs,
+--- a/src/server/src/routes/openai/responses/convert.rs
++++ b/src/server/src/routes/openai/responses/convert.rs
+@@ -89,6 +89,7 @@
+     let request_id = ctx.request_id.clone();
+
+     let ResponsesRequest {
++        inferic_prefix: _,
+         model: _,
+         mut input,
+         instructions,
+--- a/src/server/src/routes/openai/responses/streaming.rs
++++ b/src/server/src/routes/openai/responses/streaming.rs
+@@ -33,6 +33,10 @@
+ #[derive(Debug, Clone, PartialEq, Serialize)]
+ #[serde(untagged)]
+ pub(crate) enum ResponseStreamEvent {
++    InfericCheckpoint {
++        #[serde(flatten)]
++        capture: vllm_text::output::InfericCapture,
++    },
+     Created {
+         response: Arc<ResponsesResponse>,
+     },
+@@ -113,6 +117,7 @@
+     /// Return the wire event type (used for `type` and the SSE `event:` line).
+     pub(crate) fn event_type(&self) -> &'static str {
+         match self {
++            Self::InfericCheckpoint { .. } => "inferic.checkpoint",
+             Self::Created { .. } => "response.created",
+             Self::InProgress { .. } => "response.in_progress",
+             Self::Completed { .. } => "response.completed",
+@@ -219,9 +224,8 @@
+     /// Process one chat event, returning the SSE events to emit.
+     pub(crate) fn on_event(&mut self, event: &ChatEvent) -> Vec<ResponseStreamEvent> {
+         let mut events = match event {
+-            ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. } => {
+-                vec![]
+-            }
++            ChatEvent::Start { .. } | ChatEvent::LogprobsDelta { .. } | ChatEvent::Done { .. }
++            | ChatEvent::InfericCheckpoint(_) => vec![],
+             ChatEvent::BlockStart { .. } => vec![],
+             ChatEvent::BlockDelta { kind, delta, .. } => {
+                 if delta.is_empty() {
+--- a/src/server/src/routes/openai/responses/types.rs
++++ b/src/server/src/routes/openai/responses/types.rs
+@@ -270,6 +270,7 @@
+ /// that this frontend cannot produce are rejected.
+ #[derive(Debug, Clone, Deserialize)]
+ pub struct ResponsesRequest {
++    pub(super) inferic_prefix: Option<Vec<vllm_text::output::InfericChunk>>,
+     /// Fields echoed back unchanged; see [`ResponseEchoFields`].
+     #[serde(flatten)]
+     pub echo: ResponseEchoFields,
+--- a/src/server/src/routes/openai/responses.rs
++++ b/src/server/src/routes/openai/responses.rs
+@@ -54,7 +54,9 @@
+     headers: HeaderMap,
+     body: Result<Json<ResponsesRequest>, JsonRejection>,
+ ) -> Result<Response, ApiError> {
+-    let Json(body) = body?;
++    let Json(mut body) = body?;
++    let inferic_prefix = body.inferic_prefix.take();
++    let replay_count = inferic_prefix.as_ref().map_or(0, Vec::len);
+     let stream_requested = body.stream.unwrap_or(false);
+     let request_context = resolve_request_context(&headers, "resp_", body.request_id.as_deref())?;
+     let lora_resolution = state
+@@ -76,9 +78,12 @@
+     let created_at = unix_timestamp();
+     let api_server_options = state.api_server_options;
+
+-    let chat_stream = state
+-        .chat
+-        .chat(prepared.chat_request)
++    let chat_stream = async {
++        match inferic_prefix {
++            Some(prefix) => state.chat.chat_checkpointed(prepared.chat_request, prefix).await,
++            None => state.chat.chat(prepared.chat_request).await,
++        }
++    }
+         .instrument(request_span.clone())
+         .await
+         .map_err(|error| chat_request_error("failed to submit responses request", error))?;
+@@ -97,6 +102,7 @@
+             response,
+             items,
+             api_server_options.enable_per_request_metrics,
++            replay_count,
+         );
+         let sse_stream = responses_sse_stream(event_stream).instrument(request_span);
+         Ok(sse_response(
+@@ -301,25 +307,31 @@
+     response: ResponsesResponse,
+     mut items: OutputItemStreamer,
+     enable_per_request_metrics: bool,
++    mut replay_count: usize,
+     mut y: TryYielder<ResponseStreamEvent, Infallible>,
+ ) -> Result<(), Infallible> {
+     let initial = Arc::new(response);
+-    y.yield_ok(ResponseStreamEvent::Created {
+-        response: Arc::clone(&initial),
+-    })
+-    .await;
+-    y.yield_ok(ResponseStreamEvent::InProgress {
+-        response: Arc::clone(&initial),
+-    })
+-    .await;
++    if replay_count == 0 {
++        y.yield_ok(ResponseStreamEvent::Created { response: Arc::clone(&initial) }).await;
++        y.yield_ok(ResponseStreamEvent::InProgress { response: Arc::clone(&initial) }).await;
++    }
+     let response = Arc::unwrap_or_clone(initial);
+
+     let mut terminal = None;
+     while let Some(next) = stream.next().await {
+         match next {
++            Ok(ChatEvent::InfericCheckpoint(capture)) => {
++                if capture.replay {
++                    replay_count -= 1;
++                } else {
++                    y.yield_ok(ResponseStreamEvent::InfericCheckpoint { capture }).await;
++                }
++            }
+             Ok(event) => {
+                 for event in items.on_event(&event) {
+-                    y.yield_ok(event).await;
++                    if replay_count == 0 {
++                        y.yield_ok(event).await;
++                    }
+                 }
+                 if let Some(output) = TerminalOutput::from_event(event, true) {
+                     terminal = Some(output);
+--- a/src/server/src/routes/tests/responses.rs
++++ b/src/server/src/routes/tests/responses.rs
+@@ -1514,3 +1514,61 @@
+     engine_task.await.expect("mock engine task");
+     assert_eq!(json["status"], "completed");
+ }
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[serial]
++async fn inferic_checkpoint_replays_tokens_without_duplicate_public_deltas() {
++    let (app, task) = test_app_with_backend_and_engine_request_check(
++        Arc::new(FakeChatBackend::new()),
++        |request| assert_eq!(request.inferic_output_token_ids, Some(vec![b'x' as u32])),
++    ).await;
++    let response = responses_call(&app, json!({
++        "input":"hello", "stream":true,
++        "inferic_prefix":[{"tokens":[120],"text":"x","finish_reason":null,"stop_reason":null}]
++    })).await;
++    assert_eq!(response.status(), StatusCode::OK);
++    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++    let payloads = sse_json_payloads(std::str::from_utf8(&bytes).unwrap());
++    assert!(payloads.iter().any(|event| event["type"] == "inferic.checkpoint"), "{payloads:?}");
++    assert!(!payloads.iter().any(|event| event["type"] == "response.created"));
++    assert!(!payloads.iter().any(|event| event["delta"] == "x"));
++    assert_eq!(payloads.last().unwrap()["type"], "response.completed");
++    task.await.unwrap();
++}
++
++#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
++#[serial]
++async fn inferic_chat_and_messages_checkpoint_wire_format() {
++    for (endpoint, mut request, terminal) in [
++        ("/v1/chat/completions", json!({
++            "messages":[{"role":"user","content":"hello"}],
++            "stream_options":{"include_usage":true}
++        }), "inferic.chat.completed"),
++        ("/v1/messages", json!({
++            "messages":[{"role":"user","content":"hello"}],"max_tokens":20
++        }), "message_stop"),
++    ] {
++        request["model"] = json!("Qwen/Qwen1.5-0.5B-Chat");
++        request["stream"] = json!(true);
++        request["inferic_prefix"] =
++            json!([{"tokens":[120],"text":"x","finish_reason":null,"stop_reason":null}]);
++        let (app, task) = test_app_with_backend_and_engine_request_check(
++            Arc::new(FakeChatBackend::new()),
++            |request| assert_eq!(request.inferic_output_token_ids, Some(vec![120])),
++        ).await;
++        let response = app.clone().call(Request::post(endpoint)
++            .header("content-type","application/json")
++            .body(Body::from(request.to_string())).unwrap()).await.unwrap();
++        assert_eq!(response.status(), StatusCode::OK);
++        let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
++        let data = std::str::from_utf8(&bytes).unwrap();
++        let payloads = sse_json_payloads(data);
++        assert!(payloads.iter().any(|e| e["type"]=="inferic.checkpoint"), "{endpoint} {data}");
++        assert_eq!(payloads.last().unwrap()["type"], terminal, "{endpoint} {data}");
++        if endpoint.ends_with("completions") {
++            assert!(data.contains("data: [DONE]"));
++            assert!(payloads.last().unwrap()["usage"]["completion_tokens"].as_u64().unwrap() > 1);
++        }
++        task.await.unwrap();
++    }
++}
+--- a/src/server/src/routes.rs
++++ b/src/server/src/routes.rs
+@@ -3,6 +3,7 @@
+
+ mod abort_requests;
+ mod anthropic;
++mod inferic;
+ mod cache;
+ mod checkpoint;
+ mod collective_rpc;
+@@ -133,6 +134,7 @@
+     let mut router = Router::new()
+         // Health & monitoring
+         .route("/health", get(health::health))
++        .route("/inferic/session-snapshots", post(inferic::session_snapshots))
+         .route("/health_generate", get(health::health_generate))
+         .route("/metrics", get(metrics::scrape))
+         .route("/load", get(load::load))
+--- a/src/text/src/lib.rs
++++ b/src/text/src/lib.rs
+@@ -16,7 +16,7 @@
+     TextBackend,
+ };
+ pub use error::{Error, ErrorKind, LogprobsError, Result, SamplingParamsError, TokenIdsError};
+-use futures::Stream;
++use futures::{Stream, StreamExt as _, stream};
+ pub use lower::{
+     EffectiveSampling, PreparedTextRequest, lower_sampling_params, lower_text_request,
+     resolve_max_tokens,
+@@ -349,6 +349,52 @@
+                 )
+             })
+             .collect())
++    }
++
++    /// Resume the engine and replay the same token batches through the local decoder.
++    pub async fn generate_checkpointed(
++        &self,
++        PreparedTextRequest { text_request, generate_request }: PreparedTextRequest,
++        prefix: Vec<output::InfericChunk>,
++    ) -> Result<impl TextOutputStream + use<>> {
++        let request_id = text_request.request_id;
++        let prompt_token_ids = generate_request.prompt_token_ids.as_slice().into();
++        let token_count: usize = prefix.iter().map(|chunk| chunk.tokens.len()).sum();
++        let terminal = prefix.last().is_some_and(|chunk| chunk.finish_reason.is_some());
++        if (!terminal && token_count >= generate_request.sampling_params.max_tokens as usize)
++            || prefix.iter().take(prefix.len().saturating_sub(1)).any(|chunk| chunk.finish_reason.is_some())
++            || prefix.last().and_then(|chunk| chunk.finish_reason.as_deref())
++                .is_some_and(|reason| !matches!(reason, "stop" | "length" | "repetition"))
++        {
++            return Err(vllm_llm::Error::RemoteInvalidRequest {
++                message: "Invalid Inferic checkpoint token budget or terminal".into(),
++            }.into());
++        }
++        let source = if terminal {
++            stream::empty().boxed()
++        } else {
++            let tokens = prefix.iter().flat_map(|chunk| chunk.tokens.iter().copied()).collect();
++            self.llm.generate_checkpointed(generate_request, tokens).await?
++        };
++        let mut replay: Vec<_> = prefix.iter().map(|chunk| chunk.to_output(&request_id)).collect();
++        if let Some(first) = replay.first_mut() {
++            first.prompt_info = Some(Box::new(vllm_llm::GeneratePromptInfo {
++                prompt_token_ids,
++                prompt_logprobs: None,
++                prompt_token_id_logprobs: None,
++            }));
++        }
++        // The stream's first engine output carries a redundant copy of the
++        // prompt after replay has initialized the incremental decoder.
++        let raw_stream = stream::iter(replay.into_iter().map(Ok)).chain(source).boxed();
++        Ok(output::decode_with_checkpoints(
++            request_id,
++            self.processor.tokenizer(),
++            raw_stream,
++            text_request.decode_options,
++            true,
++            Some(prefix.into_iter()),
++        ).boxed())
+     }
+
+     /// Submit one lowered request to the engine as `n` parallel samples.
+--- /dev/null
++++ b/src/text/src/output/checkpoint.rs
+@@ -0,0 +1,51 @@
++use serde::{Deserialize, Serialize};
++use vllm_engine_core_client::protocol::output::StopReason;
++use vllm_llm::{FinishReason, GenerateOutput};
++
++/// Verified token batch used to replay the frontend decoder and parser.
++#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
++pub struct InfericChunk {
++    pub tokens: Vec<u32>,
++    pub text: String,
++    pub finish_reason: Option<String>,
++    pub stop_reason: Option<StopReason>,
++}
++
++impl InfericChunk {
++    pub(super) fn from_output(tokens: &[u32], text: &str, reason: Option<&FinishReason>) -> Self {
++        Self {
++            tokens: tokens.to_vec(),
++            text: text.to_owned(),
++            finish_reason: reason.map(|r| r.as_str().to_owned()),
++            stop_reason: reason.and_then(|r| r.as_stop_reason().cloned()),
++        }
++    }
++
++    pub(crate) fn to_output(&self, request_id: &str) -> GenerateOutput {
++        let finish_reason = match (self.finish_reason.as_deref(), self.stop_reason.clone()) {
++            (Some("length"), _) => Some(FinishReason::Length),
++            (Some("stop"), Some(StopReason::Text(_))) => None, // decoder finds the stop string
++            (Some("stop"), reason) => Some(FinishReason::Stop(reason)),
++            (Some("repetition"), reason) => Some(FinishReason::Repetition(reason)),
++            _ => None,
++        };
++        GenerateOutput {
++            request_id: request_id.to_owned(),
++            token_ids: self.tokens.clone(),
++            finish_reason,
++            ..Default::default()
++        }
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Serialize)]
++pub struct InfericCapture {
++    #[serde(flatten)]
++    pub chunk: InfericChunk,
++    #[serde(skip)]
++    pub replay: bool,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub queue_ms: Option<f64>,
++    #[serde(skip_serializing_if = "Option::is_none")]
++    pub prefill_ms: Option<f64>,
++}
+--- a/src/text/src/output/decoded.rs
++++ b/src/text/src/output/decoded.rs
+@@ -17,6 +17,7 @@
+ };
+ use vllm_tokenizer::{DecodedText, DynTokenizer, IncrementalDecoder};
+
++use super::checkpoint::{InfericCapture, InfericChunk};
+ use super::logprobs::{
+     DecodedLogprobs, DecodedPromptLogprobs, decode_logprobs, decode_prompt_logprobs,
+ };
+@@ -141,6 +142,7 @@
+     pub logprobs: Option<DecodedLogprobs>,
+     /// Sampling support sets aligned with `token_ids`, when requested.
+     pub sampling_mask: Option<SamplingMask>,
++    pub inferic_capture: Option<InfericCapture>,
+ }
+
+ /// Internal decoded-text event emitted before higher-level assistant
+@@ -213,13 +215,24 @@
+
+ /// Convert the output token stream from the `vllm_llm` layer into incrementally
+ /// decoded text.
++pub fn decoded_text_event_stream(
++    request_id: String,
++    tokenizer: DynTokenizer,
++    raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
++    decode_options: TextDecodeOptions,
++    intermediate: bool,
++) -> impl Stream<Item = crate::Result<DecodedTextEvent>> {
++    decode_with_checkpoints(request_id, tokenizer, raw_stream, decode_options, intermediate, None)
++}
++
+ #[try_stream]
+-pub async fn decoded_text_event_stream(
++pub(crate) async fn decode_with_checkpoints(
+     request_id: String,
+     tokenizer: DynTokenizer,
+     mut raw_stream: impl Stream<Item = vllm_llm::Result<GenerateOutput>> + Unpin,
+     mut decode_options: TextDecodeOptions,
+     intermediate: bool,
++    mut checkpoints: Option<std::vec::IntoIter<InfericChunk>>,
+     mut y: TryYielder<DecodedTextEvent, Error>,
+ ) -> crate::Result<()> {
+     let mut decoder: Option<Box<dyn IncrementalDecoder>> = None;
+@@ -411,6 +424,9 @@
+                 AbortCause::StopStringMatched.drop_as(raw_stream);
+             }
+
++            let inferic_capture = capture_checkpoint(
++                &mut checkpoints, &sampled_token_ids, &decoded.text, Some(&reason), output.timestamps,
++            )?;
+             y.yield_ok(DecodedTextEvent::TextDelta {
+                 decoded,
+                 sampled: SampledDelta {
+@@ -418,6 +434,7 @@
+                     token_ids: sampled_token_ids,
+                     logprobs: sampled_logprobs,
+                     sampling_mask: sampled_sampling_mask,
++                    inferic_capture,
+                 },
+                 finished: Some(Box::new(Finished {
+                     usage: TokenUsage {
+@@ -439,6 +456,9 @@
+         }
+
+         if intermediate {
++            let inferic_capture = capture_checkpoint(
++                &mut checkpoints, &new_token_ids, &decoded.text, None, output.timestamps,
++            )?;
+             y.yield_ok(DecodedTextEvent::TextDelta {
+                 decoded,
+                 sampled: SampledDelta {
+@@ -446,6 +466,7 @@
+                     token_ids: new_token_ids,
+                     logprobs: decoded_logprobs,
+                     sampling_mask: new_sampling_mask,
++                    inferic_capture,
+                 },
+                 finished: None,
+             })
+@@ -454,6 +475,39 @@
+     }
+
+     Err(Error::StreamClosedBeforeTerminalOutput { request_id })
++}
++
++fn capture_checkpoint(
++    checkpoints: &mut Option<std::vec::IntoIter<InfericChunk>>,
++    tokens: &[u32],
++    text: &str,
++    reason: Option<&FinishReason>,
++    timestamps: RequestTimestamps,
++) -> crate::Result<Option<InfericCapture>> {
++    let Some(checkpoints) = checkpoints else {
++        return Ok(None);
++    };
++    let chunk = InfericChunk::from_output(tokens, text, reason);
++    let replay = if let Some(expected) = checkpoints.next() {
++        if chunk != expected {
++            return Err(vllm_llm::Error::RemoteInvalidRequest {
++                message: "Saved Inferic tokens do not reproduce the original decoder output".into(),
++            }.into());
++        }
++        true
++    } else {
++        false
++    };
++    let latency_ms = |start: f64, end: f64| {
++        (start.is_finite() && end.is_finite() && start > 0.0 && end >= start)
++            .then_some((end - start) * 1000.0)
++    };
++    Ok(Some(InfericCapture {
++        chunk,
++        replay,
++        queue_ms: latency_ms(timestamps.queued_ts, timestamps.scheduled_ts),
++        prefill_ms: latency_ms(timestamps.scheduled_ts, timestamps.first_token_ts),
++    }))
+ }
+
+ /// If stop string matches, returns tuple
+--- a/src/text/src/output/mod.rs
++++ b/src/text/src/output/mod.rs
+@@ -3,6 +3,8 @@
+
+ //! Output processing helpers shared by text and chat layers.
+
++pub use checkpoint::{InfericCapture, InfericChunk};
++pub(crate) use decoded::decode_with_checkpoints;
+ pub use decoded::{
+     DecodedTextEvent, Finished, SampledDelta, TextDecodeOptions, decoded_text_event_stream,
+ };
+@@ -11,6 +13,7 @@
+ };
+ pub use vllm_tokenizer::{DecodedText, TokenAnchor, TokenAttribution};
+
++mod checkpoint;
+ mod decoded;
+ mod logprobs;
+

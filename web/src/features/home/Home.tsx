@@ -67,7 +67,7 @@ export default function Home() {
         <section className="home-example home-wrap" aria-labelledby="example-title">
           <div className="home-example-panel">
             <h2 id="example-title" className="home-mono">
-              Illustrative example <span>Qwen3.8-27B-FP8</span>
+              Illustrative example <span>Qwen4-35B-A3B-FP8</span>
             </h2>
             <dl className="home-metrics">
               <div>
@@ -139,7 +139,7 @@ export default function Home() {
                 </p>
               </article>
               <article>
-                <p className="home-mono">vLLM · Qwen3.8-27B-FP8</p>
+                <p className="home-mono">vLLM · Qwen4-35B-A3B-FP8</p>
                 <h3>Inference on the GPU</h3>
                 <p>
                   Inferic launches a Nebius worker with the pinned vLLM runtime and Qwen model. The worker

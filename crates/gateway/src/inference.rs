@@ -6,9 +6,10 @@ pub(crate) const SETTING: &str = "inference_settings";
 const MIN_CONTEXT_WINDOW: u32 = 4096;
 const AUTO_COMPACT_LIMIT: u32 = 131_072;
 const GENERATION_HEADROOM: u32 = 32_768;
-// 16 full-attention layers plus one MTP layer, K and V, 4 heads, 256
-// elements per head, and one byte per FP8 element.
-const ATTENTION_BYTES_PER_TOKEN: u64 = 17 * 2 * 4 * 256;
+// Allow for ten QSA layers plus the MTP layer, two K/V heads of 256
+// elements, and the per-layer index cache. This is above the NVFP4
+// payload including its scales and also covers the FP8 benchmark profile.
+const ATTENTION_BYTES_PER_TOKEN: u64 = 16 * 1024;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -26,23 +27,26 @@ pub(crate) struct Limits {
 
 impl Settings {
     pub(crate) fn limits(self, capacity: WorkerCapacity) -> Limits {
-        // Every eligible offer has at least 80 GiB. Keep half of the base
-        // cache budget available for recurrent state, padding, and other work.
+        // Keep half of the base cache budget available for recurrent
+        // state, padding, and other work.
         let cache_bytes = capacity.kv_cache_bytes(None);
         let max_context_window =
             (cache_bytes / 2 / ATTENTION_BYTES_PER_TOKEN).min(u64::from(MAX_CONTEXT_WINDOW)) as u32;
         let context_window = self.context_window.unwrap_or(max_context_window);
+        Limits {
+            context_window,
+            auto_compact_token_limit: self.compaction_limit(context_window),
+            max_context_window,
+        }
+    }
+
+    fn compaction_limit(self, context_window: u32) -> u32 {
         let generation_headroom = GENERATION_HEADROOM.min(context_window / 2);
-        let auto_compact_token_limit = self.auto_compact_token_limit.unwrap_or(
+        self.auto_compact_token_limit.unwrap_or(
             (context_window - generation_headroom)
                 .min(context_window.saturating_mul(9) / 10)
                 .min(AUTO_COMPACT_LIMIT),
-        );
-        Limits {
-            context_window,
-            auto_compact_token_limit,
-            max_context_window,
-        }
+        )
     }
 
     pub(crate) fn validate(self, capacity: WorkerCapacity) -> Result<(), String> {
@@ -68,16 +72,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fp8_attention_sizing_retains_the_model_cap_and_respects_explicit_limits() {
+    fn sparse_attention_sizing_retains_the_model_cap_and_respects_explicit_limits() {
         let capacity = WorkerCapacity {
-            kv_cache_gib: 8,
+            kv_cache_gib: 4,
             ..Default::default()
         };
         let automatic = Settings::default().limits(capacity);
-        assert_eq!(
-            automatic.context_window,
-            ((8_u64 << 30) / 2 / 34_816) as u32
-        );
+        assert_eq!(automatic.context_window, 131_072);
         let operator = Settings {
             context_window: Some(50_000),
             auto_compact_token_limit: Some(20_000),

@@ -70,4 +70,6 @@ Send `Inferic-Checkpoint-Policy: auto`, `recompute`, or `import` on a Responses,
 
 At the idle timeout or during planned migration, Inferic can save up to two recent sessions’ resident GPU state in the private checkpoint bucket. Exports share the configured handoff budget and are limited to 16 GiB per departing worker. Snapshots expire after 24 hours. Codex supplies its session metadata automatically. Other clients can send a stable `Inferic-Session-Id` along with the same API key on each turn. The replacement reuses compatible blocks when available and recomputes missing context.
 
-Serving defaults to FP8 attention KV, compiled decode, and automatic GDN prefill kernel selection. Successful startup on a new runtime and GPU profile saves its compile and tuning cache to the installation’s bucket. A failed compiled startup falls back to QuickDecode. Explicit GPU score overrides and context settings continue to apply.
+The default context limit is 262,144 tokens. Explicit context settings and a small KV budget can lower that limit.
+
+Serving defaults to NVFP4 attention KV, FP8 index KV, full decode and piecewise prefill CUDA graphs, and automatic GDN prefill kernel selection. Successful startup saves available runtime caches to the installation’s bucket. If the mixed graph profile fails startup checks, the worker falls back to QuickDecode. Explicit GPU score overrides and context settings continue to apply.

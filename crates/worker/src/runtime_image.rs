@@ -12,6 +12,9 @@ use tokio::{
     sync::mpsc,
 };
 
+const RUST_FRONTEND: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/vllm-rs"));
+pub(crate) const RUST_FRONTEND_MOUNT: &str = "/inferic-vllm-rs";
+
 const PATCHES: &[(&str, &str)] = &[
     (
         "vllm-checkpoints.patch",
@@ -289,20 +292,30 @@ pub(crate) async fn prepare_patch(
         .await
         .context("patch the pinned vLLM image");
     match &result {
-        Ok(_) => {
-            phase
-                .done(
-                    Some("Patched Python files will be mounted read-only.".into()),
-                    None,
-                )
-                .await
-        }
+        Ok(_) => phase
+            .done(
+                Some(
+                    "The patched Rust frontend and Python engine files will be mounted read-only."
+                        .into(),
+                ),
+                None,
+            )
+            .await,
         Err(error) => phase.failed(error).await,
     }
     result
 }
 
 async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<String>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    ensure!(
+        RUST_FRONTEND.starts_with(b"\x7fELF") && RUST_FRONTEND.get(18..20) == Some(&[0x3e, 0]),
+        "patched Linux AMD64 vLLM Rust frontend is missing; rebuild the Compose image"
+    );
+    let frontend = root.join("vllm-rs");
+    fs::write(&frontend, RUST_FRONTEND).await?;
+    fs::set_permissions(&frontend, std::fs::Permissions::from_mode(0o700)).await?;
     let target = docker.output([
         "run", "--pull=never", "--rm", "--network", "none", "--entrypoint", "sh", image, "-c",
         "find /usr/local /opt -path '*/vllm/entrypoints/openai/responses/serving.py' -print -quit",
@@ -358,6 +371,7 @@ async fn patch(docker: &EngineDocker, image: &str, root: &Path) -> Result<Vec<St
             "{}:/inferic-startup/inferic_startup.py:ro",
             path(&startup)?
         ));
+        mounts.push(format!("{}:{RUST_FRONTEND_MOUNT}:ro", path(&frontend)?));
         Ok(mounts)
     }
     .await;

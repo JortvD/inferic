@@ -603,8 +603,8 @@ async fn start_profiles(
         tuned.skip_mm_profiling = false;
     }
     let quick = tuned.fixed_kv_fallback();
-    let compiled = tuned.with_capacity(config.capacity, gpu_memory);
-    let cache = runtime_cache::RuntimeCache::new(config, compiled, root, client).await;
+    let mixed = tuned.with_capacity(config.capacity, gpu_memory);
+    let cache = runtime_cache::RuntimeCache::new(config, mixed, root, client).await;
     let restored = if let Some(cache) = &cache {
         cache.restore(reports).await
     } else {
@@ -614,7 +614,7 @@ async fn start_profiles(
     let mut profiles = [
         (
             "engine_mtp",
-            "Start compiled vLLM with fixed MTP depth 2",
+            "Start vLLM with mixed CUDA graphs and fixed MTP depth 2",
             tuned,
         ),
         (
@@ -669,8 +669,8 @@ async fn start_profiles(
         )
         .await;
             let mut milestones = startup::Startup::new(reports, key, &phase);
-            let attempt_cache = cache.as_ref().filter(|_| profile == compiled);
-            let attempt_deadline = if profile == compiled {
+            let attempt_cache = cache.as_ref().filter(|_| profile == mixed);
+            let attempt_deadline = if profile == mixed {
                 deadline - Duration::from_secs(90)
             } else {
                 deadline
@@ -738,7 +738,7 @@ Trying the next startup profile."
                 }
             }
         };
-    let cache = cache.filter(|_| selected == compiled);
+    let cache = cache.filter(|_| selected == mixed);
     let directory = cache.as_ref().map(|cache| cache.directory().to_path_buf());
     if let Some(cache) = cache.filter(|_| !restored) {
         cache.publish(reports.clone());
@@ -814,6 +814,17 @@ fn verify_fixed_mtp(profile: EngineProfile, depth: u8, resolved: &Value) -> Resu
         "vLLM runtime profile mismatch for capture_token_counts: expected at least {}, reported {actual}",
         Value::Array(expected)
     );
+    let compilation = profile.compilation();
+    if let Some(prefill) = compilation["prefill_cudagraph_capture_token_sizes"].as_array() {
+        let actual = &resolved["prefill_capture_token_counts"];
+        ensure!(
+            actual
+                .as_array()
+                .is_some_and(|counts| prefill.iter().all(|count| counts.contains(count))),
+            "vLLM runtime profile mismatch for prefill_capture_token_counts: expected at least {}, reported {actual}",
+            Value::Array(prefill.clone())
+        );
+    }
     Ok(())
 }
 
@@ -997,6 +1008,10 @@ async fn start_engine(
     let evidence_mount = format!("{}:/inferic-profile", path(&evidence)?);
     let fastokens_mount = format!("{}:/inferic-fastokens:ro", path(&root.join("fastokens"))?);
     let port = PORT.to_string();
+    let frontend = format!(
+        "VLLM_RUST_FRONTEND_PATH={}",
+        runtime_image::RUST_FRONTEND_MOUNT
+    );
     let mut args = vec![
         "run",
         "--pull=never",
@@ -1009,7 +1024,9 @@ async fn start_engine(
         "all",
         "--ipc=host",
         "-e",
-        "VLLM_USE_EXPERIMENTAL_PARSER_CONTEXT=0",
+        "VLLM_USE_RUST_FRONTEND=1",
+        "-e",
+        &frontend,
         "-e",
         "HF_HUB_OFFLINE=1",
         "-e",
@@ -1017,7 +1034,7 @@ async fn start_engine(
         "-e",
         "VLLM_LOG_STATS_INTERVAL=2",
         "-e",
-        "VLLM_USE_DEEP_GEMM=0",
+        "VLLM_ENABLE_CUDA_COMPATIBILITY=1",
         "-v",
         &volume,
         "-v",
@@ -1036,11 +1053,16 @@ async fn start_engine(
     if profile.fastokens {
         args.extend(["-e", "VLLM_USE_FASTOKENS=1", "-v", &fastokens_mount]);
     }
-    // On NVIDIA, vLLM defaults Qwen3.5 architectures to breakable graphs,
-    // which silently override the requested compilation mode.
-    if profile.graphs != Graphs::QuickDecode {
-        args.extend(["-e", "VLLM_USE_BREAKABLE_CUDAGRAPH=0"]);
-    }
+    // Qwen4 uses breakable graphs for mixed batches under the v2 runner.
+    // Keep the compiled-decode benchmark on its explicit torch.compile path.
+    args.extend([
+        "-e",
+        if matches!(profile.graphs, Graphs::Mixed(_)) {
+            "VLLM_USE_BREAKABLE_CUDAGRAPH=1"
+        } else {
+            "VLLM_USE_BREAKABLE_CUDAGRAPH=0"
+        },
+    ]);
     let runtime_mount;
     if let Some(directory) = runtime_cache {
         tokio::fs::create_dir_all(directory).await?;
@@ -1066,6 +1088,7 @@ async fn start_engine(
         image,
         "--model",
         "/model",
+        "--trust-remote-code",
         "--served-model-name",
         "inferic",
         "--host",
@@ -1087,12 +1110,12 @@ async fn start_engine(
             "lazy"
         },
         "--reasoning-parser",
-        "qwen3",
+        "qwen4",
         "--reasoning-effort-map",
-        r#"{"minimal":"low","high":"xhigh","max":"xhigh"}"#,
+        r#"{"minimal":"low","medium":"high","max":"xhigh"}"#,
         "--enable-auto-tool-choice",
         "--tool-call-parser",
-        "qwen3_coder",
+        "qwen4",
         "--enable-chunked-prefill",
         "--cudagraph-metrics",
         "--no-enable-log-requests",
@@ -1376,7 +1399,10 @@ mod tests {
 
     #[test]
     fn fixed_mtp_accepts_the_configured_decode_graphs() {
-        let profile = EngineProfile::tuned(true, true);
+        let profile = EngineProfile {
+            graphs: Graphs::CompiledDecode,
+            ..EngineProfile::tuned(true, true)
+        };
         let observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 36, 48]));
         verify_fixed_mtp(profile, 2, &observed).unwrap();
 
@@ -1394,7 +1420,10 @@ mod tests {
 
     #[test]
     fn fixed_mtp_reports_the_runtime_field_that_did_not_match() {
-        let profile = EngineProfile::tuned(true, true);
+        let profile = EngineProfile {
+            graphs: Graphs::CompiledDecode,
+            ..EngineProfile::tuned(true, true)
+        };
         let mut observed = fixed_mtp_snapshot(json!([3, 6, 12]));
         let error = verify_fixed_mtp(profile, 2, &observed).unwrap_err();
         assert_eq!(
@@ -1416,6 +1445,18 @@ mod tests {
             error.to_string(),
             "vLLM runtime profile mismatch for compile_mode: expected VLLM_COMPILE, reported \"NONE\""
         );
+    }
+
+    #[test]
+    fn fixed_mtp_requires_both_mixed_graph_capture_sets() {
+        let profile = EngineProfile::tuned(true, true);
+        let mut observed = fixed_mtp_snapshot(json!([3, 6, 12, 24, 36, 48]));
+        observed["graph_mode"] = json!("FULL_AND_PIECEWISE");
+        observed["compile_mode"] = json!("NONE");
+        observed["prefill_capture_token_counts"] = json!([128, 256, 512]);
+        assert!(verify_fixed_mtp(profile, 2, &observed).is_err());
+        observed["prefill_capture_token_counts"] = json!([128, 256, 512, 1024]);
+        verify_fixed_mtp(profile, 2, &observed).unwrap();
     }
 
     #[tokio::test]

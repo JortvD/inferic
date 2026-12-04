@@ -31,7 +31,7 @@ function openCodeCommand(gateway: string, key: string, limits: InferenceLimits) 
         settings: { baseURL: gateway },
         models: {
           inferic: {
-            name: "Qwen3.8-27B-FP8",
+            name: "Qwen4-35B-A3B-FP8",
             capabilities: { tools: true, input: ["text", "image"], output: ["text"] },
             limit: {
               context: limits.context_window,

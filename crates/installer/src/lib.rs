@@ -22,7 +22,7 @@ pub struct Installation {
     pub bucket_project: String,
 }
 
-pub const MINIMUM_VRAM_GB: u32 = 80;
+pub const MINIMUM_VRAM_GB: u32 = inferic_protocol::WorkerCapacity::MINIMUM_VRAM_GIB;
 pub const BOOT_DISK_GIB: i64 = 256;
 // Nebius Network SSD reaches its 450 MiB/s bandwidth ceiling at 960 GiB.
 pub const STAGING_BOOT_DISK_GIB: i64 = 960;

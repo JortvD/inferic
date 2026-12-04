@@ -1,6 +1,6 @@
 --- a/v1/worker/gpu_worker.py
 +++ b/v1/worker/gpu_worker.py
-@@ -18,6 +18,7 @@
+@@ -19,6 +19,7 @@
  from torch.distributed import ReduceOp
 
  import vllm.envs as envs
@@ -8,7 +8,7 @@
  from vllm.config import (
      CUDAGraphMode,
      VllmConfig,
-@@ -448,6 +449,7 @@
+@@ -495,6 +496,7 @@
              torch._C._accelerator_setAllocatorSettings(original_settings)
 
      @instrument(span_name="Init device")
@@ -16,7 +16,7 @@
      def init_device(self):
          if self.device_config.device_type == "cuda":
              # This env var set by Ray causes exceptions with graph building.
-@@ -884,6 +886,7 @@
+@@ -951,6 +953,7 @@
          logger.debug("Updated max_model_len to %d", max_model_len)
 
      @instrument(span_name="Allocate KV cache")
@@ -24,7 +24,7 @@
      def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
          """Allocate GPU KV cache with the specified kv_cache_config."""
          # Update local config with adjusted num blocks after profiling,
-@@ -917,7 +920,8 @@
+@@ -984,7 +987,8 @@
              # memory it registers is final.
              self._kv_cache_config = kv_cache_config
          else:
@@ -34,7 +34,7 @@
              # If the connector provides a custom memory pool (e.g. Mooncake
              # NVLink/BAREX), use it for KV cache allocation; otherwise fall
              # back to the standard CuMem pool.
-@@ -1014,6 +1018,8 @@
+@@ -1069,6 +1073,8 @@
              self.model_runner.profile_adaptive_verification()
 
      @instrument(span_name="Warmup (GPU)")
@@ -43,7 +43,7 @@
      def compile_or_warm_up_model(self) -> CompilationTimes:
          # Warmup forwards record expert load like real ones.
          with self.model_runner.eplb.suppress():
-@@ -1099,7 +1105,7 @@
+@@ -1157,7 +1163,7 @@
 
          cuda_graph_memory_bytes = 0
          if not self.model_config.enforce_eager:
@@ -62,15 +62,15 @@
  from vllm.compilation.breakable_cudagraph import (
      BreakableCUDAGraphWrapper,
      is_breakable_cudagraph_enabled,
-@@ -641,6 +642,7 @@
-                 kv_cache_spec[name] = replace(kv_cache_spec[name], dcp_sharded=False)
-         return kv_cache_spec
+@@ -686,6 +687,7 @@
+                 )
+         return configs
 
 +    @timed("kv_allocate")
      def initialize_kv_cache(
          self,
          kv_cache_config: KVCacheConfig,
-@@ -1038,28 +1040,31 @@
+@@ -1066,31 +1068,34 @@
      @torch.inference_mode()
      def _dummy_sampler_run(self, hidden_states: torch.Tensor) -> None:
          assert self.sampler is not None
@@ -78,6 +78,9 @@
 -            return
 -        num_reqs = hidden_states.shape[0]
 -        logits = self.model.compute_logits(hidden_states)
+-        maybe_reserve_topk_topp_workspace(
+-            self.vllm_config, logits.device, logits.shape[-1]
+-        )
 -        dummy_input_batch = InputBatch.make_dummy(
 -            num_reqs, num_reqs, self.input_buffers
 -        )
@@ -86,6 +89,9 @@
 +                return
 +            num_reqs = hidden_states.shape[0]
 +            logits = self.model.compute_logits(hidden_states)
++            maybe_reserve_topk_topp_workspace(
++                self.vllm_config, logits.device, logits.shape[-1]
++            )
 +            dummy_input_batch = InputBatch.make_dummy(
 +                num_reqs, num_reqs, self.input_buffers
 +            )
@@ -115,7 +121,7 @@
 
      @torch.inference_mode()
      def _dummy_pooler_run(self, hidden_states: torch.Tensor) -> None:
-@@ -1075,33 +1080,42 @@
+@@ -1106,33 +1111,42 @@
          if self.supports_mm_inputs and self.is_first_pp_rank:
              mm_config = self.model_config.multimodal_config
              if mm_config is not None and not mm_config.skip_mm_profiling:
@@ -187,7 +193,7 @@
          if self.encoder_cache is not None:
 --- a/model_executor/model_loader/base_loader.py
 +++ b/model_executor/model_loader/base_loader.py
-@@ -9,6 +9,7 @@
+@@ -10,6 +10,7 @@
  import torch.nn as nn
 
  import vllm.envs as envs
@@ -195,7 +201,7 @@
  from vllm.config import ModelConfig, VllmConfig
  from vllm.config.load import LoadConfig
  from vllm.logger import init_logger
-@@ -86,11 +87,12 @@
+@@ -140,11 +141,12 @@
          with set_default_torch_dtype(model_config.dtype):
              with target_device:
                  time_before_load = time.perf_counter()
@@ -213,16 +219,16 @@
                  time_after_load = time.perf_counter()
                  logger.info_once(
                      "Initializing model took %.6f seconds",
-@@ -98,7 +100,8 @@
-                 )
+@@ -155,7 +157,8 @@
+                 logger.debug("Loading weights on %s ...", load_device)
+                 if direct_reload_enabled():
+                     track_loaded_params(model)  # what every update must load again
+-                self.load_weights(model, model_config)
++                with phase("load_weights"):
++                    self.load_weights(model, model_config)
 
-             logger.debug("Loading weights on %s ...", load_device)
--            self.load_weights(model, model_config)
-+            with phase("load_weights"):
-+                self.load_weights(model, model_config)
-
-             # Release transient tensors held by PyTorch's caching allocator
-             # before weight post-processing and raw CUDA driver allocations.
+                 # Release transient tensors held by PyTorch's caching allocator
+                 # before weight post-processing and raw CUDA driver allocations.
 --- a/model_executor/model_loader/default_loader.py
 +++ b/model_executor/model_loader/default_loader.py
 @@ -10,6 +10,7 @@
@@ -233,7 +239,7 @@
  from torch import nn
  from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
-@@ -227,6 +228,8 @@
+@@ -228,6 +229,8 @@
          if subfolder is not None:
              hf_folder = os.path.join(hf_folder, subfolder)
 

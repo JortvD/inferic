@@ -77,6 +77,7 @@ def emit_profile(worker):
     runner = worker.model_runner
     config = worker.vllm_config
     manager = getattr(runner, "cudagraph_manager", None)
+    breakable = getattr(manager, "breakable_cg_runner", None)
     groups = getattr(runner, "attn_groups", ())
     graph_mode = config.compilation_config.cudagraph_mode
     spec = getattr(runner, "speculative_config", None)
@@ -84,6 +85,11 @@ def emit_profile(worker):
         "graph_mode": getattr(graph_mode, "name", None),
         "compile_mode": getattr(config.compilation_config.mode, "name", None),
         "capture_token_counts": sorted(manager.captured_token_counts()) if manager else [],
+        "prefill_capture_token_counts": sorted({
+            entry.batch_descriptor.num_tokens
+            for entry in getattr(breakable, "entries", {}).values()
+            if entry.capture is not None
+        }),
         "attention_backends": sorted({group.backend.__name__
                                       for groups_per_cache in (groups or ())
                                       for group in groups_per_cache}),

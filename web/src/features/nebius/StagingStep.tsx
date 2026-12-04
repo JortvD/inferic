@@ -33,7 +33,7 @@ export function StagingStep({
     <>
       <Notice tone="success">
         The checkpoint bucket is ready. The next Codex request can start a worker and download the pinned
-        Qwen3.8-27B-FP8 model from Hugging Face.
+        Qwen4-35B-A3B-FP8 model from Hugging Face.
       </Notice>
       {staging?.step === "ready" && <ArtifactStaging staging={staging} busy={false} detail={null} />}
       <a href="/#response-gateway" className={link + " text-sm"}>

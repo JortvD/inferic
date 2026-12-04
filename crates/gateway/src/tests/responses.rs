@@ -2,8 +2,8 @@ use super::*;
 use crate::responses::prepare;
 
 #[test]
-#[ignore = "requires Jinja2 and INFERIC_QWEN_TEMPLATE pointing to the pinned model template"]
-fn client_requests_render_against_pinned_qwen_template() {
+#[ignore = "requires INFERIC_QWEN_ENCODER pointing to the pinned Qwen4 encoder"]
+fn client_requests_render_with_pinned_qwen_encoder() {
     use std::{
         io::Write,
         path::Path,
@@ -47,11 +47,11 @@ fn client_requests_render_against_pinned_qwen_template() {
     });
     crate::anthropic::prepare(&mut claude, false).unwrap();
     let python = std::env::var_os("INFERIC_TEST_PYTHON").unwrap_or_else(|| "python3".into());
-    let template = std::env::var_os("INFERIC_QWEN_TEMPLATE").expect("set INFERIC_QWEN_TEMPLATE");
+    let encoder = std::env::var_os("INFERIC_QWEN_ENCODER").expect("set INFERIC_QWEN_ENCODER");
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/qwen_template.py");
     let mut child = Command::new(python)
         .arg(script)
-        .arg(template)
+        .arg(encoder)
         .stdin(Stdio::piped())
         .spawn()
         .unwrap();

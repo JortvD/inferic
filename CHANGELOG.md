@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Pin Qwen4-35B-A3B-FP8 and its matching vLLM runtime. Stage the new snapshot on upgrade.
+- Serve inference through vLLM’s Rust API server, with token checkpoint replay for Responses, Chat Completions, and Messages.
+- Use NVFP4 attention KV and FP8 index KV with Qwen4. Start with full decode and piecewise prefill CUDA graphs and verify both capture sets before serving.
+
 ## v0.2.1
 
 - Default to 16 active requests, 32 admitted requests, 16 worker sequences, and a 4,096-token worker batch. Favor warm prompts and limit large prefill chunks.

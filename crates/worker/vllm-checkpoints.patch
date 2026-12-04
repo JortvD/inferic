@@ -1,8 +1,8 @@
 --- a/entrypoints/openai/responses/protocol.py
 +++ b/entrypoints/openai/responses/protocol.py
-@@ -245,6 +245,7 @@
- 
- 
+@@ -315,6 +315,7 @@
+
+
  class ResponsesRequest(OpenAIBaseModel):
 +    inferic_prefix: list[dict] | None = Field(default=None, exclude=True)
      # Ordered by official OpenAI API documentation
@@ -10,17 +10,27 @@
      background: bool | None = False
 --- a/entrypoints/openai/responses/serving.py
 +++ b/entrypoints/openai/responses/serving.py
-@@ -82,7 +82,8 @@
+@@ -41,6 +41,10 @@
+     SimpleContext,
+ )
+ from vllm.entrypoints.openai.responses.harmony import harmony_to_response_output
++from vllm.entrypoints.openai.responses.inferic_checkpoint import (
++    InfericCheckpoint,
++    inferic_timing,
++)
+ from vllm.entrypoints.openai.responses.protocol import (
+     InputTokensDetails,
+     OutputTokensDetails,
+@@ -83,7 +87,7 @@
  from vllm.logprobs import Logprob as SampleLogprob
- from vllm.logprobs import SampleLogprobs
+ from vllm.logprobs import LogprobsOnePosition, SampleLogprobs
  from vllm.lora.request import LoRARequest
 -from vllm.outputs import CompletionOutput
 +from vllm.outputs import CompletionOutput, RequestOutput
-+from .inferic_checkpoint import InfericCheckpoint, inferic_timing
  from vllm.parser import Parser, ParserManager
  from vllm.renderers import TokenizeParams
  from vllm.renderers.chat_utils import (
-@@ -377,10 +378,12 @@
+@@ -368,10 +372,12 @@
          lora_request = self._maybe_get_adapters(request)
          model_name = self.models.model_name(lora_request)
 
@@ -33,24 +43,24 @@
          if isinstance(render_result, ErrorResponse):
              return render_result
          messages = render_result.messages
-@@ -490,6 +493,8 @@
+@@ -483,6 +489,8 @@
+                     context = SimpleContext(
                          response_parser=response_parser,
                      )
-
-+            context._inferic_render_ms = inferic_render_ms
 +
++            context._inferic_render_ms = inferic_render_ms
+
              reasoning_parser_kwargs = None
              if (
-                 context.response_parser is not None
-@@ -531,6 +536,7 @@
+@@ -525,6 +533,7 @@
                  reasoning_parser_kwargs=reasoning_parser_kwargs,
                  reasoning_ended=True if request._grammar_from_parser else None,
                  max_tool_calls=request.max_tool_calls,
 +                inferic_prefix=request.inferic_prefix,
              )
              generators.append(generator)
- 
-@@ -655,7 +661,38 @@
+
+@@ -649,7 +658,38 @@
          reasoning_parser_kwargs: dict[str, Any] | None = None,
          reasoning_ended: bool | None = None,
          max_tool_calls: int | None = None,
@@ -88,10 +98,10 @@
 +
          max_model_len = self.model_config.max_model_len
          cache_salt = cast(str | None, engine_input.get("cache_salt"))
- 
-@@ -687,6 +724,9 @@
+
+@@ -681,6 +721,9 @@
              )
- 
+
              async for res in generator:
 +                if original_prompt is not None:
 +                    res.prompt_token_ids = original_prompt
@@ -99,7 +109,7 @@
                  context.request_metrics = res.metrics
                  context.append_output(res)
                  # NOTE(woosuk): The stop condition is handled by the engine.
-@@ -1254,6 +1294,17 @@
+@@ -1288,6 +1331,17 @@
              finish_reason = output.finish_reason
              delta_text = output.text
              delta_token_ids = as_list(output.token_ids)
@@ -114,41 +124,42 @@
 +                render_ms=getattr(ctx, "_inferic_render_ms", None),
 +            )
 +            replaying = getattr(ctx, "_inferic_replaying", False)
- 
+
              if ctx.response_parser:
                  delta_message = ctx.response_parser.parse_delta(
-@@ -1267,6 +1318,8 @@
-                 delta_message = DeltaMessage(content=output.text)
- 
+@@ -1304,6 +1358,8 @@
+                 ctx.record_first_content_token(ctx.last_output.metrics)
+
              if not delta_message:
 +                if request.inferic_prefix is not None and not replaying:
 +                    yield checkpoint
                  continue
              delta_message = maybe_filter_parallel_tool_calls(delta_message, request)
- 
-@@ -1277,13 +1330,19 @@
- 
+
+@@ -1314,12 +1370,18 @@
+
                  if processor.needs_transition(target_state, tool_call):
                      for event in processor.close_current():
--                        yield _increment_sequence_number_and_return(event)
 +                        if not replaying:
 +                            yield _increment_sequence_number_and_return(event)
-                     for event in processor.open(target_state, tool_call):
--                        yield _increment_sequence_number_and_return(event)
++                    for event in processor.open(target_state, tool_call):
 +                        if not replaying:
 +                            yield _increment_sequence_number_and_return(event)
- 
-                 for event in processor.emit_delta(dm, output, _get_logprobs):
--                    yield _increment_sequence_number_and_return(event)
++
++                for event in processor.emit_delta(dm, output, _get_logprobs):
 +                    if not replaying:
-+                        yield _increment_sequence_number_and_return(event)
- 
+                         yield _increment_sequence_number_and_return(event)
+-                    for event in processor.open(target_state, tool_call):
+-                        yield _increment_sequence_number_and_return(event)
+-
+-                for event in processor.emit_delta(dm, output, _get_logprobs):
+-                    yield _increment_sequence_number_and_return(event)
++
 +            if request.inferic_prefix is not None and not replaying:
 +                yield checkpoint
-+
+
          for event in processor.close_current(response_item_status(finish_reason)):
              yield _increment_sequence_number_and_return(event)
- 
 --- /dev/null
 +++ b/entrypoints/openai/responses/inferic_checkpoint.py
 @@ -0,0 +1,30 @@
@@ -184,7 +195,7 @@
 +    }
 --- a/entrypoints/openai/chat_completion/protocol.py
 +++ b/entrypoints/openai/chat_completion/protocol.py
-@@ -235,6 +235,7 @@
+@@ -240,6 +240,7 @@
 
 
  class ChatCompletionRequest(OpenAIBaseModel):
@@ -202,7 +213,7 @@
  from http import HTTPStatus
  from typing import Any, Final, cast
 
-@@ -44,6 +45,11 @@
+@@ -46,6 +47,11 @@
      ChatStreamProcessor,
  )
  from vllm.entrypoints.openai.models.serving import OpenAIServingModels
@@ -214,7 +225,7 @@
  from vllm.entrypoints.serve.engine.protocol import (
      CompletionTokenUsageInfo,
      ErrorResponse,
-@@ -59,7 +65,7 @@
+@@ -61,7 +67,7 @@
  from vllm.inputs import EngineInput, MultiModalPlaceholders
  from vllm.logger import init_logger
  from vllm.logprobs import Logprob
@@ -223,7 +234,7 @@
  from vllm.parser import ParserManager
  from vllm.parser.abstract_parser import Parser
  from vllm.renderers.chat_utils import (
-@@ -74,6 +80,23 @@
+@@ -77,6 +83,23 @@
  from vllm.utils.serial_utils import numpy2base64
 
  logger = init_logger(__name__)
@@ -247,7 +258,7 @@
 
 
  def _get_mm_token_counts(engine_input: EngineInput) -> dict[str, int]:
-@@ -383,6 +406,23 @@
+@@ -396,6 +419,23 @@
              )
              session_id = self._get_session_id(request, raw_request)
 
@@ -271,19 +282,21 @@
              if isinstance(sampling_params, BeamSearchParams):
                  generator = self.beam_search(
                      prompt=engine_input,
-@@ -406,8 +446,11 @@
+@@ -420,8 +460,11 @@
                      **self._engine_reasoning_kwargs(
                          request, parser, chat_template_kwargs, prompt_token_ids
                      ),
+-                )
+-
 +                    **inferic_kwargs,
-                 )
-
++                )
++
 +            if prefix:
 +                generator = _inferic_replay(generator, prefix, sub_request_id, prompt_token_ids)
              generators.append(generator)
 
          assert len(generators) == 1
-@@ -494,7 +537,7 @@
+@@ -506,7 +549,7 @@
                  chat_template_kwargs=chat_template_kwargs,
                  mm_token_counts=mm_token_counts,
              ):
@@ -292,7 +305,7 @@
                      data = chunk.model_dump_json()
                  else:
                      data = chunk.model_dump_json(
-@@ -518,7 +561,10 @@
+@@ -530,7 +573,10 @@
          request_metadata: RequestResponseMetadata,
          chat_template_kwargs: dict[str, Any] | None = None,
          mm_token_counts: dict[str, int] | None = None,
@@ -304,7 +317,7 @@
          """Yield chat chunks or errors without serializing them into SSE frames."""
          created_time = int(time.time())
          chunk_object_type: Final = "chat.completion.chunk"
-@@ -574,8 +620,18 @@
+@@ -587,8 +633,18 @@
          )
 
          last_res: RequestOutput | None = None
@@ -323,7 +336,7 @@
                  last_res = res
                  if res.prompt_token_ids is not None:
                      num_prompt_tokens = len(res.prompt_token_ids)
-@@ -586,8 +642,9 @@
+@@ -599,8 +655,9 @@
                  # the result_generator, it needs to be sent as the FIRST
                  # response (by the try...catch).
                  if first_iteration:
@@ -335,7 +348,7 @@
                      # Send first response for each request.n (index) with
                      # the role
                      role = self.get_chat_request_role(request)
-@@ -644,7 +701,8 @@
+@@ -657,7 +714,8 @@
                                  ),
                              )
 
@@ -345,7 +358,7 @@
 
                      # Send response to echo the input portion of the
                      # last message
-@@ -684,7 +742,8 @@
+@@ -690,7 +748,8 @@
                                          ),
                                      )
 
@@ -355,7 +368,7 @@
                      first_iteration = False
 
                  for output in res.outputs:
-@@ -742,6 +801,29 @@
+@@ -759,6 +818,29 @@
                      # "control token" for tool calls or the parser otherwise
                      # wasn't ready to send a token, then
                      #   get the next token without streaming a chunk
@@ -385,7 +398,7 @@
                      hide_stream_metadata = processor.hide_metadata
                      if hide_stream_metadata:
                          logprobs = None
-@@ -755,6 +837,8 @@
+@@ -772,6 +854,8 @@
                              and logprobs is None
                              and (not request.return_token_ids or hide_stream_metadata)
                          ):
@@ -394,7 +407,7 @@
                              continue
                          delta_message = DeltaMessage()
 
-@@ -822,6 +906,7 @@
+@@ -839,6 +923,7 @@
                          )
 
                          finish_reason_sent[i] = True
@@ -402,7 +415,7 @@
 
                      chunk = ChatCompletionStreamResponse(
                          id=request_id,
-@@ -860,7 +945,10 @@
+@@ -877,7 +962,10 @@
                              ),
                          )
 
@@ -414,7 +427,7 @@
 
              if self._include_reasoning_tokens_details and not include_continuous_usage:
                  for i, processor in enumerate(processors):
-@@ -921,7 +1009,16 @@
+@@ -940,7 +1028,16 @@
                      system_fingerprint=self.system_fingerprint,
                      metrics=stream_per_request_metrics,
                  )
@@ -434,7 +447,7 @@
              num_completion_tokens = sum(p.num_output_tokens for p in processors)
 --- a/v1/engine/__init__.py
 +++ b/v1/engine/__init__.py
-@@ -224,6 +224,7 @@
+@@ -243,6 +243,7 @@
      # Prompt block hashes computed by the frontend with the engine's
      # PrefixHashConfig, including any extra keys (LoRA, multimodal, cache salt).
      block_hashes: list[bytes] | None = None
@@ -444,7 +457,7 @@
      def params(self) -> SamplingParams | PoolingParams:
 --- a/v1/engine/async_llm.py
 +++ b/v1/engine/async_llm.py
-@@ -426,6 +426,7 @@
+@@ -439,6 +439,7 @@
          prompt_text: str | None = None,
          reasoning_ended: bool | None = None,
          reasoning_parser_kwargs: dict[str, Any] | None = None,
@@ -452,7 +465,7 @@
          kv_hints: KvHintsEnvelope | None = None,
      ) -> RequestOutputCollector:
          """Add new request to the AsyncLLM."""
-@@ -532,6 +533,8 @@
+@@ -545,6 +546,8 @@
          if reasoning_parser_kwargs is not None:
              request.reasoning_parser_kwargs = reasoning_parser_kwargs
 
@@ -461,7 +474,7 @@
          self.input_processor.assign_request_id(request)
 
          # We start the output_handler on the first call to add_request() so
-@@ -756,6 +759,7 @@
+@@ -769,6 +772,7 @@
          kv_hints: KvHintsEnvelope | None = None,
          reasoning_ended: bool | None = None,
          reasoning_parser_kwargs: dict[str, Any] | None = None,
@@ -469,7 +482,7 @@
      ) -> AsyncGenerator[RequestOutput, None]:
          """Main function called by the API server to kick off a request
              * 1) Making an AsyncStream corresponding to the Request.
-@@ -798,6 +802,7 @@
+@@ -811,6 +815,7 @@
                  prompt_text=prompt_text,
                  reasoning_ended=reasoning_ended,
                  reasoning_parser_kwargs=reasoning_parser_kwargs,
@@ -479,7 +492,7 @@
              # The output_handler task pushes items into the queue.
 --- a/v1/engine/output_processor.py
 +++ b/v1/engine/output_processor.py
-@@ -349,6 +349,14 @@
+@@ -370,6 +370,14 @@
              stream_input=request.resumable,
              remote_prefill_cached_tokens=remote_prefill_cached_tokens,
          )
@@ -496,7 +509,7 @@
              state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
 --- a/v1/request.py
 +++ b/v1/request.py
-@@ -151,6 +151,7 @@
+@@ -154,6 +154,7 @@
              self.prompt_token_ids, prompt_embeds
          )
          self._output_token_ids: list[int] = []
@@ -504,7 +517,7 @@
          if self.prompt_token_ids is None:
              self._all_token_ids: list[int] = TokenBuffer([0] * self.num_prompt_tokens)
          elif self.prompt_is_token_ids is None:
-@@ -260,7 +261,7 @@
+@@ -265,7 +266,7 @@
          block_hasher: Callable[["Request"], list["BlockHash"]] | None,
          block_hashes: list["BlockHash"] | None = None,
      ) -> "Request":
@@ -513,7 +526,7 @@
              request_id=request.request_id,
              client_index=request.client_index,
              prompt_token_ids=request.prompt_token_ids,
-@@ -283,6 +284,10 @@
+@@ -288,6 +289,10 @@
              abort_immediately=request.abort_immediately,
              block_hashes=block_hashes,
          )
@@ -526,7 +539,7 @@
          self,
 --- a/v1/core/sched/scheduler.py
 +++ b/v1/core/sched/scheduler.py
-@@ -1289,9 +1289,10 @@
+@@ -1298,9 +1298,10 @@
 
                      # Track first scheduled prefill, not post-preemption repeat prefills
                      if request.prefill_stats and request.num_preemptions <= 0:
@@ -539,7 +552,7 @@
                              num_local_cached_tokens=num_new_local_computed_tokens,
                              num_external_cached_tokens=num_external_computed_tokens,
                          )
-@@ -3693,8 +3694,16 @@
+@@ -3870,7 +3871,15 @@
                      message=f"Invalid structured outputs: {struct_output_req.grammar}",
                  )
                  return False
@@ -553,6 +566,5 @@
 +                return False
              # Grammar is ready, promote to waiting state.
              request.status = RequestStatus.WAITING
- 
+
          elif request.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
-             # Streaming input request waiting for more input.

@@ -805,7 +805,7 @@ fn resolved(
         let expected = captures["prefill_cudagraph_capture_token_sizes"]
             .as_array()
             .unwrap();
-        if !observed["capture_token_counts"]
+        if !observed["prefill_capture_token_counts"]
             .as_array()
             .is_some_and(|counts| expected.iter().all(|size| counts.contains(size)))
         {
@@ -818,12 +818,14 @@ fn resolved(
     if baseline.gpu_checkpoint && observed["handoff_connector"].as_str().is_none() {
         return Some("GPU handoff connector is unavailable for this combination");
     }
-    if profile.fp8_kv
-        && !observed["kv_dtype"]
-            .as_str()
-            .is_some_and(|dtype| dtype.starts_with("fp8"))
+    if observed["kv_dtype"] != profile.kv_dtype.flag() {
+        return Some("Runtime did not confirm the requested attention KV dtype");
+    }
+    if profile.gpu_memory_percent.is_none()
+        && profile.kv_bytes != baseline.kv_bytes
+        && observed["kv_bytes"] != profile.kv_bytes
     {
-        return Some("Runtime did not confirm FP8 attention KV");
+        return Some("Runtime did not confirm the larger KV budget");
     }
     if profile.gpu_memory_percent.is_none()
         && profile.kv_bytes != baseline.kv_bytes
@@ -920,7 +922,7 @@ fn combine(
         merge!(attention);
         merge!(gdn_prefill);
         merge!(linear);
-        merge!(fp8_kv);
+        merge!(kv_dtype);
         merge!(kv_bytes);
         merge!(gpu_memory_percent);
         merged += usize::from(previous != combined);

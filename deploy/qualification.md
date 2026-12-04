@@ -6,6 +6,8 @@ Use the normal operator install form and the Codex profile supplied with the rep
 
 Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `python3 deploy/check-vllm-patches.py` where Docker can run AMD64 containers and GNU patch 2.7 or later is available. The check copies the installed Python files out of the pinned image and applies the worker's patch stack with fuzz disabled. It runs without a GPU.
 
+The Compose build builds a checksum-pinned Rust frontend from the Qwen4 vLLM source revision in `Dockerfile` and applies `crates/worker/vllm-rust-checkpoints.patch`. On the worker, vLLM launches that frontend over its local engine connection. During qualification, confirm the frontend serves Responses, Chat Completions, Messages, and session snapshots, including after process interruption.
+
 ## Connectivity
 
 - Check that an unauthenticated `GET /v1/models` on the public hostname returns 401. Confirm that signed-out visitors see the homepage at `/` and that a protected page such as `/requests` redirects to sign-in and returns there after login. Confirm that `/api/status` returns 200 after signing in as an admin. The public dashboard should be unavailable by default. If you enable it, repeat the homepage and sign-in checks over HTTPS.
@@ -17,10 +19,11 @@ Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `pytho
 
 - With Codex, Claude Code, OpenCode 2, and the OpenAI Python SDK installed, run `cargo test -p inferic-gateway --locked real_ -- --ignored`. Set `INFERIC_TEST_PYTHON` to the Python executable with the SDK installed if it differs from `python3`. These tests use a loopback gateway and mock worker for tool rounds, worker recovery, and client errors.
 - Install the dashboard dependencies with `npm ci --prefix web`, then run `python3 tests/opencode_launch.py` on macOS or Linux with Node and OpenCode 2 on `PATH`. The test generates the dashboard command, starts the full-screen client on a pseudo-terminal, and verifies a streamed fixture reply.
-- Set `INFERIC_QWEN_TEMPLATE` to the pinned model's `chat_template.jinja` and use a Python environment with Jinja2. Run `cargo test -p inferic-gateway --locked client_requests_render_against_pinned_qwen_template -- --ignored`. The check verifies the template digest from the artifact manifest and renders synthetic requests after gateway preparation, including a resumed tool round with a compaction summary.
+- Set `INFERIC_QWEN_ENCODER` to the pinned model's `encoding_qwen4.py` and use Python 3.10 or later via `INFERIC_TEST_PYTHON`. Run `cargo test -p inferic-gateway --locked client_requests_render_with_pinned_qwen_encoder -- --ignored`. The check verifies the encoder digest from the artifact manifest and renders synthetic requests after gateway preparation, including a resumed tool round with a compaction summary.
 
 ## Placement and cold startup
 
+- Confirm `/v1/models` and generated client settings report the default 262,144-token context with the automatic KV budget.
 - Record the eligible offers before each launch and check the chosen hourly price against the dashboard. Confirm the GPU remains stopped before the first inference request and is deleted after the idle timeout.
 - Run at least three cold starts with empty guest disks on each supported GPU family. Compare time to first output with the previous build in the same region and on the same preset. Repeat with the bucket in another region. Record placement and capacity waits separately.
 - In Workers, compare **Download and verify model weights** and **Pull and unpack the pinned vLLM image**. These phases overlap. Record their combined wall time, the Docker preparation time, and whether the pull used the containerd Transfer Service. Compare the zstd image with eight concurrent unpacks against the previous gzip image on the same preset.
@@ -48,10 +51,10 @@ Pull the AMD64 digest declared in `crates/artifacts/src/lib.rs`, then run `pytho
 
 ## Cold-start changes in this build
 
-- The pinned snapshot has 28.75 GiB of weights across 66 shards and the largest shard is 5.59 GiB. The pinned upstream AMD64 vLLM image is 7.39 GiB compressed with Zstandard. The worker starts the largest weight shard first and uses 32 MiB GET ranges aligned to the existing upload part size. [Pinned Qwen snapshot](https://huggingface.co/Qwen/Qwen3.8-27B-FP8/tree/c3a462cc3d38cf351f3b26cbd763469eeb74ef81) · [Nebius Object Storage performance](https://docs.nebius.com/object-storage/performance-cost-best-practices)
+- The pinned FP8 snapshot has 56.03 GiB of weights across 33 shards and the largest shard is 3.71 GiB. The AMD64 vLLM image is 9.03 GiB compressed. The worker starts the largest weight shard first and uses 32 MiB GET ranges aligned to the upload part size. [Pinned Qwen snapshot](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8/tree/4d35041fcd017a5608bd83bb65388757919d029c) · [Nebius Object Storage performance](https://docs.nebius.com/object-storage/performance-cost-best-practices)
 - A worker with enough available RAM keeps both weights and Docker layers on size-limited tmpfs mounts. It leaves 32 GiB available for the engine and other work at planning time. The worker prioritizes the weights if only one fits and reports boot-disk fallback in its startup history.
 - After the text, tool, and image probes pass, check for **Reclaim staged model memory** and the freed byte count in Workers. The worker retains the shards if a vLLM process still holds an open file or mapping. The running Docker container continues to use its image layers.
-- Workers download a checksum-pinned containerd release from GitHub and use its Transfer Service to pull the vLLM image from Docker Hub with eight concurrent unpacks. Docker uses the same image store and mounts the Inferic patches read-only. If the parallel store is unavailable, Docker can pull the same digest through its classic store. Existing staged model manifests work with the new runtime digest. [Zstandard vLLM image](https://hub.docker.com/r/vllm/vllm-openai/tags?name=v0.34.0-x86_64-zstd)
+- Workers download a checksum-pinned containerd release from GitHub and use its Transfer Service to pull the vLLM image from Docker Hub with eight concurrent unpacks. Docker uses the same image store and mounts the Inferic patches read-only. If the parallel store is unavailable, Docker can pull the same digest through its classic store. Installations stage the new artifact manifest automatically when the gateway starts. [Qwen4 vLLM recipe](https://recipes.vllm.ai/Qwen/Qwen4-35B-A3B)
 
 ## Checkpoint pressure measurements
 

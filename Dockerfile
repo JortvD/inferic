@@ -15,7 +15,28 @@ COPY crates/ crates/
 FROM rust-source AS server
 RUN cargo build --locked --release -p inferic-gateway
 
+FROM rust:1-bookworm AS amd64-vllm
+WORKDIR /frontend
+COPY crates/worker/vllm-rust-checkpoints.patch /frontend/checkpoints.patch
+RUN curl --fail --silent --show-error --location --retry 3 \
+      https://codeload.github.com/vllm-project/vllm/tar.gz/23ead6949b12f5ad82fad7386e4c82a3eebd7c0e -o source.tar.gz \
+    && printf '%s  source.tar.gz\n' c5d5486cc8d3422c7b422b22b57219e32d9aaee69a854456b5e365863fda485d | sha256sum --check \
+    && tar -xzf source.tar.gz --strip-components=2 vllm-23ead6949b12f5ad82fad7386e4c82a3eebd7c0e/rust \
+    && patch --batch --forward --fuzz=0 -p1 -i checkpoints.patch
+RUN if [ "$(dpkg --print-architecture)" != "amd64" ]; then \
+      apt-get update && apt-get install -y --no-install-recommends g++-x86-64-linux-gnu libc6-dev-amd64-cross \
+      && rustup target add x86_64-unknown-linux-gnu; \
+      export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=x86_64-linux-gnu-gcc \
+        CC_x86_64_unknown_linux_gnu=x86_64-linux-gnu-gcc \
+        CXX_x86_64_unknown_linux_gnu=x86_64-linux-gnu-g++ \
+        AR_x86_64_unknown_linux_gnu=x86_64-linux-gnu-ar; \
+    fi \
+    && cargo build --locked --release --jobs 4 --target x86_64-unknown-linux-gnu -p vllm-cmd --features native-tls-vendored \
+    && cp target/x86_64-unknown-linux-gnu/release/vllm-rs /vllm-rs
+
 FROM rust-source AS amd64-worker
+COPY --from=amd64-vllm /vllm-rs /opt/build/vllm-rs
+ENV INFERIC_VLLM_RS=/opt/build/vllm-rs
 RUN if [ "$(dpkg --print-architecture)" = "amd64" ]; then \
       cargo build --locked --release -p inferic-worker \
       && cp target/release/inferic-worker /inferic-linux-amd64; \

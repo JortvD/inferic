@@ -2,7 +2,9 @@
 
 Inferic is a self-hosted inference gateway built to keep requests running when lower-cost spot GPUs are reclaimed.
 
-The gateway and dashboard run on a host you manage. GPU workers run Qwen3.8-27B-FP8 on Nebius, with checkpoints in private Nebius Object Storage. Connect Codex, Claude Code, OpenCode, or your own application through the inference API.
+The gateway and dashboard run on a host you manage. GPU workers run Qwen4-35B-A3B-FP8 on Nebius, with checkpoints in private Nebius Object Storage. Connect Codex, Claude Code, OpenCode, or your own application through the inference API.
+
+Qwen4 workers require a single GPU with at least 80 GB of advertised VRAM. The default context limit is 262,144 tokens. Upgrading stages the new model in the installation’s Object Storage bucket before starting a worker.
 
 - **Control GPU costs.** Workers start on demand and shut down when idle. Set an hourly price cap and daily or monthly GPU spending limits.
 - **Recover from worker interruptions.** Inferic can start a replacement worker and resume generation from a checkpoint or recompute the missing context.

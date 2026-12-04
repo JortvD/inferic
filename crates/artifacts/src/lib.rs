@@ -18,13 +18,12 @@ pub struct SignRequest {
     pub query: BTreeMap<String, String>,
 }
 
-pub const MODEL: &str = "Qwen/Qwen3.8-27B-FP8";
-pub const REVISION: &str = "c3a462cc3d38cf351f3b26cbd763469eeb74ef81";
-pub const IMAGE: &str = "docker.io/vllm/vllm-openai@sha256:d4cde8dff53dc7fb5d85990b073492893c7a62c24e5d46723fdb5afd296dd459";
-const GZIP_IMAGE: &str = "vllm/vllm-openai:v0.34.0@sha256:20fdb089454afbb324efa4110a2c025ff7b27cc1a086e07aa580b18df8ad1ce1";
-pub const RELEASE: &str = "qwen38-27b-fp8-v1";
+pub const MODEL: &str = "Qwen/Qwen4-35B-A3B-FP8";
+pub const REVISION: &str = "4d35041fcd017a5608bd83bb65388757919d029c";
+pub const IMAGE: &str = "docker.io/vllm/vllm-openai@sha256:5db74326d369be645e368454e81e0fd46e5bc0b383996254838bd776ebcd88ae";
+pub const RELEASE: &str = "qwen4-35b-a3b-fp8-v1";
 pub const RUNTIME_PATH: &str = "runtime.tar"; // Legacy manifest entry.
-pub const IMAGE_DOWNLOAD_BYTES: u64 = 7_935_580_513;
+pub const IMAGE_DOWNLOAD_BYTES: u64 = 9_696_070_205;
 pub const MAX_CONTEXT_WINDOW: u32 = 262_144;
 pub const PART_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -55,17 +54,14 @@ impl Manifest {
     /// LFS SHA-256 values come from the pinned Hub revision. The remaining
     /// files were checked against their Git blob IDs before hashing.
     pub fn hugging_face() -> Result<Self> {
-        let manifest: Self = serde_json::from_str(include_str!("../qwen38-fp8-hub.json"))?;
+        let manifest: Self = serde_json::from_str(include_str!("../qwen4-fp8-hub.json"))?;
         manifest.validate()?;
         Ok(manifest)
     }
 
     pub fn validate(&self) -> Result<()> {
         ensure!(
-            self.release == RELEASE
-                && self.revision == REVISION
-                // Existing manifests pin the same uncompressed image with gzip layers.
-                && matches!(self.image.as_str(), IMAGE | GZIP_IMAGE),
+            self.release == RELEASE && self.revision == REVISION && self.image == IMAGE,
             "artifact release mismatch"
         );
         let mut files = std::collections::HashSet::new();
@@ -118,15 +114,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn pinned_hub_snapshot_preserves_tool_image_and_mtp_files() {
+    fn pinned_hub_snapshot_contains_both_tokenizers_and_model_weights() {
         let manifest = Manifest::hugging_face().unwrap();
         assert_eq!(manifest.revision, REVISION);
         for required in [
-            "model/chat_template.jinja",
-            "model/tokenizer.json",
+            "model/tokenizer-compat/chat_template.jinja",
+            "model/tokenizer-compat/tokenizer.json",
+            "model/tokenization_qwen4.py",
+            "model/tiktoken.model",
             "model/preprocessor_config.json",
             "model/model.safetensors.index.json",
-            "model/mtp.safetensors",
         ] {
             assert!(manifest.files.iter().any(|file| file.path == required));
         }
@@ -136,7 +133,7 @@ mod tests {
                 .iter()
                 .filter(|file| file.path.ends_with(".safetensors"))
                 .count(),
-            66
+            33
         );
         assert!(
             manifest
@@ -147,11 +144,11 @@ mod tests {
     }
 
     #[test]
-    fn staged_model_manifests_accept_both_pinned_image_encodings() {
+    fn staged_model_manifests_require_the_pinned_runtime() {
         let mut manifest = Manifest {
             release: RELEASE.into(),
             revision: REVISION.into(),
-            image: GZIP_IMAGE.into(),
+            image: IMAGE.into(),
             files: ["model/config.json", "model/model.safetensors"]
                 .into_iter()
                 .map(|path| Artifact {
@@ -162,8 +159,6 @@ mod tests {
                 })
                 .collect(),
         };
-        manifest.validate().unwrap();
-        manifest.image = IMAGE.into();
         manifest.validate().unwrap();
         manifest.image = "vllm/vllm-openai:latest".into();
         assert!(manifest.validate().is_err());

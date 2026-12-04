@@ -50,7 +50,7 @@ impl SessionCache {
             config.revision,
             platform,
             std::env::consts::ARCH,
-            engine.baseline.fp8_kv,
+            engine.baseline.kv_dtype,
             engine.baseline.speculation,
         ]);
         Some(Arc::new(Self {

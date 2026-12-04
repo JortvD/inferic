@@ -53,11 +53,14 @@ impl Default for WorkerCapacity {
 }
 
 impl WorkerCapacity {
-    pub const BASE_KV_BYTES: u64 = 34 << 30;
+    pub const MINIMUM_VRAM_GIB: u32 = 80;
+    pub const BASE_KV_BYTES: u64 = 24 << 30;
 
     pub fn kv_cache_bytes(self, vram_bytes: Option<u64>) -> u64 {
         if self.kv_cache_gib == 0 {
-            let extra = vram_bytes.unwrap_or_default().saturating_sub(80 << 30);
+            let extra = vram_bytes
+                .unwrap_or_default()
+                .saturating_sub(u64::from(Self::MINIMUM_VRAM_GIB) << 30);
             Self::BASE_KV_BYTES + extra / 4 * 3
         } else {
             u64::from(self.kv_cache_gib) << 30

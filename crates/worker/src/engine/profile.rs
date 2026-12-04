@@ -48,6 +48,24 @@ pub enum Speculation {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KvDtype {
+    Nvfp4,
+    Fp8,
+    Bf16,
+}
+
+impl KvDtype {
+    pub fn flag(self) -> &'static str {
+        match self {
+            Self::Nvfp4 => "nvfp4",
+            Self::Fp8 => "fp8_e4m3",
+            Self::Bf16 => "bfloat16",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 pub struct EngineProfile {
     pub graphs: Graphs,
     pub model_in_ram: bool,
@@ -60,7 +78,7 @@ pub struct EngineProfile {
     pub attention: AttentionBackend,
     pub gdn_prefill: GdnPrefill,
     pub linear: Linear,
-    pub fp8_kv: bool,
+    pub kv_dtype: KvDtype,
     pub kv_bytes: u64,
     pub gpu_memory_percent: Option<u8>,
 }
@@ -68,7 +86,7 @@ pub struct EngineProfile {
 impl EngineProfile {
     pub fn tuned(model_in_ram: bool, fastokens: bool) -> Self {
         Self {
-            graphs: Graphs::CompiledDecode,
+            graphs: Graphs::Mixed(1024),
             gdn_prefill: GdnPrefill::Auto,
             fastokens,
             speculation: Speculation::Fixed(2),
@@ -104,7 +122,7 @@ impl EngineProfile {
             attention: AttentionBackend::Auto,
             gdn_prefill: GdnPrefill::Triton,
             linear: Linear::Auto,
-            fp8_kv: true,
+            kv_dtype: KvDtype::Nvfp4,
             kv_bytes: BASE_KV_BYTES,
             gpu_memory_percent: None,
         }
@@ -138,6 +156,7 @@ impl EngineProfile {
             Graphs::QuickDecode => config["mode"] = json!("NONE"),
             Graphs::CompiledDecode => config["mode"] = json!("VLLM_COMPILE"),
             Graphs::Mixed(max) => {
+                config["mode"] = json!("NONE");
                 config["prefill_cudagraph_capture_token_sizes"] = json!(
                     [128, 256, 512, 1024, 2048, 4096]
                         .into_iter()
@@ -181,7 +200,7 @@ impl EngineProfile {
             add("--gdn-prefill-backend", self.gdn_prefill.flag().into());
         }
         let mut kernel = json!({"enable_jit_warmup": false});
-        kernel["enable_flashinfer_autotune"] = json!(self.graphs != Graphs::QuickDecode);
+        kernel["enable_flashinfer_autotune"] = json!(self.graphs == Graphs::CompiledDecode);
         if self.linear != Linear::Auto {
             kernel["linear_backend"] = json!(self.linear);
         }
@@ -189,13 +208,16 @@ impl EngineProfile {
         if self.attention != AttentionBackend::Auto {
             add("--attention-backend", self.attention.flag().into());
         }
-        if self.fp8_kv {
-            add("--kv-cache-dtype", "fp8_e4m3".into());
-        }
+        add("--kv-cache-dtype", self.kv_dtype.flag().into());
+        add(
+            "--attention-config",
+            json!({"indexer_kv_dtype": "fp8"}).to_string(),
+        );
         if let Speculation::Fixed(depth) | Speculation::Adaptive(depth) = self.speculation {
             add("--speculative-config", json!({
                 "method":"mtp",
                 "num_speculative_tokens":depth,
+                "index_share_for_mtp_iteration":true,
                 "rejection_sample_method":"standard",
                 "enable_adaptive_verification":matches!(self.speculation, Speculation::Adaptive(_)),
             }).to_string());
@@ -298,8 +320,8 @@ pub fn resolve(
         "linear_cutlass" => baseline.linear = Linear::Cutlass,
         "linear_marlin" => baseline.linear = Linear::Marlin,
         "linear_triton" => baseline.linear = Linear::Triton,
-        "fp8_kv" => baseline.fp8_kv = true,
-        "bf16_kv" => baseline.fp8_kv = false,
+        "fp8_kv" => baseline.kv_dtype = KvDtype::Fp8,
+        "bf16_kv" => baseline.kv_dtype = KvDtype::Bf16,
         "larger_kv" if baseline.gpu_memory_percent.is_some() => {
             baseline.gpu_memory_percent = Some(97);
         }
@@ -328,7 +350,7 @@ mod tests {
                 .windows(2)
                 .any(|pair| pair == ["--max-num-batched-tokens", "4096"])
         );
-        assert_eq!(profile.kv_bytes, 46 << 30);
+        assert_eq!(profile.kv_bytes, 36 << 30);
         assert_eq!(
             profile.compilation()["decode_cudagraph_capture_request_sizes"],
             json!([1, 2, 4, 8, 12, 16])
@@ -383,25 +405,28 @@ mod tests {
         let profile = EngineProfile::tuned(true, true);
         assert!(profile.fastokens);
         assert!(profile.gpu_checkpoint);
-        assert!(profile.fp8_kv);
+        assert_eq!(profile.kv_dtype, KvDtype::Nvfp4);
         assert_eq!(profile.speculation, Speculation::Fixed(2));
-        assert_eq!(profile.graph_mode(), "FULL_DECODE_ONLY");
-        assert_eq!(profile.compilation()["mode"], "VLLM_COMPILE");
+        assert_eq!(profile.graph_mode(), "FULL_AND_PIECEWISE");
+        assert_eq!(profile.compilation()["mode"], "NONE");
         let flags = profile.flags();
         assert!(
             flags
                 .windows(2)
-                .any(|pair| pair == ["--kv-cache-dtype", "fp8_e4m3"])
+                .any(|pair| pair == ["--kv-cache-dtype", "nvfp4"])
         );
         assert!(
             flags
                 .iter()
-                .any(|flag| flag.contains(r#""enable_flashinfer_autotune":true"#))
+                .any(|flag| flag.contains(r#""enable_flashinfer_autotune":false"#))
         );
         let quick = resolve("decode_quick", profile, None).unwrap();
         assert_eq!(quick.compilation()["mode"], "NONE");
-        assert!(quick.fp8_kv);
-        assert!(!resolve("bf16_kv", profile, None).unwrap().fp8_kv);
+        assert_eq!(quick.kv_dtype, KvDtype::Nvfp4);
+        assert_eq!(
+            resolve("bf16_kv", profile, None).unwrap().kv_dtype,
+            KvDtype::Bf16
+        );
         let untokenized = resolve("fastokens_off", profile, None).unwrap();
         assert_eq!(untokenized, EngineProfile::tuned(true, false));
         let no_mtp = resolve("mtp_off", profile, None).unwrap();

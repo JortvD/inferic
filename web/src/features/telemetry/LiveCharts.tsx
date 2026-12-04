@@ -1,4 +1,5 @@
 import { formatCount } from "@/lib/format";
+import { taxLabel } from "@/features/costs/types";
 import type { ReactNode } from "react";
 import { compact, dollars, formatBytes, percentAxis, rate, seconds } from "./format";
 import { MetricChart } from "./MetricChart";
@@ -124,11 +125,15 @@ export function LiveCharts({ visible, history }: { visible: Sample[]; history: L
         <MetricChart
           title="Gateway replay memory"
           description="Retained prompts and generation prefixes for live requests."
-          samples={visible.map(({ timestamp_ms, gateway }) => gateway ? {
-            timestamp_ms,
-            replay_memory_bytes: gateway.replay_memory_bytes,
-            replay_memory_limit_bytes: gateway.replay_memory_limit_bytes,
-          } : { timestamp_ms })}
+          samples={visible.map(({ timestamp_ms, gateway }) =>
+            gateway
+              ? {
+                  timestamp_ms,
+                  replay_memory_bytes: gateway.replay_memory_bytes,
+                  replay_memory_limit_bytes: gateway.replay_memory_limit_bytes,
+                }
+              : { timestamp_ms },
+          )}
           series={replayMemory}
           format={(value) => formatBytes(value)}
           formatAxis={(value) => formatBytes(value)}
@@ -137,7 +142,7 @@ export function LiveCharts({ visible, history }: { visible: Sample[]; history: L
         />
         <MetricChart
           title="Cost per 1M output tokens"
-          description="GPU only, partial estimate. Includes GPU idle time."
+          description={`GPU only, partial estimate (${taxLabel(history?.tax_percent)}). Includes GPU idle time.`}
           samples={visible}
           series={[outputCost]}
           format={(value) => dollars.format(value)}

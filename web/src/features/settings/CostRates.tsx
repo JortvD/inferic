@@ -20,7 +20,7 @@ export default function CostSettings() {
 }
 
 function CostRates() {
-  const { report, error } = useCosts(1);
+  const { report, error, refresh } = useCosts(1);
   const configured = report?.rates;
   if (!configured)
     return (
@@ -35,17 +35,35 @@ function CostRates() {
       endpoint="/api/costs/rates"
       warning={error}
       version={JSON.stringify(configured)}
-      description="Enter rates in USD per unit. Leave unknown rates blank and enter zero for free usage."
-      payload={(values) =>
-        Object.fromEntries(
-          rates.map(([id]) => {
-            const value = formText(values, id);
-            return [id, value === "" ? null : Math.round(Number(value) * 1_000_000)];
-          }),
-        )
-      }
+      refresh={refresh}
+      description="Enter before-tax rates in USD per unit. Leave unknown rates blank and enter zero for free usage."
+      payload={(values) => {
+        const tax = formText(values, "tax_percent");
+        return {
+          ...Object.fromEntries(
+            rates.map(([id]) => {
+              const value = formText(values, id);
+              return [id, value === "" ? null : Math.round(Number(value) * 1_000_000)];
+            }),
+          ),
+          tax_percent: tax === "" ? null : Number(tax),
+        };
+      }}
     >
       <div className="grid gap-4 sm:grid-cols-2">
+        <Field
+          label="Tax percentage"
+          hint="Leave blank for before-tax estimates. The current rate applies to past costs and GPU spending limits."
+        >
+          <Input
+            name="tax_percent"
+            type="number"
+            step="0.000001"
+            min="0"
+            max="4294.967295"
+            defaultValue={configured.tax_percent ?? ""}
+          />
+        </Field>
         {rates.map(([id, label]) => (
           <Field label={label} key={id}>
             <Input

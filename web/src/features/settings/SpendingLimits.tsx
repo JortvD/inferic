@@ -4,6 +4,7 @@ import { Input } from "@/components/Input";
 import { Notice } from "@/components/Notice";
 import { SettingsForm } from "@/components/SettingsForm";
 import { muted } from "@/components/styles";
+import { taxLabel } from "@/features/costs/types";
 import { usePolling } from "@/hooks/usePolling";
 
 const periods = ["daily", "monthly"] as const;
@@ -15,6 +16,7 @@ type Window = {
   incomplete: boolean;
 };
 type Budget = {
+  tax_percent: number | null;
   limits: { daily_microusd: number | null; monthly_microusd: number | null };
   daily: Window;
   monthly: Window;
@@ -90,7 +92,7 @@ export function SpendingLimits() {
             <Field
               key={period}
               label={period === "daily" ? "Daily limit (USD)" : "Monthly limit (USD)"}
-              hint={`Estimated spend ${currency.format(status.estimate_microusd / 1_000_000)} · Resets ${utc.format(new Date(status.resets_at))} UTC`}
+              hint={`Estimated spend ${currency.format(status.estimate_microusd / 1_000_000)} (${taxLabel(data.tax_percent)}) · Resets ${utc.format(new Date(status.resets_at))} UTC`}
             >
               <Input
                 name={period}

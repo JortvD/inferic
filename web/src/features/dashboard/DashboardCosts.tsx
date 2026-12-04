@@ -11,7 +11,7 @@ export function DashboardCosts({ admin }: { admin: boolean }) {
   return (
     <>
       <CostSummary {...costs} admin={admin} period={<CostPeriod days={days} choose={setDays} />} />
-      <RecentRequests turnCosts={costs.report?.turns} />
+      <RecentRequests turnCosts={costs.report?.turns} taxPercent={costs.report?.tax_percent} />
     </>
   );
 }

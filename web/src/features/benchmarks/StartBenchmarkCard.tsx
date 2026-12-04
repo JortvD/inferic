@@ -7,6 +7,7 @@ import { MetricTiles } from "@/components/MetricTiles";
 import { Notice } from "@/components/Notice";
 import { Select } from "@/components/Select";
 import { muted } from "@/components/styles";
+import { taxLabel } from "@/features/costs/types";
 import { errorMessage, postJson } from "@/lib/api";
 import { formatPrice } from "@/lib/format";
 import { navigate } from "@/lib/navigation";
@@ -18,7 +19,10 @@ export function StartBenchmarkCard({ data }: { data: Listing | undefined }) {
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
   const minutes = mode === "simple" ? 30 : 120;
-  const cost = data?.offer ? (data.offer.count * data.offer.gpu_hour_microusd * minutes) / 60 : null;
+  const tax = data?.tax_percent;
+  const cost = data?.offer?.gpu_hour_microusd
+    ? (data.offer.count * data.offer.gpu_hour_microusd * minutes * (1 + (tax ?? 0) / 100)) / 60
+    : null;
 
   async function start() {
     setStarting(true);
@@ -49,7 +53,10 @@ export function StartBenchmarkCard({ data }: { data: Listing | undefined }) {
         </div>
         <MetricTiles
           stats={[
-            ["Estimated GPU cost", cost == null ? "Quote unavailable" : `About ${formatPrice(cost)}`],
+            [
+              `Estimated GPU cost (${taxLabel(tax)})`,
+              cost == null ? "Quote unavailable" : `About ${formatPrice(cost)}`,
+            ],
             ["Worker GPU", data?.offer?.gpu ?? "—"],
             ["Region", data?.offer?.region ?? "—"],
           ]}

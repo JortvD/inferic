@@ -1,5 +1,6 @@
 use super::{
     Store,
+    costs::{self, Rates, TAX_BASE},
     webhooks::{Event, emit, incident, once},
 };
 use anyhow::Result;
@@ -66,6 +67,7 @@ impl Gate {
 #[derive(Serialize)]
 pub(crate) struct Status {
     pub limits: Limits,
+    pub tax_percent: Option<f64>,
     pub daily: Period,
     pub monthly: Period,
     pub reliable_since: Option<Timestamp>,
@@ -108,7 +110,10 @@ pub(super) fn coverage(db: &Connection) -> Result<Option<Timestamp>> {
     Ok(ms.map(Timestamp::from_millisecond).transpose()?)
 }
 
-fn setting<T: serde::de::DeserializeOwned + Default>(db: &Connection, key: &str) -> Result<T> {
+pub(super) fn setting<T: serde::de::DeserializeOwned + Default>(
+    db: &Connection,
+    key: &str,
+) -> Result<T> {
     let encoded = db
         .query_row("SELECT value FROM settings WHERE key=?", [key], |r| {
             r.get::<_, String>(0)
@@ -133,7 +138,7 @@ fn period(
     now: Timestamp,
     window: Range<Timestamp>,
     limit: Option<u64>,
-    reliable_since: Option<Timestamp>,
+    (reliable_since, tax_factor): (Option<Timestamp>, i128),
     name: &str,
     events: (Event, Event),
 ) -> Result<Period> {
@@ -157,12 +162,14 @@ fn period(
             cost += i128::from(quote) * i128::from((to - from).max(0));
         }
     }
+    let taxed = cost * tax_factor;
+    let unit = HOUR_MS * TAX_BASE;
     let baseline = Period {
         limit_microusd: limit,
-        estimate_microusd: cost as f64 / HOUR_MS as f64,
+        estimate_microusd: taxed as f64 / unit as f64,
         starts_at: start,
         resets_at: reset,
-        reached: limit.is_some_and(|limit| cost >= i128::from(limit) * HOUR_MS),
+        reached: limit.is_some_and(|limit| taxed >= i128::from(limit) * unit),
         incomplete,
     };
     if let Some(limit) = limit {
@@ -179,7 +186,7 @@ fn period(
                 json!(baseline),
                 now,
             )?;
-        } else if cost * 5 >= i128::from(limit) * HOUR_MS * 4 {
+        } else if taxed * 5 >= i128::from(limit) * unit * 4 {
             once(
                 db,
                 &format!("budget:{name}:{start}:warning"),
@@ -198,8 +205,27 @@ impl Store {
         now: Timestamp,
         updated: Option<Limits>,
     ) -> Result<Status> {
+        self.budget_with_rates(now, updated, None)
+    }
+
+    pub(crate) fn save_cost_rates(&self, now: Timestamp, rates: Rates) -> Result<Status> {
+        self.budget_with_rates(now, None, Some(rates))
+    }
+
+    fn budget_with_rates(
+        &self,
+        now: Timestamp,
+        updated: Option<Limits>,
+        rates: Option<Rates>,
+    ) -> Result<Status> {
         let mut db = self.0.lock().unwrap();
         let tx = db.transaction()?;
+        let rates = if let Some(rates) = rates {
+            save(&tx, costs::SETTING, &rates)?;
+            rates
+        } else {
+            Rates::load(&tx)?
+        };
         let now_ms = now.as_millisecond();
         let previous: Limits = setting(&tx, SETTINGS)?;
         let limits = updated.unwrap_or(previous);
@@ -226,7 +252,7 @@ impl Store {
             now,
             midnight(today)?..midnight(today.tomorrow()?)?,
             limits.daily_microusd,
-            reliable_since,
+            (reliable_since, rates.tax_factor()),
             "daily",
             (Event::DailyBudgetWarning, Event::DailyBudgetReached),
         )?;
@@ -235,7 +261,7 @@ impl Store {
             now,
             midnight(month)?..midnight(month.checked_add(1.month())?)?,
             limits.monthly_microusd,
-            reliable_since,
+            (reliable_since, rates.tax_factor()),
             "monthly",
             (Event::MonthlyBudgetWarning, Event::MonthlyBudgetReached),
         )?;
@@ -284,6 +310,7 @@ impl Store {
         tx.commit()?;
         Ok(Status {
             limits,
+            tax_percent: rates.tax_percent,
             daily,
             monthly,
             reliable_since,
@@ -351,6 +378,53 @@ mod tests {
             .unwrap();
         assert!(!status.daily.reached);
         assert!(status.monthly.reached);
+    }
+
+    #[test]
+    fn saving_fractional_tax_recalculates_both_periods_and_fires_exact_thresholds() {
+        let dir = TestDir::new();
+        let store = Store::open(&dir.0.join("tax.sqlite")).unwrap();
+        let start = at("2026-11-02T00:00:00Z");
+        let month = at("2026-11-01T00:00:00Z");
+        let now = at("2026-11-02T01:00:00Z");
+        gpu(&store, start, Some(now), 800_000);
+        store
+            .evaluate_budget(
+                now,
+                Some(Limits {
+                    daily_microusd: Some(1_225_000),
+                    monthly_microusd: Some(980_000),
+                }),
+            )
+            .unwrap();
+        let mut rates = Rates::default();
+        rates.tax_percent = Some(0.0);
+        let zero = store.save_cost_rates(now, rates).unwrap();
+        assert_eq!(zero.tax_percent, Some(0.0));
+        assert_eq!(zero.daily.estimate_microusd, 800_000.0);
+        rates.tax_percent = Some(22.5);
+        let taxed = store.save_cost_rates(now, rates).unwrap();
+        assert_eq!(taxed.daily.estimate_microusd, 980_000.0);
+        assert!(taxed.monthly.reached);
+        assert!(taxed.blocked);
+        assert!(!taxed.daily.reached);
+        for (window, start, phase) in [("daily", start, "warning"), ("monthly", month, "reached")] {
+            let count: i64 = store
+                .0
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT count(*) FROM webhook_once WHERE key=?",
+                    [format!("budget:{window}:{start}:{phase}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1);
+        }
+        let unset = store.save_cost_rates(now, Rates::default()).unwrap();
+        assert_eq!(unset.tax_percent, None);
+        assert_eq!(unset.monthly.estimate_microusd, 800_000.0);
+        assert!(!unset.blocked);
     }
 
     #[test]

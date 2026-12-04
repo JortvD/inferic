@@ -12,7 +12,7 @@ pub(crate) struct DashboardTotals {
     active_keys: i64,
     recovered_24h: i64,
     spot_interruptions_24h: i64,
-    worker_spend_microusd: Option<f64>,
+    pub(crate) worker_spend_microusd: Option<f64>,
 }
 
 impl Store {
@@ -53,7 +53,7 @@ impl Store {
         )?;
         let worker_spend_microusd = db.query_row(
             "SELECT sum(quote * (min(coalesce(gpu_end,?2),?2) - gpu_start) / 3600000.0)
-             FROM cost_worker WHERE id=?1 AND gpu_start<=?2",
+             FROM cost_worker WHERE id=?1 AND gpu_start<=?2 AND quote>0",
             params![worker.map(|id| id.to_string()), end],
             |row| row.get(0),
         )?;
@@ -72,7 +72,7 @@ impl Store {
         let db = self.0.lock().unwrap();
         Ok(db.query_row(
             "SELECT sum(quote * (min(coalesce(gpu_end,?2),?2) - max(gpu_start,?1)) / 3600000.0)
-             FROM cost_worker WHERE gpu_start<?2 AND (gpu_end IS NULL OR gpu_end>?1)",
+             FROM cost_worker WHERE gpu_start<?2 AND (gpu_end IS NULL OR gpu_end>?1) AND quote>0",
             params![i64::try_from(start)?, i64::try_from(end)?],
             |row| row.get(0),
         )?)

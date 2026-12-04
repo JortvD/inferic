@@ -52,6 +52,7 @@ export interface Run {
 }
 
 export interface Listing {
+  tax_percent: number | null;
   runs: Run[];
   next_before: number | null;
   eligible: boolean;

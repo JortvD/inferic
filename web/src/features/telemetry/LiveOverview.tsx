@@ -33,6 +33,7 @@ export default function LiveOverview({
         status={status}
         latest={latest}
         totals={history?.totals}
+        taxPercent={history?.tax_percent}
         now={now}
         details={details}
         state={state}

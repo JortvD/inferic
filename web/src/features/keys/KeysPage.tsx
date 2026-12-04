@@ -4,6 +4,7 @@ import { Button } from "@/components/Button";
 import { Page } from "@/components/Page";
 import { PageHeading } from "@/components/PageHeading";
 import { CostPeriod } from "@/features/costs/CostPeriod";
+import { taxLabel } from "@/features/costs/types";
 import { useCosts } from "@/features/costs/useCosts";
 import { usePolling } from "@/hooks/usePolling";
 import { useLocation } from "@/lib/navigation";
@@ -72,7 +73,14 @@ export default function KeysPage({ admin }: { admin: boolean }) {
         readError={readError}
         costs={report?.keys}
         costError={costError}
-        period={<CostPeriod days={days} choose={setDays} />}
+        period={
+          <div className="flex flex-wrap items-center gap-2">
+            {report && (
+              <span className="text-xs text-slate-600">Estimates {taxLabel(report.tax_percent)}</span>
+            )}
+            <CostPeriod days={days} choose={setDays} />
+          </div>
+        }
         owner={owner}
         status={status}
         requestedPage={requestedPage}

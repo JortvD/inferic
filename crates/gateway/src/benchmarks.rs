@@ -132,6 +132,12 @@ pub async fn list(
     page["eligible"] = json!(eligibility.is_none());
     page["eligibility_reason"] = json!(eligibility);
     page["offer"] = json!(offer);
+    let rates = app
+        .store
+        .get::<crate::store::costs::Rates>(crate::store::costs::SETTING)
+        .map_err(internal)?
+        .unwrap_or_default();
+    page["tax_percent"] = json!(rates.tax_percent);
     Ok(Json(page))
 }
 

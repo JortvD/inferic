@@ -6,7 +6,13 @@ import type { Cost } from "@/features/costs/types";
 import { RequestRows } from "./RequestRows";
 import { useRequestPage } from "./useRequestPage";
 
-export function RecentRequests({ turnCosts }: { turnCosts: Record<string, Cost> | undefined }) {
+export function RecentRequests({
+  turnCosts,
+  taxPercent,
+}: {
+  turnCosts: Record<string, Cost> | undefined;
+  taxPercent: number | null | undefined;
+}) {
   const { data, error } = useRequestPage("page_size=10");
   return (
     <Card
@@ -22,7 +28,7 @@ export function RecentRequests({ turnCosts }: { turnCosts: Record<string, Cost> 
       {!data && !error && <p className={muted}>Loading requests…</p>}
       {data &&
         (data.requests.length ? (
-          <RequestRows rows={data.requests} turnCosts={turnCosts} />
+          <RequestRows rows={data.requests} turnCosts={turnCosts} taxPercent={taxPercent} />
         ) : (
           <p className={muted}>Request timings will appear after the first response.</p>
         ))}

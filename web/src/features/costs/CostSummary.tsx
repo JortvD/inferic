@@ -5,7 +5,7 @@ import { MetricTiles } from "@/components/MetricTiles";
 import { Notice } from "@/components/Notice";
 
 import { CostValue, TokenCostValue } from "./CostValue";
-import type { Report } from "./types";
+import { taxLabel, type Report } from "./types";
 
 export function CostSummary({
   report,
@@ -19,7 +19,12 @@ export function CostSummary({
   period: ReactNode;
 }) {
   return (
-    <Card title="Estimated inference costs" action={period}>
+    <Card
+      title={
+        report ? `Estimated inference costs (${taxLabel(report.tax_percent)})` : "Estimated inference costs"
+      }
+      action={period}
+    >
       {error && <Notice tone="error">{error}</Notice>}
       {report && (
         <MetricTiles

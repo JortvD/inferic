@@ -42,7 +42,10 @@ export function HardwareCard({ run }: { run: Run }) {
               "Advertised offer",
               run.offer ? `${run.offer.gpu} · ${run.offer.preset} · ${run.offer.region}` : "—",
             ],
-            ["Quoted GPU price", run.offer ? `${formatPrice(run.offer.gpu_hour_microusd)}/GPU hour` : "—"],
+            [
+              "Quoted GPU price (before tax)",
+              run.offer ? `${formatPrice(run.offer.gpu_hour_microusd)}/GPU hour` : "—",
+            ],
             ["Model / revision", hw?.model ? `${hw.model} · ${hw.model_revision ?? "—"}` : "—"],
             ["Context limit", decimal(hw?.context_limit, " tokens")],
             ["Elapsed", elapsed(Math.max(0, (run.ended_ms ?? now) - run.started_ms))],

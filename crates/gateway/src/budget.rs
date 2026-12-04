@@ -10,6 +10,11 @@ use tokio::sync::watch;
 
 pub(crate) fn evaluate(app: &App, limits: Option<Limits>) -> anyhow::Result<Status> {
     let status = app.store.evaluate_budget(Timestamp::now(), limits)?;
+    publish(app, &status);
+    Ok(status)
+}
+
+pub(crate) fn publish(app: &App, status: &Status) {
     if status.blocked {
         app.startup_warm.lock().unwrap().take();
     }
@@ -22,7 +27,6 @@ pub(crate) fn evaluate(app: &App, limits: Option<Limits>) -> anyhow::Result<Stat
     }) {
         app.wake.notify_one();
     }
-    Ok(status)
 }
 
 // Call under the admission lock so a settings change and dispatch cannot pass each other.

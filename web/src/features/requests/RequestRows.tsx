@@ -2,7 +2,7 @@ import { Badge } from "@/components/Badge";
 import { DataTable } from "@/components/DataTable";
 import { link } from "@/components/styles";
 import { CostValue } from "@/features/costs/CostValue";
-import type { Cost } from "@/features/costs/types";
+import { taxLabel, type Cost } from "@/features/costs/types";
 
 import { duration, formatResponseId } from "./format";
 import type { RequestTiming } from "./types";
@@ -22,17 +22,19 @@ function requestHref(id: string) {
 export function RequestRows({
   rows,
   turnCosts,
+  taxPercent,
   onSelect,
   selected,
 }: {
   rows: RequestTiming[];
   turnCosts: Record<string, Cost> | undefined;
+  taxPercent: number | null | undefined;
   onSelect?: (id: string) => void;
   selected?: string | null | undefined;
 }) {
   const columns = ["Started", "API key", "First model token", "First useful output", "End of turn"];
   if (onSelect) columns.push("Last recovery");
-  columns.push("Estimated cost", "Status");
+  columns.push(turnCosts ? `Estimated cost (${taxLabel(taxPercent)})` : "Estimated cost", "Status");
   return (
     <DataTable label={onSelect ? "Requests" : "Recent request table"} columns={columns} compact>
       {rows.map((request) => (

@@ -70,6 +70,7 @@ export default function RequestsPage({ admin }: { admin: boolean }) {
             <RequestRows
               rows={data.requests}
               turnCosts={costs.report?.turns}
+              taxPercent={costs.report?.tax_percent}
               selected={selected}
               onSelect={(id) => setSelection({ query: queryString, id: selected === id ? null : id })}
             />

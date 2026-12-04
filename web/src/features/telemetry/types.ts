@@ -25,7 +25,10 @@ export type EngineCounters = Record<
   number | null
 >;
 
-export type CheckpointOperations = Record<"put" | "get" | "delete", { attempts: number; succeeded: number; failed: number }>;
+export type CheckpointOperations = Record<
+  "put" | "get" | "delete",
+  { attempts: number; succeeded: number; failed: number }
+>;
 
 export interface Sample {
   timestamp_ms: number;
@@ -96,6 +99,7 @@ interface LatencyWindow {
 }
 
 export interface LiveHistory {
+  tax_percent?: number | null;
   samples: Sample[];
   latency: LatencyWindow;
   useful_output?: LatencyWindow;

@@ -7,12 +7,15 @@ import type { GatewayStatus } from "@/features/gateway/types";
 import { formatCount, formatPrice } from "@/lib/format";
 
 import { dollars, duration, percentage, usedMemory } from "./format";
+import { taxLabel } from "@/features/costs/types";
+
 import type { LiveHistory, Sample } from "./types";
 
 export function WorkerOverview({
   status,
   latest,
   totals,
+  taxPercent,
   state,
   details,
   now,
@@ -20,6 +23,7 @@ export function WorkerOverview({
   status: GatewayStatus;
   latest: Sample | undefined;
   totals: LiveHistory["totals"];
+  taxPercent: number | null | undefined;
   state: ReactNode;
   details: ReactNode;
   now: number;
@@ -74,15 +78,12 @@ export function WorkerOverview({
               : `${readyFor} · stops in ${Math.floor(untilIdle / 60)}:${String(untilIdle % 60).padStart(2, "0")} if idle`,
           ],
           [
-            "Estimated worker spend",
-            placement ? (
-              <>
-                {spend != null && <>{dollars.format(spend / 1_000_000)} at </>}
-                {formatPrice(placement.gpu_hour_microusd)} / GPU-hr
-              </>
-            ) : (
-              "—"
-            ),
+            `Estimated GPU spend (${taxLabel(taxPercent)})`,
+            spend == null ? "—" : dollars.format(spend / 1_000_000),
+          ],
+          [
+            "GPU hourly quote (before tax)",
+            placement?.gpu_hour_microusd ? `${formatPrice(placement.gpu_hour_microusd)} / GPU-hr` : "—",
           ],
           [
             "GPU utilization and VRAM",

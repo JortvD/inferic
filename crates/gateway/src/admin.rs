@@ -869,9 +869,18 @@ async fn save_cost_rates(
     Json(rates): Json<store::costs::Rates>,
 ) -> Result<StatusCode, ApiError> {
     same_origin(&headers)?;
-    app.store
-        .put(store::costs::SETTING, &rates)
+    if !rates.valid_tax() {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "Enter a nonnegative tax percentage up to 4294.967295 with at most six decimal places, or leave it blank.",
+        ));
+    }
+    let _admission = app.benchmark.lock().unwrap();
+    let status = app
+        .store
+        .save_cost_rates(jiff::Timestamp::now(), rates)
         .map_err(internal)?;
+    crate::budget::publish(&app, &status);
     Ok(StatusCode::NO_CONTENT)
 }
 

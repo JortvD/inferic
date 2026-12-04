@@ -331,10 +331,25 @@ struct WindowHistory {
     engine: EngineCounters,
     stream_reconnects: u64,
     totals: Option<DashboardTotals>,
+    tax_percent: Option<f64>,
 }
 
 pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery>) -> Response {
     let headers = [(header::CACHE_CONTROL, "no-store")];
+    let rates = match app
+        .store
+        .get::<crate::store::costs::Rates>(crate::store::costs::SETTING)
+    {
+        Ok(rates) => rates.unwrap_or_default(),
+        Err(error) => return crate::http::internal(error).into_response(),
+    };
+    let multiplier = rates.multiplier();
+    let taxed = |mut point: Sample| {
+        point.output_cost_per_million_usd = point
+            .output_cost_per_million_usd
+            .map(|cost| cost * multiplier);
+        point
+    };
     let Some(minutes) = query.minutes else {
         let points: Vec<_> = app
             .metrics
@@ -343,6 +358,7 @@ pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery
             .unwrap()
             .iter()
             .copied()
+            .map(taxed)
             .collect();
         return (headers, Json(points)).into_response();
     };
@@ -355,7 +371,10 @@ pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery
         let recent = app.metrics.first_model_token.lock().unwrap();
         let timings = app.metrics.timings.lock().unwrap();
         let history = app.metrics.history.lock().unwrap();
-        let mut response = WindowHistory::default();
+        let mut response = WindowHistory {
+            tax_percent: rates.tax_percent,
+            ..Default::default()
+        };
         if let Some(last) = history.back() {
             response.latency = recent.percentiles(last.sampled_at, window);
             response.useful_output = useful_output.percentiles(last.sampled_at, window);
@@ -364,7 +383,7 @@ pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery
                 .iter()
                 .filter(|point| last.sampled_at.duration_since(point.sampled_at) < window)
             {
-                response.samples.push(*point);
+                response.samples.push(taxed(*point));
                 response.checkpoint.add(point.checkpoint_interval);
                 response.engine.add(point.engine_counters);
                 response.stream_reconnects += point.stream_reconnects;
@@ -382,7 +401,11 @@ pub async fn history(State(app): State<Shared>, Query(query): Query<HistoryQuery
         })
         .await;
         match totals {
-            Ok(Ok(totals)) => response.totals = Some(totals),
+            Ok(Ok(mut totals)) => {
+                totals.worker_spend_microusd =
+                    totals.worker_spend_microusd.map(|cost| cost * multiplier);
+                response.totals = Some(totals);
+            }
             Ok(Err(error)) => tracing::warn!(%error, "could not load dashboard totals"),
             Err(error) => tracing::warn!(%error, "dashboard totals task stopped"),
         }

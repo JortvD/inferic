@@ -9,6 +9,8 @@ const DAY: i64 = 86_400_000;
 const HOUR: f64 = 3_600_000.0;
 const GIB: f64 = 1_073_741_824.0;
 pub(crate) const SETTING: &str = "cost_rates";
+const TAX_PRECISION: f64 = 1_000_000.0;
+pub(super) const TAX_BASE: i128 = 100_000_000;
 
 const SCHEMA: &str = "
     CREATE TABLE IF NOT EXISTS cost_turn (
@@ -43,6 +45,35 @@ pub(crate) struct Rates {
     object_microusd_per_gib_hour: Option<u32>,
     object_microusd_per_operation: Option<u32>,
     transfer_microusd_per_gib: Option<u32>,
+    pub(crate) tax_percent: Option<f64>,
+}
+
+impl Rates {
+    pub(crate) fn valid_tax(self) -> bool {
+        self.tax_percent.is_none_or(|percent| {
+            let units = (percent * TAX_PRECISION).round();
+            (0.0..=f64::from(u32::MAX)).contains(&units) && units / TAX_PRECISION == percent
+        })
+    }
+
+    pub(super) fn tax_factor(self) -> i128 {
+        TAX_BASE
+            + self
+                .tax_percent
+                .map_or(0, |percent| (percent * TAX_PRECISION).round() as i128)
+    }
+
+    pub(crate) fn multiplier(self) -> f64 {
+        self.tax_factor() as f64 / TAX_BASE as f64
+    }
+
+    pub(super) fn load(db: &Connection) -> Result<Self> {
+        super::budget::setting(db, SETTING)
+    }
+
+    fn taxed(self, rate: f64) -> f64 {
+        rate * self.multiplier()
+    }
 }
 
 #[derive(Clone, Default, Serialize)]
@@ -106,6 +137,7 @@ pub(crate) struct Report {
     pub(crate) keys: BTreeMap<String, Estimate>,
     pub(crate) turns: BTreeMap<String, Estimate>,
     pub(crate) rates: Option<Rates>,
+    pub(crate) tax_percent: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -176,12 +208,16 @@ impl Meter {
 
     fn charge_worker(&mut self, worker: Worker, attempts: &[Attempt], benchmarks: &[(i64, i64)]) {
         let windows = [
-            (worker.gpu, Some(worker.quote as f64), "gpu_lifetime"),
+            (
+                worker.gpu,
+                (worker.quote > 0).then(|| self.rates.taxed(worker.quote as f64)),
+                "gpu_rate",
+            ),
             (
                 worker.disk,
                 self.rates
                     .disk_microusd_per_gib_hour
-                    .map(|r| f64::from(r) * worker.disk_gib as f64),
+                    .map(|r| self.rates.taxed(f64::from(r)) * worker.disk_gib as f64),
                 "boot_disk_rate",
             ),
         ];
@@ -246,6 +282,7 @@ impl Meter {
         let mut report = Report {
             benchmark: self.benchmark,
             rates: owner.is_none().then_some(self.rates),
+            tax_percent: self.rates.tax_percent,
             ..Default::default()
         };
         let mut finished = BTreeMap::<i64, Vec<(Turn, Estimate)>>::new();
@@ -475,8 +512,8 @@ impl Store {
     }
 
     pub(crate) fn cost_report(&self, days: u8, owner: Option<&str>) -> Result<Report> {
-        let rates = self.get::<Rates>(SETTING)?.unwrap_or_default();
         let db = self.0.lock().unwrap();
+        let rates = Rates::load(&db)?;
         let now = utc_ms();
         let lower = (now.div_euclid(DAY) + 1 - i64::from(days)) * DAY;
         let usage_lower = lower - DAY;
@@ -510,7 +547,8 @@ impl Store {
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let turn_ids: BTreeSet<&str> = turns.iter().map(|t| t.id.as_str()).collect();
         let mut workers = db.prepare("SELECT id,quote,disk_gib,disk_start,coalesce(disk_end,?2),
-            gpu_start,coalesce(gpu_end,?2) FROM cost_worker WHERE disk_start IS NOT NULL AND coalesce(disk_end,?2)>=?1")?;
+            gpu_start,coalesce(gpu_end,?2) FROM cost_worker WHERE (disk_start IS NOT NULL AND coalesce(disk_end,?2)>=?1)
+               OR (gpu_start IS NOT NULL AND coalesce(gpu_end,?2)>=?1)")?;
         let workers = workers.query_map(params![usage_lower, now], |r| {
             Ok(Worker {
                 id: r.get(0)?,
@@ -576,13 +614,17 @@ impl Store {
                 continue;
             };
             estimate.charge(
-                rates.object_microusd_per_operation.map(f64::from),
+                rates
+                    .object_microusd_per_operation
+                    .map(|rate| rates.taxed(rate.into())),
                 1.0,
                 "object_operation_rate",
             );
             if operation != "delete" {
                 estimate.charge(
-                    rates.transfer_microusd_per_gib.map(f64::from),
+                    rates
+                        .transfer_microusd_per_gib
+                        .map(|rate| rates.taxed(rate.into())),
                     bytes as f64 / GIB,
                     "transfer_rate",
                 );
@@ -608,7 +650,7 @@ impl Store {
                 ended,
                 rates
                     .object_microusd_per_gib_hour
-                    .map(|rate| f64::from(rate) * bytes as f64 / GIB),
+                    .map(|rate| rates.taxed(rate.into()) * bytes as f64 / GIB),
                 "object_storage_rate",
             );
         }
@@ -701,6 +743,72 @@ mod tests {
         assert!(!report.output_tokens.missing.contains("token_usage"));
         assert_eq!(report.keys["a"].microusd, 650.0);
         assert_eq!(report.turns["b"].microusd, 550.0);
+    }
+
+    #[test]
+    fn historical_costs_use_current_tax_once_across_measured_charges_and_allocations() {
+        let dir = crate::tests::TestDir::new();
+        let store = Store::open(&dir.0.join("tax-costs.sqlite")).unwrap();
+        let now = utc_ms();
+        let start = now - HOUR as i64;
+        let db = store.0.lock().unwrap();
+        db.execute(
+            "INSERT INTO cost_turn VALUES ('request','key',?,1,100,20)",
+            [now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO cost_worker VALUES ('worker',3600000,1,?1,?2,?1,?2)",
+            params![start, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO cost_attempt VALUES ('worker','request',1,?,?)",
+            params![start, now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO cost_storage VALUES ('put','request',?,'put',1073741824)",
+            [now],
+        )
+        .unwrap();
+        db.execute(
+            "INSERT INTO cost_object VALUES ('object','request',1073741824,?,?)",
+            params![start, now],
+        )
+        .unwrap();
+        drop(db);
+        let mut rates = Rates {
+            disk_microusd_per_gib_hour: Some(100),
+            object_microusd_per_gib_hour: Some(200),
+            object_microusd_per_operation: Some(300),
+            transfer_microusd_per_gib: Some(400),
+            tax_percent: None,
+        };
+        let report = || store.cost_report(7, None).unwrap();
+        store.put(SETTING, &rates).unwrap();
+        let before = report();
+        assert_eq!(before.tax_percent, None);
+        assert_eq!(before.inference.microusd, 3_601_000.0);
+        rates.tax_percent = Some(0.0);
+        store.put(SETTING, &rates).unwrap();
+        let zero = report();
+        assert_eq!(zero.tax_percent, Some(0.0));
+        assert_eq!(zero.inference.microusd, before.inference.microusd);
+        rates.tax_percent = Some(19.625);
+        store.put(SETTING, &rates).unwrap();
+        let taxed = report();
+        let expected = before.inference.microusd * 1.19625;
+        for cost in [
+            taxed.inference.microusd,
+            taxed.turns["request"].microusd,
+            taxed.keys["key"].microusd,
+            taxed.input_tokens.microusd,
+            taxed.output_tokens.microusd,
+        ] {
+            assert!((cost - expected).abs() < 0.000001);
+        }
+        assert_eq!(taxed.inference.missing, before.inference.missing);
     }
 
     #[test]

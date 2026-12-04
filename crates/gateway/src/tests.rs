@@ -3805,7 +3805,10 @@ async fn allocation_timeout_setting_validates_and_persists() {
     for (seconds, expected) in [
         (0, StatusCode::BAD_REQUEST),
         (180, StatusCode::NO_CONTENT),
-        (541, StatusCode::BAD_REQUEST),
+        (
+            crate::runtime::WORKER_STARTUP_TIMEOUT_SECS + 1,
+            StatusCode::BAD_REQUEST,
+        ),
     ] {
         let request = Request::post("/api/worker/allocation-timeout")
             .header("content-type", "application/json")

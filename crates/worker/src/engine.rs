@@ -680,7 +680,7 @@ async fn start_profiles(
             let mut milestones = startup::Startup::new(reports, key, &phase);
             let attempt_cache = cache.as_ref().filter(|_| profile == mixed);
             let (result, attempt_deadline) = {
-                let launch = start_engine(
+                let mut launch = Box::pin(start_engine(
                     docker,
                     config.context,
                     root,
@@ -690,8 +690,7 @@ async fn start_profiles(
                     profile,
                     attempt_cache.map(runtime_cache::RuntimeCache::directory),
                     &mut milestones,
-                );
-                tokio::pin!(launch);
+                ));
 
                 // Launch while the worker fetches the shards. Compilation and
                 // graph capture get their own budget after the weight barrier.

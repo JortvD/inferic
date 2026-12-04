@@ -52,6 +52,7 @@ impl Events {
     }
 }
 const DEADLINE: Duration = Duration::from_secs(600);
+const WORKER_READY_GRACE: Duration = Duration::from_secs(60);
 
 pub(crate) async fn serve(app: Shared, body: Request, api: InferenceApi) -> Response {
     let id = Uuid::new_v4();
@@ -652,11 +653,16 @@ async fn stream(
     loop {
         app.store
             .record_timeline(id, TimelineEvent::new(TimelineKind::WaitingForWorker));
+        let worker_deadline = deadline.max(
+            recovery_started.unwrap_or(worker_wait_started)
+                + Duration::from_secs(crate::runtime::WORKER_STARTUP_TIMEOUT_SECS)
+                + WORKER_READY_GRACE,
+        );
         let worker = tokio::select! {
             gate = crate::budget::wait_for_block(&mut budget) => return Err(StreamError::Budget(gate)),
             worker = wait_worker(&mut ready, previous_worker) => worker?,
             _ = output.closed() => return Ok("Cancelled"),
-            _ = sleep_until(deadline) => return Err(timeout().into()),
+            _ = sleep_until(worker_deadline) => return Err(timeout().into()),
         };
         attempt_number += 1;
         let worker_id = worker.id;
@@ -697,6 +703,7 @@ async fn stream(
             }
             continue;
         };
+        deadline = deadline.max(Instant::now() + WORKER_READY_GRACE);
         previous_worker = Some(worker_id);
         let dispatch = match last_attempt_worker.replace(worker_id) {
             None => TimelineKind::Dispatched,

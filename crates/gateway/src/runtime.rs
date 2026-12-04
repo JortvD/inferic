@@ -29,7 +29,7 @@ const STARTUP_RECONNECT_GRACE: Duration = Duration::from_secs(60);
 pub(crate) const ALLOCATION_TIMEOUT_SETTING: &str = "allocation_timeout_secs";
 pub(crate) const HANDOFF_SETTING: &str = "worker_handoff";
 pub(crate) const DEFAULT_ALLOCATION_TIMEOUT_SECS: u64 = 120;
-pub(crate) const WORKER_STARTUP_TIMEOUT_SECS: u64 = 540;
+pub(crate) const WORKER_STARTUP_TIMEOUT_SECS: u64 = 720;
 
 pub async fn install(app: Shared, input: installer::NebiusSetup) -> Result<()> {
     ensure!(
